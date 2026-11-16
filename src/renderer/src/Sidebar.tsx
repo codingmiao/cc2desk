@@ -1,0 +1,500 @@
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
+import type { HostKind, SessionMeta, TaskState, Workspace } from '../../shared/types'
+
+// 右键菜单要传给 App 的会话上下文
+export interface SessionSel {
+  wsDir: string
+  cwd: string
+  sessionId: string
+  title: string
+  live: boolean
+  host: HostKind
+  wslUser?: string
+  extraArgs?: string[]
+  settingsPath?: string
+  fullPermissions?: boolean
+}
+
+export type SessionAction = 'toggle' | 'copy' | 'settings' | 'delete'
+
+interface Props {
+  workspaces: Workspace[]
+  selection: { cwd: string; sessionId: string } | null
+  onSelect: (sel: {
+    wsDir: string
+    cwd: string
+    sessionId: string
+    title: string
+    host: HostKind
+    wslUser?: string
+    extraArgs?: string[]
+    settingsPath?: string
+    fullPermissions?: boolean
+  }) => void
+  onAction: (action: SessionAction, sel: SessionSel) => void
+  onNewInDir: (ws: Workspace) => void
+  onCloseAll: () => void
+  // 手动刷新会话列表（全量重读，poll=false）。挪到会话区，让用户看出刷新只作用于列表。
+  onRefresh: () => void
+  // 批量操作（Shift 多选后）：关闭 / 删除选中会话
+  onBatchClose: (sels: SessionSel[]) => void
+  onBatchDelete: (sels: SessionSel[]) => void
+  // 每会话任务状态（钩子驱动，四态）：sessionId → idle/running/completed/needs-confirm
+  sessionState: Record<string, TaskState>
+}
+
+// 三个选项卡：所有会话 / 打开的会话（有活进程）/ 最近使用（按 mtime 取前 N）
+type Tab = 'all' | 'open' | 'recent'
+const RECENT_N = 15
+
+// "所有会话" 搜索：命中目录（label/cwd）→ 该目录全部会话；命中会话（title）→ 只显示命中的会话
+function filterAll(workspaces: Workspace[], query: string): Workspace[] {
+  const q = query.trim().toLowerCase()
+  if (!q) return workspaces
+  return workspaces
+    .map((ws) => {
+      const dirHit = ws.label.toLowerCase().includes(q) || ws.cwd.toLowerCase().includes(q)
+      if (dirHit) return ws // 命中目录 → 保留全部会话
+      const sessions = ws.sessions.filter((s) => s.title.toLowerCase().includes(q))
+      return { ...ws, sessions }
+    })
+    .filter((ws) => ws.sessions.length > 0)
+}
+
+// 按选项卡变换数据源（都保留「目录 → 会话」层级，只换会话集合）
+// 稳定排序（"所有会话" / "打开的会话"）：host 本机→WSL→SSH，再按文件夹名、会话名。
+// 不用 mtime 排——活动一变顺序就跳，用户看着乱。
+const HOST_ORDER: Record<HostKind, number> = { windows: 0, wsl: 1, ssh: 2 }
+function sortStable(workspaces: Workspace[]): Workspace[] {
+  return [...workspaces]
+    .sort((a, b) => HOST_ORDER[a.host] - HOST_ORDER[b.host] || a.label.localeCompare(b.label, 'zh'))
+    .map((ws) => ({ ...ws, sessions: [...ws.sessions].sort((a, b) => a.title.localeCompare(b.title, 'zh')) }))
+}
+
+function viewWorkspaces(workspaces: Workspace[], tab: Tab, query: string): Workspace[] {
+  if (tab === 'all') return sortStable(filterAll(workspaces, query))
+  if (tab === 'open') {
+    return sortStable(
+      workspaces
+        .map((ws) => ({ ...ws, sessions: ws.sessions.filter((s) => s.live) }))
+        .filter((ws) => ws.sessions.length > 0)
+    )
+  }
+  // recent：全局按 mtime 取前 N，再按所属目录分组
+  const all = workspaces.flatMap((ws) => ws.sessions.map((s) => ({ ws, s })))
+  const top = all.sort((a, b) => b.s.mtime - a.s.mtime).slice(0, RECENT_N)
+  const byWs = new Map<string, SessionMeta[]>()
+  for (const { ws, s } of top) {
+    if (!byWs.has(ws.id)) byWs.set(ws.id, [])
+    byWs.get(ws.id)!.push(s)
+  }
+  return workspaces
+    .filter((ws) => byWs.has(ws.id))
+    .map((ws) => ({ ...ws, sessions: byWs.get(ws.id)!.sort((a, b) => b.mtime - a.mtime) }))
+}
+
+// 按 host 标徽标：wsl→WSL、ssh→SSH、windows→不显示（避免和以后的 SSH 远程混淆）
+function hostBadge(host: HostKind): string | null {
+  if (host === 'wsl') return 'WSL'
+  if (host === 'ssh') return 'SSH'
+  return null
+}
+
+// 圆点状态类：非活=灰（默认 .dot）；活会话按任务状态上色
+//   running=绿脉冲、completed=橙、needs-confirm=黄、idle=绿（默认 live）
+function dotClass(live: boolean, state: TaskState | undefined): string {
+  if (!live) return 'dot'
+  if (state === 'running') return 'dot running'
+  if (state === 'completed') return 'dot done'
+  if (state === 'needs-confirm') return 'dot confirm'
+  return 'dot' // idle 或未知 → 绿（live 默认）
+}
+
+function fmtTime(ms: number): string {
+  if (!ms) return ''
+  const d = new Date(ms)
+  const now = new Date()
+  const sameDay = d.toDateString() === now.toDateString()
+  if (sameDay) return d.toTimeString().slice(0, 5)
+  return `${d.getMonth() + 1}/${d.getDate()}`
+}
+
+const TABS: { key: Tab; label: string }[] = [
+  { key: 'all', label: '所有会话' },
+  { key: 'open', label: '打开的会话' },
+  { key: 'recent', label: '最近使用' }
+]
+
+export function Sidebar({
+  workspaces,
+  selection,
+  onSelect,
+  onAction,
+  onNewInDir,
+  onCloseAll,
+  onRefresh,
+  onBatchClose,
+  onBatchDelete,
+  sessionState
+}: Props): JSX.Element {
+  const [tab, setTab] = useState<Tab>('all')
+  const [query, setQuery] = useState('')
+  const [open, setOpen] = useState<Set<string>>(() => new Set(workspaces.map((w) => w.id)))
+  // 右键菜单：multi = 打开菜单时是否处于多选态（决定菜单操作"这一个"还是"选中的 N 个"）
+  const [menu, setMenu] = useState<{ x: number; y: number; sel: SessionSel; multi: boolean } | null>(null)
+  const [dirMenu, setDirMenu] = useState<{ x: number; y: number; ws: Workspace } | null>(null)
+  // Shift 多选：sessionId → 该会话上下文（批量关闭/删除用）。
+  // 用 ref 存"上一次点过的会话"，Shift+点 在两点之间做范围选（跨目录按显示顺序）。
+  const [multiSel, setMultiSel] = useState<Map<string, SessionSel>>(() => new Map())
+  const lastClickedRef = useRef<string | null>(null)
+
+  const shown = useMemo(() => viewWorkspaces(workspaces, tab, query), [workspaces, tab, query])
+  // "打开的会话" 数量（决定「关闭全部」是否可用）
+  const openCount = useMemo(
+    () => workspaces.reduce((n, ws) => n + ws.sessions.filter((s) => s.live).length, 0),
+    [workspaces]
+  )
+
+  const toggle = (id: string) => {
+    setOpen((prev) => {
+      const n = new Set(prev)
+      if (n.has(id)) n.delete(id)
+      else n.add(id)
+      return n
+    })
+  }
+
+  // 当前视图里所有可见会话（按显示顺序，跨目录展平）——Shift 范围选要用。
+  const flatSessions = useMemo(() => {
+    const out: { ws: Workspace; s: SessionMeta }[] = []
+    for (const ws of shown) for (const s of ws.sessions) out.push({ ws, s })
+    return out
+  }, [shown])
+
+  // 点会话（对齐常规文件管理器手感）：
+  //   Ctrl/⌘+点 = 切换单个（选中加、已选减），并设为锚点
+  //   Shift+点   = 从锚点到当前做范围选（首末选）
+  //   普通点    = 打开会话（多选保留，方便继续 Ctrl/Shift 选）
+  const onSessionClick = (e: React.MouseEvent, ws: Workspace, s: SessionMeta) => {
+    const sel: SessionSel = {
+      wsDir: ws.dir,
+      cwd: ws.cwd,
+      sessionId: s.sessionId,
+      title: s.title,
+      live: s.live,
+      host: s.host,
+      wslUser: s.wslUser,
+      extraArgs: s.extraArgs,
+      settingsPath: s.settingsPath,
+      fullPermissions: s.fullPermissions
+    }
+    // Ctrl/⌘+点：切换单个
+    if (e.ctrlKey || e.metaKey) {
+      e.preventDefault()
+      const n = new Map(multiSel)
+      if (n.has(s.sessionId)) n.delete(s.sessionId)
+      else n.set(s.sessionId, sel)
+      lastClickedRef.current = s.sessionId
+      setMultiSel(n)
+      return
+    }
+    // Shift+点：范围选（锚点 → 当前）
+    if (e.shiftKey) {
+      e.preventDefault()
+      const idx = flatSessions.findIndex((f) => f.s.sessionId === s.sessionId)
+      const last = lastClickedRef.current
+      const lastIdx = last ? flatSessions.findIndex((f) => f.s.sessionId === last) : -1
+      const n = new Map(multiSel)
+      if (last && lastIdx >= 0 && idx >= 0) {
+        // 把 [min,max] 之间的会话都加进来
+        const [a, b] = lastIdx <= idx ? [lastIdx, idx] : [idx, lastIdx]
+        for (let i = a; i <= b; i++) {
+          const f = flatSessions[i]
+          n.set(f.s.sessionId, {
+            wsDir: f.ws.dir,
+            cwd: f.ws.cwd,
+            sessionId: f.s.sessionId,
+            title: f.s.title,
+            live: f.s.live,
+            host: f.s.host,
+            wslUser: f.s.wslUser,
+            extraArgs: f.s.extraArgs,
+            settingsPath: f.s.settingsPath,
+            fullPermissions: f.s.fullPermissions
+          })
+        }
+      } else {
+        // 无锚点：单独加这一个
+        n.set(s.sessionId, sel)
+      }
+      lastClickedRef.current = s.sessionId
+      setMultiSel(n)
+      return
+    }
+    // 普通点击：打开会话（多选保留，方便继续 Ctrl/Shift 选）
+    lastClickedRef.current = s.sessionId
+    onSelect({
+      wsDir: ws.dir,
+      cwd: ws.cwd,
+      sessionId: s.sessionId,
+      title: s.title,
+      host: s.host,
+      wslUser: s.wslUser,
+      extraArgs: s.extraArgs,
+      settingsPath: s.settingsPath,
+      fullPermissions: s.fullPermissions
+    })
+  }
+
+  // 批量操作后清选择（删除/关闭都清；取消也清）
+  const clearMultiSel = () => {
+    setMultiSel(new Map())
+    lastClickedRef.current = null
+  }
+
+  // 全选：把当前视图里所有可见会话都选上
+  const selectAll = useCallback(() => {
+    const n = new Map<string, SessionSel>()
+    for (const { ws, s } of flatSessions) {
+      n.set(s.sessionId, {
+        wsDir: ws.dir,
+        cwd: ws.cwd,
+        sessionId: s.sessionId,
+        title: s.title,
+        live: s.live,
+        host: s.host,
+        wslUser: s.wslUser,
+        extraArgs: s.extraArgs,
+        settingsPath: s.settingsPath,
+        fullPermissions: s.fullPermissions
+      })
+    }
+    setMultiSel(n)
+  }, [flatSessions])
+
+  // Ctrl/⌘+A 全选（焦点在搜索框时不抢，避免打断输入）
+  useEffect(() => {
+    const onKey = (e: KeyboardEvent) => {
+      if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === 'a') {
+        const t = e.target as HTMLElement | null
+        if (t && (t.tagName === 'INPUT' || t.tagName === 'TEXTAREA')) return
+        e.preventDefault()
+        selectAll()
+      }
+    }
+    window.addEventListener('keydown', onKey)
+    return () => window.removeEventListener('keydown', onKey)
+  }, [selectAll])
+
+  // 右键菜单定位（夹在视口内，避免溢出）
+  const menuX = menu ? Math.min(menu.x, window.innerWidth - 170) : 0
+  const menuY = menu ? Math.min(menu.y, window.innerHeight - 170) : 0
+  const dirMenuX = dirMenu ? Math.min(dirMenu.x, window.innerWidth - 170) : 0
+  const dirMenuY = dirMenu ? Math.min(dirMenu.y, window.innerHeight - 120) : 0
+  // 菜单里的会话是否正在运行（决定显示"开启"还是"关闭"）
+  const menuOpen = !!menu && menu.sel.live
+
+  return (
+    <div className="sidebar">
+      <div className="head">
+        <h2>会话</h2>
+        <span style={{ fontSize: 11, color: 'var(--text-faint)' }}>{workspaces.length} 个目录</span>
+        <button className="refresh-btn" onClick={onRefresh} title="刷新会话列表（仅重读列表，不影响运行中的会话）">
+          ⟳ 刷新
+        </button>
+      </div>
+      <div className="tabs">
+        {TABS.map((t) => (
+          <button key={t.key} className={`tab ${tab === t.key ? 'active' : ''}`} onClick={() => setTab(t.key)}>
+            {t.label}
+          </button>
+        ))}
+      </div>
+      {tab === 'all' && (
+        <div className="search-row">
+          <input
+            className="search-input"
+            placeholder="搜索目录 / 会话…"
+            value={query}
+            onChange={(e) => setQuery(e.target.value)}
+          />
+        </div>
+      )}
+      {tab === 'open' && (
+        <div className="open-actions">
+          <button className="close-all-btn" disabled={openCount === 0} onClick={onCloseAll}>
+            关闭全部{openCount > 0 ? `（${openCount}）` : ''}
+          </button>
+        </div>
+      )}
+      {multiSel.size > 0 && (
+        <div className="batch-bar">
+          <span className="batch-count">已选 {multiSel.size}</span>
+          <button className="batch-btn" onClick={selectAll} title="Ctrl+A">
+            全选
+          </button>
+          <button
+            className="batch-btn"
+            onClick={() => {
+              onBatchClose([...multiSel.values()])
+              clearMultiSel()
+            }}
+          >
+            关闭
+          </button>
+          <button
+            className="batch-btn danger"
+            onClick={() => {
+              const n = multiSel.size
+              if (window.confirm(`删除选中的 ${n} 个会话？\n\n这会删掉它们的记录（jsonl），不可恢复。`)) {
+                onBatchDelete([...multiSel.values()])
+                clearMultiSel()
+              }
+            }}
+          >
+            删除
+          </button>
+          <button className="batch-btn" onClick={clearMultiSel}>
+            取消
+          </button>
+        </div>
+      )}
+      <div className="tree">
+        {shown.length === 0 && (
+          <div style={{ padding: 16, color: 'var(--text-faint)', fontSize: 13 }}>
+            {tab === 'open' ? '没有打开的会话。' : tab === 'recent' ? '还没有会话。' : '还没有会话。点"+ 新建会话"开始。'}
+          </div>
+        )}
+        {shown.map((ws) => {
+          const isOpen = open.has(ws.id)
+          return (
+            <div key={ws.id} className={`ws ${isOpen ? 'open' : ''}`}>
+              <div
+                className="ws-head"
+                onClick={() => toggle(ws.id)}
+                onContextMenu={(e) => {
+                  e.preventDefault()
+                  setDirMenu({ x: e.clientX, y: e.clientY, ws })
+                }}
+              >
+                <span className="caret">▶</span>
+                <span>📁 {ws.label}</span>
+                {hostBadge(ws.host) && <span className="remote-badge">{hostBadge(ws.host)}</span>}
+              </div>
+              <div className="ws-cwd">{ws.cwd}</div>
+              {isOpen && (
+                <div className="sessions">
+                  {ws.sessions.map((s) => {
+                    // "选中"= 当前打开的会话（高亮）；"live"= 有活进程（绿点），两者独立
+                    const open =
+                      !!selection && selection.sessionId === s.sessionId && selection.cwd === ws.cwd
+                    const multi = multiSel.has(s.sessionId)
+                    const sel: SessionSel = {
+                      wsDir: ws.dir,
+                      cwd: ws.cwd,
+                      sessionId: s.sessionId,
+                      title: s.title,
+                      live: s.live,
+                      host: s.host,
+                      wslUser: s.wslUser,
+                      extraArgs: s.extraArgs,
+                      settingsPath: s.settingsPath,
+                      fullPermissions: s.fullPermissions
+                    }
+                    return (
+                      <div
+                        key={s.sessionId}
+                        className={`sess ${open ? 'active' : ''} ${s.live ? 'live' : ''} ${multi ? 'multi' : ''}`}
+                        onClick={(e) => onSessionClick(e, ws, s)}
+                        onContextMenu={(e) => {
+                          e.preventDefault()
+                          setMenu({ x: e.clientX, y: e.clientY, sel, multi: multiSel.size > 0 })
+                        }}
+                      >
+                        <span className={dotClass(s.live, sessionState[s.sessionId])} />
+                        <span className="title">{s.title}</span>
+                        {s.wslUser && <span className="user-tag" title={`WSL 用户：${s.wslUser}`}>{s.wslUser}</span>}
+                        <span className="time">{fmtTime(s.mtime)}</span>
+                      </div>
+                    )
+                  })}
+                </div>
+              )}
+            </div>
+          )
+        })}
+      </div>
+
+      {/* 会话右键菜单：多选态下操作"选中的 N 个"，否则操作"这一个" */}
+      {menu &&
+        (() => {
+          const multi = menu.multi
+          const n = multiSel.size
+          const sels = [...multiSel.values()]
+          const close = () => setMenu(null)
+          return (
+            <>
+              <div className="ctx-backdrop" onClick={close} />
+              <div className="ctx-menu" style={{ left: menuX, top: menuY }}>
+                {multi ? (
+                  <>
+                    <div className="ctx-item" onClick={() => { onBatchClose(sels); clearMultiSel(); close() }}>
+                      关闭选中（{n}）
+                    </div>
+                    <div
+                      className="ctx-item danger"
+                      onClick={() => {
+                        if (window.confirm(`删除选中的 ${n} 个会话？\n\n这会删掉它们的记录（jsonl），不可恢复。`)) {
+                          onBatchDelete(sels)
+                          clearMultiSel()
+                        }
+                        close()
+                      }}
+                    >
+                      删除选中（{n}）
+                    </div>
+                    <div className="ctx-item" onClick={() => { clearMultiSel(); close() }}>
+                      取消选择
+                    </div>
+                  </>
+                ) : (
+                  <>
+                    <div className="ctx-item" onClick={() => { onAction('toggle', menu.sel); close() }}>
+                      {menuOpen ? '关闭' : '开启'}
+                    </div>
+                    <div className="ctx-item" onClick={() => { onAction('copy', menu.sel); close() }}>
+                      复制会话
+                    </div>
+                    <div className="ctx-item" onClick={() => { onAction('settings', menu.sel); close() }}>
+                      设置
+                    </div>
+                    <div className="ctx-item danger" onClick={() => { onAction('delete', menu.sel); close() }}>
+                      删除
+                    </div>
+                  </>
+                )}
+              </div>
+            </>
+          )
+        })()}
+
+      {/* 目录右键菜单 */}
+      {dirMenu && (
+        <>
+          <div className="ctx-backdrop" onClick={() => setDirMenu(null)} />
+          <div className="ctx-menu" style={{ left: dirMenuX, top: dirMenuY }}>
+            <div
+              className="ctx-item"
+              onClick={() => {
+                onNewInDir(dirMenu.ws)
+                setDirMenu(null)
+              }}
+            >
+              新建会话
+            </div>
+          </div>
+        </>
+      )}
+    </div>
+  )
+}

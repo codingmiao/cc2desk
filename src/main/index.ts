@@ -1,0 +1,353 @@
+// Electron main 进程入口：建窗口 + 接 IPC。
+import { app, BrowserWindow, clipboard, dialog, ipcMain, Menu } from 'electron'
+import path from 'path'
+import fs from 'fs'
+import {
+  listWorkspaces,
+  listWorkspacesWsl,
+  readHistory,
+  projectsRoot,
+  listCommands,
+  renameSession,
+  deleteSession,
+  copySession,
+  saveMeta
+} from './storage'
+import { wslProjectsRoot, wslHome } from './wsl'
+import { getSettings, loadSettings, updateSettings } from './settings'
+import { startSession, startSessionIdle, sendUserMessage, stopSession, killSession, stopAllSessions, liveSessionIds, isLive } from './claude'
+import { startPty, writePty, resizePty, stopPty, stopPtyBySession, stopAllPty, isPtyLive, livePtyIds, ptySessionId, adoptPty, sweepOrphanConhosts, sweepDeadParentConhosts } from './pty'
+import { readFile, statFile, isDir, completeFiles, writeFile, listDir, savePastedImage } from './files'
+import { initHooks, setForeground, markIdle, setFallbackHandler, setSessionIndex, setNotifyClickHandler } from './hooks'
+import type { HostKind, StartSessionOpts } from '../shared/types'
+import { listSettingsFiles, readSettingsFile, writeSettingsFile, deleteSettingsFile } from './settingsFiles'
+
+// 数据目录便携化：所有运行数据（应用设置 / 钩子脚本 / 托管配置文件 / Chromium 缓存
+// GPU 缓存 / Local Storage / crash dumps…）都放软件目录下，不写 C 盘 AppData。
+// 打包 = exe 旁 data/；dev = 项目根 dev-data/（避免写进 node_modules）。
+// 必须在任何 userData 访问之前执行（app ready 前调 setPath 才生效）。
+const portableDataDir = app.isPackaged
+  ? path.join(path.dirname(process.execPath), 'data')
+  : path.join(app.getAppPath(), 'dev-data')
+app.setPath('userData', portableDataDir)
+app.setPath('crashDumps', path.join(portableDataDir, 'logs'))
+// 目录先建好：hooks 脚本 / 应用设置的首次写盘不等 Chromium 建缓存目录
+fs.mkdirSync(portableDataDir, { recursive: true })
+
+let win: BrowserWindow | null = null
+
+// 安全推送给 renderer：窗口已销毁（退出时 will-quit 杀 pty 会冲出一批 data/exit 事件，
+// 回调里再 send 就抛 "Object has been destroyed"）时静默丢弃，不让它崩掉主进程。
+function sendToWin(channel: string, ...args: unknown[]): void {
+  if (!win || win.isDestroyed()) return
+  try {
+    win.webContents.send(channel, ...args)
+  } catch {
+    /* 窗口销毁竞态，忽略 */
+  }
+}
+
+// 会话文件目录：windows 用本地 projects 根，wsl 用 UNC 根（//wsl.localhost/<distro>/...）。
+// workspaceDir 是编码后的目录名（如 D--IDEA-me-... 或 -mnt-d-IDEA-me-...）。
+// wsl 按会话自己的 wslUser 定位（空 = 默认用户），不再用全局单值。
+async function sessionDir(workspaceDir: string, host: string, wslUser?: string): Promise<string> {
+  const root = host === 'wsl' ? (await wslProjectsRoot(wslUser)) ?? projectsRoot() : projectsRoot()
+  return path.join(root, workspaceDir)
+}
+
+// 应用图标：放项目根（app.getAppPath() 下），dev 与打包后都能解析到。
+function appIcon(): string {
+  return path.join(app.getAppPath(), 'icon.png')
+}
+
+function createWindow(): void {
+  win = new BrowserWindow({
+    width: 1280,
+    height: 820,
+    minWidth: 900,
+    minHeight: 600,
+    title: 'cc2desk',
+    icon: appIcon(),
+    backgroundColor: '#0d1117',
+    webPreferences: {
+      preload: path.join(__dirname, '../preload/index.js'),
+      contextIsolation: true,
+      nodeIntegration: false
+    }
+  })
+
+  if (process.env['ELECTRON_RENDERER_URL']) {
+    win.loadURL(process.env['ELECTRON_RENDERER_URL'])
+    // dev 下 F12 开/关 devtools。Menu.setApplicationMenu(null) 把默认菜单连同
+    // "切换开发者工具"的 F12 加速器一起删了，这里用 before-input-event 补回来（仅 dev）。
+    win.webContents.on('before-input-event', (event, input) => {
+      if (input.key === 'F12') {
+        win!.webContents.toggleDevTools()
+        event.preventDefault()
+      }
+    })
+  } else {
+    win.loadFile(path.join(__dirname, '../renderer/index.html'))
+  }
+}
+
+function registerIpc(): void {
+  // 列工作区（左侧树）。"激活"= 可视化进程活着 或 TUI pty 活着。
+  // ptyId 形如 `tui-<sessionId>`，映射回 sessionId 后并入 live 集合。
+  // poll=true（自动轮询）→ 死会话吃缓存（0 IO），只重读 live；poll=false（手动刷新/变更）→ 全量重读。
+  ipcMain.handle('ws:list', async (_e, poll: boolean) => {
+    const live = new Set(liveSessionIds())
+    for (const pid of livePtyIds()) {
+      if (pid.startsWith('tui-')) live.add(ptySessionId(pid))
+    }
+    // Windows + WSL 工作区合并（WSL 无发行版时返回空，不影响 Windows）
+    const [win, wsl] = await Promise.all([listWorkspaces(live, poll), listWorkspacesWsl(live, poll)])
+    const all = [...win, ...wsl]
+    // 喂会话索引给 hooks（通知弹标题用）：sessionId → { title, cwd }
+    const idx: Record<string, { title: string; cwd: string }> = {}
+    for (const ws of all) for (const s of ws.sessions) idx[s.sessionId] = { title: s.title, cwd: ws.cwd }
+    setSessionIndex(idx)
+    return all
+  })
+
+  // 读某会话历史
+  ipcMain.handle(
+    'session:history',
+    async (_e, workspaceDir: string, sessionId: string, host: string, wslUser?: string) => {
+      const dir = await sessionDir(workspaceDir, host, wslUser)
+      return readHistory(sessionId, dir)
+    }
+  )
+
+  // 新建 / resume 会话（带第一条消息，等 init 拿到真实 session_id）
+  ipcMain.handle('session:start', async (_e, opts: StartSessionOpts, firstMessage: string) => {
+    console.log('[cc2desk] startSession', JSON.stringify(opts))
+    try {
+      return await startSession(opts, firstMessage, (ev) => {
+        if (ev.type === 'error') console.log('[cc2desk] event-error', ev.message)
+        sendToWin('session:event', ev)
+      })
+    } catch (e: any) {
+      console.log('[cc2desk] startSession REJECT', e?.message)
+      throw e
+    }
+  })
+
+  // 点开即起：resume 已有会话但不发首条消息（后台待命，幂等）
+  ipcMain.handle('session:startIdle', (_e, opts: StartSessionOpts) => {
+    startSessionIdle(opts, (ev) => {
+      if (ev.type === 'error') console.log('[cc2desk] idle-error', ev.message)
+      sendToWin('session:event', ev)
+    })
+  })
+
+  // 发送消息
+  ipcMain.on('session:send', (_e, sessionId: string, text: string) => {
+    sendUserMessage(sessionId, text)
+  })
+
+  // 停止会话 = 中止当前回合（不杀进程，绿圆保持不闪绿）。
+  ipcMain.on('session:stop', (_e, sessionId: string) => {
+    stopSession(sessionId)
+    markIdle(sessionId) // 中止 → 状态机置 idle（绿圆不闪），不等 Stop 钩子
+  })
+
+  // 关闭会话 = 真杀进程（右键"关闭" / 关闭全部 / 切到 TUI 前释放）。
+  // 杀完会话不再 live → 绿圆变灰。
+  ipcMain.on('session:kill', (_e, sessionId: string) => {
+    killSession(sessionId)
+  })
+
+  // 查询是否 live
+  ipcMain.handle('session:isLive', (_e, sessionId: string) => isLive(sessionId))
+
+  // 前台切换：renderer 选中会话变化时调（null = 无选中）。驱动状态机"已读"。
+  ipcMain.on('session:setForeground', (_e, sessionId: string | null) => setForeground(sessionId))
+
+  // 重命名会话（写 sidecar，不动 jsonl）
+  ipcMain.handle(
+    'session:rename',
+    async (_e, workspaceDir: string, sessionId: string, title: string, host: string, wslUser?: string) => {
+      const dir = await sessionDir(workspaceDir, host, wslUser)
+      await renameSession(dir, sessionId, title)
+    }
+  )
+
+  // 保存会话元信息（名称 + 额外参数 + settings 文件路径，合并写 sidecar）
+  ipcMain.handle(
+    'session:saveMeta',
+    async (
+      _e,
+      workspaceDir: string,
+      sessionId: string,
+      meta: { title?: string; extraArgs?: string[]; settingsPath?: string; fullPermissions?: boolean },
+      host: string,
+      wslUser?: string
+    ) => {
+      const dir = await sessionDir(workspaceDir, host, wslUser)
+      await saveMeta(dir, sessionId, meta)
+    }
+  )
+
+  // 删除会话（删 jsonl + sidecar）
+  ipcMain.handle(
+    'session:delete',
+    async (_e, workspaceDir: string, sessionId: string, host: string, wslUser?: string) => {
+      const dir = await sessionDir(workspaceDir, host, wslUser)
+      await deleteSession(dir, sessionId)
+    }
+  )
+
+  // 复制会话（保留上下文，返回新 sessionId）
+  ipcMain.handle(
+    'session:copy',
+    async (_e, workspaceDir: string, sessionId: string, host: string, wslUser?: string) => {
+      const dir = await sessionDir(workspaceDir, host, wslUser)
+      return await copySession(dir, sessionId)
+    }
+  )
+
+  // 用户主目录（新建会话弹窗的默认 cwd）
+  ipcMain.handle('app:home', () => app.getPath('home'))
+
+  // 原生文件夹选择器（新建会话选 Windows 目录用）。取消 → null。
+  ipcMain.handle('dialog:pickDir', async () => {
+    const r = await dialog.showOpenDialog(win!, { properties: ['openDirectory'] })
+    return r.canceled ? null : (r.filePaths[0] ?? null)
+  })
+
+  // WSL 某用户的 $HOME（WSL 目录导航器起点）。user 空 = 默认用户。无 WSL/发行版 → null。
+  ipcMain.handle('wsl:home', async (_e, user?: string) => (await wslHome(user)) ?? null)
+
+  // 应用设置：读（refreshMs + wslUsers）。
+  ipcMain.handle('settings:get', () => getSettings())
+  // 托管配置文件（settings-files）：列表/读/写（含新建，校验 JSON）/删
+  ipcMain.handle('settingsFiles:list', () => listSettingsFiles())
+  ipcMain.handle('settingsFiles:read', (_e, name: string) => readSettingsFile(name))
+  ipcMain.handle('settingsFiles:write', (_e, name: string, content: string) =>
+    writeSettingsFile(name, content)
+  )
+  ipcMain.handle('settingsFiles:delete', (_e, name: string) => deleteSettingsFile(name))
+  // 应用设置：改（合并写 + 落盘 + 应用）。返回新设置供 UI 回显。
+  ipcMain.handle('settings:set', (_e, patch: { refreshMs?: number; wslUsers?: string[] }) => updateSettings(patch))
+
+  // 列项目自定义斜杠命令（/ 补全菜单用）
+  ipcMain.handle('commands:list', (_e, cwd: string) => listCommands(cwd))
+
+  // 文件查看器：读文件（带大小上限 + 二进制检测）
+  ipcMain.handle('files:read', (_e, cwd: string, filePath: string) => readFile(cwd, filePath))
+
+  // 文件查看器：stat（轮询判断是否被外部修改）
+  ipcMain.handle('files:stat', (_e, cwd: string, filePath: string) => statFile(cwd, filePath))
+
+  // 是否目录（点路径时判"目录→展开树" vs "文件→开 tab"，避免目录 readFile 报 EISDIR）
+  ipcMain.handle('files:isDir', (_e, cwd: string, filePath: string) => isDir(cwd, filePath))
+
+  // @ 文件补全：在 cwd 下递归找匹配 query 的文件
+  ipcMain.handle('files:complete', (_e, cwd: string, query: string) => completeFiles(cwd, query))
+
+  // 文件树 / WSL 目录导航器：列某目录直接子项
+  ipcMain.handle('files:listDir', (_e, cwd: string, subpath: string) => listDir(cwd, subpath))
+
+  // 文件编辑器：写文件（Monaco 保存）
+  ipcMain.handle('files:write', (_e, cwd: string, filePath: string, content: string) => writeFile(cwd, filePath, content))
+  // 粘贴图片：存到磁盘，返回 claude 能 Read 到的路径（stream-json 内嵌不了图片块）
+  ipcMain.handle(
+    'files:saveImage',
+    (_e, cwd: string, host: string, data: ArrayBuffer, mime: string) => savePastedImage(cwd, host, data, mime)
+  )
+
+  // 剪贴板读图（DOM paste 事件的兜底）：DOM 的 paste 事件只暴露 PNG/JPEG/GIF/WebP，
+  // Windows 原生位图（CF_BITMAP，部分截图工具）不出现 → 走 Electron 原生 clipboard.readImage()
+  // 读任意格式。无图 → null。
+  ipcMain.handle('clipboard:readImage', () => {
+    const img = clipboard.readImage()
+    if (!img || img.isEmpty()) return null
+    return { data: img.toPNG(), mime: 'image/png' }
+  })
+
+  // 剪贴板状态（右键菜单按内容显示"粘贴"/"粘贴图片"）：有图 / 有文本。
+  // 有图 = readImage 非空（覆盖 CF_BITMAP/CF_DIB/PNG 等任意格式）；有文本 = 任一 text/* 格式。
+  ipcMain.handle('clipboard:state', () => {
+    const img = clipboard.readImage()
+    const hasImage = !!(img && !img.isEmpty())
+    const hasText = clipboard.availableFormats().some((f) => f.toLowerCase().startsWith('text'))
+    return { hasImage, hasText }
+  })
+
+  // TUI 模式：起一个真交互的 claude（node-pty / ConPTY）。host 决定起法（windows=cmd /c claude，wsl=wsl.exe）。
+  // extraArgs 是用户为该会话设置的额外参数（sidecar 持久化），拼进 claude 命令行。
+  ipcMain.handle(
+    'pty:start',
+    async (
+      _e,
+      ptyId: string,
+      cwd: string,
+      resumeId: string | undefined,
+      host: string,
+      extraArgs?: string[],
+      settingsPath?: string,
+      wslUser?: string,
+      fullPermissions?: boolean
+    ) => {
+      await startPty(ptyId, cwd, resumeId, host as HostKind, (ev) => {
+        sendToWin('pty:event', ev)
+      }, extraArgs, settingsPath, wslUser, fullPermissions)
+    }
+  )
+
+  // TUI 模式：往终端写（键盘输入）
+  ipcMain.on('pty:write', (_e, ptyId: string, data: string) => writePty(ptyId, data))
+
+  // TUI 模式：终端尺寸变化
+  ipcMain.on('pty:resize', (_e, ptyId: string, cols: number, rows: number) => resizePty(ptyId, cols, rows))
+
+  // TUI 模式：关闭终端
+  ipcMain.on('pty:stop', (_e, ptyId: string) => stopPty(ptyId))
+
+  // TUI 模式：按 sessionId 关闭终端（新建会话回填后 ptyId 是 tui-new-<tok>，
+  // renderer 侧只知道 sessionId，用这条按 id 停，避免 ptyId 不匹配关不掉）
+  ipcMain.on('pty:stopBySession', (_e, sessionId: string) => stopPtyBySession(sessionId))
+
+  // TUI 模式：是否还活着
+  ipcMain.handle('pty:isLive', (_e, ptyId: string) => isPtyLive(ptyId))
+
+  // TUI 模式：新会话回填真实 sessionId 后登记（点亮绿圆 / 「打开的会话」）
+  ipcMain.on('pty:adopt', (_e, ptyId: string, sessionId: string) => adoptPty(ptyId, sessionId))
+}
+
+app.whenReady().then(() => {
+  // 隐藏左上角默认应用菜单（File / Edit / View…），目前用不上
+  Menu.setApplicationMenu(null)
+  registerIpc()
+  createWindow()
+  // 恢复应用设置（WSL 监听用户 + 轮询间隔）。setMonitoredUsers 在这里应用。
+  loadSettings()
+  // 状态监测钩子：起 HTTP 服务 + 写 settings + 起 WSL 日志兜底轮询
+  initHooks((ev) => sendToWin('session:event', ev))
+  // 启动清扫：上次运行残留的 conhost（父进程=本进程、无对应活 pty）。
+  // 此刻还没有活 pty，本进程名下的 conhost 全是孤儿，安全。
+  void sweepOrphanConhosts()
+  // 跨实例清扫：杀掉"父进程已死"的 headless conhost（上个实例崩溃/强杀残留，
+  // 对 sweepOrphanConhosts 不可见，会跨重启累积）。父进程死了 = ConPTY 已死 = 僵尸，安全。
+  void sweepDeadParentConhosts()
+  // WSL 回调走文件兜底时，通知用户（不静默）
+  setFallbackHandler((msg) => sendToWin('hooks:fallback', msg))
+  // 点系统通知 → 让 renderer 切到该会话
+  setNotifyClickHandler((sessionId) => sendToWin('hooks:notifyClick', sessionId))
+  app.on('activate', () => {
+    if (BrowserWindow.getAllWindows().length === 0) createWindow()
+  })
+})
+
+app.on('window-all-closed', () => {
+  if (process.platform !== 'darwin') app.quit()
+})
+
+// 退出前同步销毁所有子进程，避免 ConPTY 控制台宿主（conhost.exe）/ wsl.exe 残留。
+// node-pty 的 _ptyNative.kill 是同步的，will-quit 里来得及；不显式 kill 的话
+// Windows 不会自动杀 electron 的子进程，conhost 就变孤儿（已实测累积到几十个）。
+app.on('will-quit', () => {
+  stopAllPty()
+  stopAllSessions()
+})

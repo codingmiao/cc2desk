@@ -1,0 +1,38 @@
+{
+  "name": "cc2desk",
+  "version": "0.1.0",
+  "description": "A custom Claude Code desktop GUI: pretty frontend + thin backend driving the claude CLI",
+  "main": "./out/main/index.js",
+  "author": "cc2desk",
+  "license": "MIT",
+  "scripts": {
+    "dev": "electron-vite dev",
+    "build": "electron-vite build",
+    "start": "electron-vite preview",
+    "typecheck": "tsc --noEmit",
+    "test:storage": "tsx phase0/test-storage.ts",
+    "postinstall": "node scripts/patch-node-pty.js"
+  },
+  "dependencies": {
+    "@xterm/addon-fit": "^0.12.0-beta.332",
+    "@xterm/xterm": "^6.1.0-beta.336",
+    "monaco-editor": "^0.57.0",
+    "node-pty": "^1.1.0",
+    "react": "^18.3.1",
+    "react-dom": "^18.3.1",
+    "react-markdown": "^9.0.1",
+    "remark-gfm": "^4.0.1",
+    "shiki": "^1.29.2"
+  },
+  "devDependencies": {
+    "@types/node": "^20.14.0",
+    "@types/react": "^18.3.3",
+    "@types/react-dom": "^18.3.0",
+    "@vitejs/plugin-react": "^4.3.1",
+    "electron": "^31.3.0",
+    "electron-vite": "^2.3.0",
+    "tsx": "^4.16.0",
+    "typescript": "^5.5.3",
+    "vite": "^5.4.0"
+  }
+}

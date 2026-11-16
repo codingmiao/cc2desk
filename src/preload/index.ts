@@ -1,0 +1,103 @@
+// Preload：在 main 与 renderer 之间架一座桥。
+// 用 contextBridge 暴露最小 API，renderer 不直接碰 Node。
+import { contextBridge, ipcRenderer } from 'electron'
+
+// 把 main 的能力暴露成 window.cc2desk
+contextBridge.exposeInMainWorld('cc2desk', {
+  // poll=true（自动轮询）→ 死会话吃缓存；poll=false（手动刷新/变更）→ 全量重读。
+  listWorkspaces: (poll: boolean) => ipcRenderer.invoke('ws:list', poll),
+  readHistory: (wsDir: string, sessionId: string, host: string, wslUser?: string) =>
+    ipcRenderer.invoke('session:history', wsDir, sessionId, host, wslUser),
+  startSession: (opts: unknown, firstMessage: string) =>
+    ipcRenderer.invoke('session:start', opts, firstMessage),
+  startSessionIdle: (opts: unknown) => ipcRenderer.invoke('session:startIdle', opts),
+  send: (sessionId: string, text: string) => ipcRenderer.send('session:send', sessionId, text),
+  stop: (sessionId: string) => ipcRenderer.send('session:stop', sessionId),
+  // 关闭会话 = 真杀进程（区别于 stop 的中止）。右键关闭 / 关闭全部 / 切 TUI 前用。
+  kill: (sessionId: string) => ipcRenderer.send('session:kill', sessionId),
+  isLive: (sessionId: string) => ipcRenderer.invoke('session:isLive', sessionId),
+  setForeground: (sessionId: string | null) => ipcRenderer.send('session:setForeground', sessionId),
+  renameSession: (wsDir: string, sessionId: string, title: string, host: string, wslUser?: string) =>
+    ipcRenderer.invoke('session:rename', wsDir, sessionId, title, host, wslUser),
+  saveMeta: (
+    wsDir: string,
+    sessionId: string,
+    meta: { title?: string; extraArgs?: string[]; settingsPath?: string; fullPermissions?: boolean },
+    host: string,
+    wslUser?: string
+  ) => ipcRenderer.invoke('session:saveMeta', wsDir, sessionId, meta, host, wslUser),
+  deleteSession: (wsDir: string, sessionId: string, host: string, wslUser?: string) =>
+    ipcRenderer.invoke('session:delete', wsDir, sessionId, host, wslUser),
+  copySession: (wsDir: string, sessionId: string, host: string, wslUser?: string) =>
+    ipcRenderer.invoke('session:copy', wsDir, sessionId, host, wslUser),
+  home: () => ipcRenderer.invoke('app:home'),
+  pickDir: () => ipcRenderer.invoke('dialog:pickDir'),
+  // WSL 某用户的 $HOME（目录导航器起点）。user 空 = 默认用户。
+  wslHome: (user?: string) => ipcRenderer.invoke('wsl:home', user),
+  // 应用设置：读（refreshMs + wslUsers）/ 改（合并写 + 落盘 + 应用）。
+  settingsGet: () => ipcRenderer.invoke('settings:get'),
+  settingsSet: (patch: { refreshMs?: number; wslUsers?: string[] }) => ipcRenderer.invoke('settings:set', patch),
+  // 托管配置文件（<data>/settings-files/*.json）：会话可直接选一个当 settings
+  settingsFilesList: () => ipcRenderer.invoke('settingsFiles:list'),
+  settingsFilesRead: (name: string) => ipcRenderer.invoke('settingsFiles:read', name),
+  settingsFilesWrite: (name: string, content: string) =>
+    ipcRenderer.invoke('settingsFiles:write', name, content),
+  settingsFilesDelete: (name: string) => ipcRenderer.invoke('settingsFiles:delete', name),
+  listCommands: (cwd: string) => ipcRenderer.invoke('commands:list', cwd),
+  // 文件查看器 + @ 文件补全
+  readFile: (cwd: string, filePath: string) => ipcRenderer.invoke('files:read', cwd, filePath),
+  statFile: (cwd: string, filePath: string) => ipcRenderer.invoke('files:stat', cwd, filePath),
+  isDir: (cwd: string, filePath: string) => ipcRenderer.invoke('files:isDir', cwd, filePath),
+  completeFiles: (cwd: string, query: string) => ipcRenderer.invoke('files:complete', cwd, query),
+  // 粘贴图片：存到磁盘，返回 claude 能 Read 到的路径（stream-json 内嵌不了图片块）
+  savePastedImage: (cwd: string, host: string, data: ArrayBuffer, mime: string) =>
+    ipcRenderer.invoke('files:saveImage', cwd, host, data, mime),
+  // 剪贴板读图（DOM paste 兜底）：返回 { data: ArrayBuffer, mime } 或 null
+  readClipboardImage: () => ipcRenderer.invoke('clipboard:readImage'),
+  // 剪贴板状态（右键菜单按内容显示"粘贴"/"粘贴图片"）：{ hasImage, hasText }
+  clipboardState: () => ipcRenderer.invoke('clipboard:state'),
+  listDir: (cwd: string, subpath: string) => ipcRenderer.invoke('files:listDir', cwd, subpath),
+  writeFile: (cwd: string, filePath: string, content: string) =>
+    ipcRenderer.invoke('files:write', cwd, filePath, content),
+  onEvent: (cb: (e: unknown) => void) => {
+    const listener = (_e: unknown, ev: unknown) => cb(ev)
+    ipcRenderer.on('session:event', listener)
+    return () => ipcRenderer.removeListener('session:event', listener)
+  },
+  // WSL 回调走文件兜底时通知（不静默）
+  onFallback: (cb: (msg: string) => void) => {
+    const listener = (_e: unknown, msg: string) => cb(msg)
+    ipcRenderer.on('hooks:fallback', listener)
+    return () => ipcRenderer.removeListener('hooks:fallback', listener)
+  },
+  // 点系统通知 → 切到该会话
+  onNotifyClick: (cb: (sessionId: string) => void) => {
+    const listener = (_e: unknown, sessionId: string) => cb(sessionId)
+    ipcRenderer.on('hooks:notifyClick', listener)
+    return () => ipcRenderer.removeListener('hooks:notifyClick', listener)
+  },
+  // TUI 模式（node-pty 终端）
+  ptyStart: (
+    ptyId: string,
+    cwd: string,
+    resumeId?: string,
+    host?: string,
+    extraArgs?: string[],
+    settingsPath?: string,
+    wslUser?: string,
+    fullPermissions?: boolean
+  ) =>
+    ipcRenderer.invoke('pty:start', ptyId, cwd, resumeId, host, extraArgs, settingsPath, wslUser, fullPermissions),
+  ptyWrite: (ptyId: string, data: string) => ipcRenderer.send('pty:write', ptyId, data),
+  ptyResize: (ptyId: string, cols: number, rows: number) =>
+    ipcRenderer.send('pty:resize', ptyId, cols, rows),
+  ptyStop: (ptyId: string) => ipcRenderer.send('pty:stop', ptyId),
+  ptyStopBySession: (sessionId: string) => ipcRenderer.send('pty:stopBySession', sessionId),
+  ptyIsLive: (ptyId: string) => ipcRenderer.invoke('pty:isLive', ptyId),
+  ptyAdopt: (ptyId: string, sessionId: string) => ipcRenderer.send('pty:adopt', ptyId, sessionId),
+  onPtyEvent: (cb: (e: unknown) => void) => {
+    const listener = (_e: unknown, ev: unknown) => cb(ev)
+    ipcRenderer.on('pty:event', listener)
+    return () => ipcRenderer.removeListener('pty:event', listener)
+  }
+})
