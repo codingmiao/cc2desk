@@ -356,7 +356,7 @@ export function Terminal({
           把 .tui-host 的 flex:1 可用高度实打实压掉 42px → FitAddon 行数减少。
           右下角放「重绘」按钮：TUI 偶发字符错位时点一下，全屏重画恢复。 */}
       <div className="tui-im-space">
-        <button className="tui-redraw-btn" onClick={redraw} title="TUI 字符错位时点一下全屏重画">
+        <button className="tui-redraw-btn" onClick={redraw} title="终端字符错位时点一下全屏重画">
           重绘
         </button>
       </div>

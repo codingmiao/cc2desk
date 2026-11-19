@@ -524,6 +524,71 @@ body {
   overflow: hidden;
   text-overflow: ellipsis;
 }
+/* 权限卡片（内置模式）：composer 上方，工具名 + 说明 + input 摘要 + 三按钮 */
+.chat .perm-card {
+  padding: 10px 16px;
+  background: rgba(88, 166, 255, 0.1);
+  border-bottom: 1px solid rgba(88, 166, 255, 0.35);
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+.chat .perm-card .perm-head {
+  display: flex;
+  align-items: baseline;
+  gap: 8px;
+}
+.chat .perm-card .perm-tool {
+  font-size: 13px;
+  font-weight: 600;
+  color: #79c0ff;
+  font-family: var(--c2d-font-mono);
+}
+.chat .perm-card .perm-title {
+  font-size: 12px;
+  color: var(--c2d-text);
+}
+.chat .perm-card .perm-desc {
+  font-size: 12px;
+  color: var(--c2d-text-dim);
+}
+.chat .perm-card .perm-input {
+  font-size: 12px;
+  color: var(--c2d-text-dim);
+  font-family: var(--c2d-font-mono);
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+.chat .perm-card .perm-actions {
+  display: flex;
+  gap: 8px;
+  margin-top: 2px;
+}
+.chat .perm-card .perm-btn {
+  font-size: 12px;
+  padding: 4px 12px;
+  border-radius: 6px;
+  border: 1px solid transparent;
+  cursor: pointer;
+  background: transparent;
+  color: var(--c2d-text);
+}
+.chat .perm-card .perm-btn:hover {
+  background: rgba(255, 255, 255, 0.06);
+}
+.chat .perm-card .perm-btn.allow {
+  border-color: rgba(63, 185, 80, 0.5);
+  color: #7ee787;
+}
+.chat .perm-card .perm-btn.deny {
+  border-color: rgba(248, 81, 73, 0.5);
+  color: #ff7b72;
+}
+.chat .perm-card .perm-btn.always {
+  border-color: rgba(88, 166, 255, 0.5);
+  color: #79c0ff;
+}
 .chat .messages {
   flex: 1;
   overflow-y: auto;
@@ -629,6 +694,15 @@ body {
 }
 .trust-hint-x:hover {
   background: var(--c2d-bg-hover);
+}
+/* 切到内置后终端保持挂载（hidden）时的横幅：pty 已停、scrollback 保留，切回将重新接续（§3.4 / F8） */
+.mode-switch-banner {
+  flex-shrink: 0;
+  padding: 5px 12px;
+  font-size: 12px;
+  color: var(--c2d-text-dim);
+  background: var(--c2d-bg-elev);
+  border-bottom: 1px solid var(--c2d-border);
 }
 
 /* 消息 */

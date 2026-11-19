@@ -15,6 +15,8 @@ contextBridge.exposeInMainWorld('cc2desk', {
   stop: (sessionId: string) => ipcRenderer.send('session:stop', sessionId),
   // 关闭会话 = 真杀进程（区别于 stop 的中止）。右键关闭 / 关闭全部 / 切 TUI 前用。
   kill: (sessionId: string) => ipcRenderer.send('session:kill', sessionId),
+  // 权限卡片答复（内置模式）：renderer 点 允许/拒绝/总是允许 → main 解 canUseTool 的挂起。
+  permRespond: (r: unknown) => ipcRenderer.invoke('session:permRespond', r),
   isLive: (sessionId: string) => ipcRenderer.invoke('session:isLive', sessionId),
   setForeground: (sessionId: string | null) => ipcRenderer.send('session:setForeground', sessionId),
   renameSession: (wsDir: string, sessionId: string, title: string, host: string, wslUser?: string) =>

@@ -62,12 +62,36 @@ export interface ChatMessage {
 //   needs-confirm 需确认（后台卡住等你确认权限/输入）
 export type TaskState = 'idle' | 'running' | 'completed' | 'needs-confirm'
 
+// canUseTool 请求的渲染层投影（main 收到 SDK 回调后 emit 给 renderer）。
+// 权限卡片 banner 的数据源；permRespond 回传用 toolUseID 定位。
+export interface PermissionRequest {
+  sessionId: string
+  toolUseID: string // SDK 的 o.toolUseID，permRespond 回传用它定位
+  toolName: string // 如 Bash / Write / WebFetch
+  input: unknown // 工具入参（Bash 的 command / Write 的 file_path…）
+  title?: string // SDK 给的人话标题
+  description?: string // 更长的说明
+  suggestions?: unknown[] // SDK 给的"总是允许"建议（回传作 updatedPermissions）
+}
+
+// renderer 对某条权限请求的答复（session:permRespond 载荷）。
+export interface PermissionRespond {
+  sessionId: string
+  toolUseID: string
+  behavior: 'allow' | 'deny'
+  updatedPermissions?: unknown[] // behavior='allow' 且点了"总是允许"时带 suggestions
+  message?: string // behavior='deny' 时给 Claude 看的拒绝理由（可选）
+}
+
 // 实时事件（main → renderer）
 export type LiveEvent =
   | { type: 'event'; sessionId: string; event: ChatMessage }
   | { type: 'status'; sessionId: string; status: SessionStatus }
   | { type: 'error'; sessionId: string; message: string }
   | { type: 'state'; sessionId: string; state: TaskState }
+  | { type: 'permission'; sessionId: string; request: PermissionRequest } // P1：权限卡片
+  | { type: 'permission-resolved'; sessionId: string; toolUseID: string } // P1：卡片收起
+  | { type: 'partial'; sessionId: string; text?: string; thinking?: string } // P2：流式增量
 
 export type SessionStatus = 'idle' | 'running' | 'waiting-permission' | 'error' | 'stopped'
 

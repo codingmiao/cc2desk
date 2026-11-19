@@ -17,11 +17,31 @@ import {
 } from './storage'
 import { wslProjectsRoot, wslHome } from './wsl'
 import { getSettings, loadSettings, updateSettings } from './settings'
-import { startSession, startSessionIdle, sendUserMessage, stopSession, killSession, stopAllSessions, liveSessionIds, isLive } from './claude'
+import {
+  startSession,
+  startSessionIdle,
+  sendUserMessage,
+  stopSession,
+  killSession,
+  stopAllSessions,
+  liveSessionIds,
+  isLive,
+  isRunning,
+  pendingResolver
+} from './claude'
 import { startPty, writePty, resizePty, stopPty, stopPtyBySession, stopAllPty, isPtyLive, livePtyIds, ptySessionId, adoptPty, sweepOrphanConhosts, sweepDeadParentConhosts } from './pty'
 import { readFile, statFile, isDir, completeFiles, writeFile, listDir, savePastedImage } from './files'
-import { initHooks, setForeground, markIdle, setFallbackHandler, setSessionIndex, setNotifyClickHandler } from './hooks'
-import type { HostKind, StartSessionOpts } from '../shared/types'
+import {
+  initHooks,
+  setForeground,
+  markIdle,
+  setFallbackHandler,
+  setSessionIndex,
+  setNotifyClickHandler,
+  runningSessionIds
+} from './hooks'
+import type { HostKind, StartSessionOpts, PermissionRespond } from '../shared/types'
+import type { PermissionUpdate } from '@anthropic-ai/claude-agent-sdk'
 import { listSettingsFiles, readSettingsFile, writeSettingsFile, deleteSettingsFile } from './settingsFiles'
 
 // 数据目录便携化：所有运行数据（应用设置 / 钩子脚本 / 托管配置文件 / Chromium 缓存
@@ -195,6 +215,20 @@ function registerIpc(): void {
   // 杀完会话不再 live → 绿圆变灰。
   ipcMain.on('session:kill', (_e, sessionId: string) => {
     killSession(sessionId)
+  })
+
+  // 权限卡片答复（内置模式）：renderer 点 允许/拒绝/总是允许 → 解 canUseTool 的挂起。
+  // 幂等：resolver 取出即删，重复提交（双击）第二次返回 false，不炸。
+  ipcMain.handle('session:permRespond', (_e, r: PermissionRespond) => {
+    const resolve = pendingResolver(r.sessionId, r.toolUseID)
+    if (!resolve) return false // 已被兜底 resolve（会话关闭）或从未存在
+    resolve(
+      r.behavior === 'allow'
+        ? { behavior: 'allow', updatedPermissions: r.updatedPermissions as PermissionUpdate[] | undefined }
+        : { behavior: 'deny', message: r.message ?? '用户在 cc2desk 中拒绝了此操作' }
+    )
+    sendToWin('session:event', { type: 'permission-resolved', sessionId: r.sessionId, toolUseID: r.toolUseID })
+    return true
   })
 
   // 查询是否 live
@@ -389,6 +423,33 @@ app.whenReady().then(() => {
 
 app.on('window-all-closed', () => {
   if (process.platform !== 'darwin') app.quit()
+})
+
+// 退出警告（G 组 / P1-9）：有会话任务在跑时，关窗/Ctrl+Q 先确认。
+// quitting 标志：用户点"退出"后置 true，before-quit 二次进入直接放行（无死循环）。
+// 无任务在跑 → 直接 return，退出路径与现状完全一致（G3）。
+let quitting = false
+app.on('before-quit', (e) => {
+  if (quitting) return
+  // 在跑 = 状态机 running/needs-confirm（两模式共用）∩ 仍 live（滤掉已关闭会话的陈旧状态）。
+  const running = runningSessionIds()
+  const live = liveIdSet()
+  let n = 0
+  for (const id of running) if (live.has(id)) n++
+  if (n === 0) return
+  e.preventDefault()
+  const r = dialog.showMessageBoxSync(win!, {
+    type: 'warning',
+    title: 'cc2desk',
+    message: `有 ${n} 个会话任务在运行，退出会中断。仍要退出？`,
+    buttons: ['退出', '取消'],
+    defaultId: 1,
+    cancelId: 1
+  })
+  if (r === 0) {
+    quitting = true
+    app.quit() // 二次进入 before-quit 时 quitting=true → 放行 → will-quit 杀进程
+  }
 })
 
 // 退出前同步销毁所有子进程，避免 ConPTY 控制台宿主（conhost.exe）/ wsl.exe 残留。
