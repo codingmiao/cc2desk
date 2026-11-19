@@ -6,7 +6,7 @@
 // 用户模型：监听用户列表（monitoredUsers，设置界面配置，空 = 只默认用户）。
 // 侧边栏遍历每个监听用户读各自的 ~/.claude/projects；每个会话记住自己的 wslUser（sidecar），
 // 起 claude / 定位会话文件都按该会话的用户，不再用全局单值（修掉"resume 用错用户"的 bug）。
-import { execFile } from 'child_process'
+import { execFile, spawn } from 'child_process'
 import { promisify } from 'util'
 
 const execFileAsync = promisify(execFile)
@@ -79,6 +79,43 @@ export async function wslProjectsRoot(user?: string): Promise<string | undefined
   const h = await wslHome(user)
   if (!d || !h) return undefined
   return `//wsl.localhost/${d}/${h.replace(/^\//, '')}/.claude/projects`
+}
+
+// UNC 路径 → WSL 内 Linux 路径（//wsl.localhost/<distro>/<rest> → /<rest>）。
+// 9P/UNC 写入的文件属主固定是 root（实测），claude 以普通用户跑时写不了 → /compact EACCES。
+// 所以"写 jsonl"这类要 claude 能原地重写的操作，改走 wslExecAsUser 在 WSL 内以目标用户身份落盘。
+export function uncToLinux(unc: string): string {
+  const m = unc.match(/^\/\/wsl\.localhost\/[^/]+\/(.*)$/)
+  return m ? '/' + m[1] : unc
+}
+
+// 在 WSL 内以指定用户身份跑一条 bash 命令（stdin 喂数据，stdout 收结果）。
+// user 空 = 默认用户。用于"以目标用户身份写文件"：文件属主 = 该用户，claude 之后能原地重写。
+// 返回 { code, stdout, stderr }；wsl 不存在 / 无发行版 → code 非 0。
+export function wslExecAsUser(
+  user: string | undefined,
+  bashCmd: string,
+  stdin?: string
+): Promise<{ code: number; stdout: string; stderr: string }> {
+  const d = wslDistro()
+  return new Promise((resolve) => {
+    void d.then((distro) => {
+      if (!distro) {
+        resolve({ code: 1, stdout: '', stderr: 'no distro' })
+        return
+      }
+      const userArgs = user ? ['-u', user] : []
+      const p = spawn('wsl', ['-d', distro, ...userArgs, '--', 'bash', '-c', bashCmd], { stdio: ['pipe', 'pipe', 'pipe'] })
+      let out = ''
+      let err = ''
+      p.stdout.on('data', (c: Buffer) => (out += c.toString('utf8')))
+      p.stderr.on('data', (c: Buffer) => (err += c.toString('utf8')))
+      p.on('error', (e) => resolve({ code: 1, stdout: out, stderr: err + String(e.message) }))
+      p.on('close', (code) => resolve({ code: code ?? 1, stdout: out, stderr: err }))
+      if (stdin !== undefined) p.stdin?.write(stdin)
+      p.stdin?.end()
+    })
+  })
 }
 
 // 把 Windows 路径转成 WSL 路径（D:\x\y → /mnt/d/x/y）。已是 Linux 路径则原样返回。

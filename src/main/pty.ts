@@ -277,7 +277,15 @@ async function startPtyInner(
   sessions.set(ptyId, s)
   console.log(`[cc2desk:pty] startPty ${ptyId} host=${host} resume=${resumeId ?? '∅'}`)
   beginConhostCapture(ptyId, conhostBefore)
-  pty.onData((data) => s.emit({ type: 'pty:data', ptyId, data }))
+  // 临时抓包（调试 xterm buffer desync 用）：CC2DESK_PTY_CAPTURE=<file> 时把 pty 原始输出
+  // 追加写盘，用于分析 claude 发的擦除/重画序列 xterm 是否正确应用。默认关。
+  const captureFile = process.env['CC2DESK_PTY_CAPTURE']
+  const capStream = captureFile ? require('fs').createWriteStream(captureFile, { flags: 'a' }) : null
+  pty.onData((data) => {
+    if (capStream) capStream.write(`\n\x1b[36m=== ${new Date().toISOString()} ===\x1b[0m\n`)
+    if (capStream) capStream.write(data)
+    s.emit({ type: 'pty:data', ptyId, data })
+  })
   pty.onExit(({ exitCode }) => {
     // 自然退出也回收 ConPTY 控制台宿主（conhost.exe）：node-pty 只在 kill() 里回收，
     // 不显式 kill 会残留 conhost（claude 一退出就变孤儿）。WSL 会话杀 wsl.exe 会连带
@@ -293,9 +301,24 @@ async function startPtyInner(
   })
 }
 
+// 临时抓包（调试 xterm buffer desync 用）：CC2DESK_PTY_CAPTURE=<file> 时，把【输入路径】
+// （renderer → pty 的键盘/IME 字节）追加写到 <file>.in，用于看 xterm.js 在中文 IME 组合时
+// 到底往 pty 发了什么。默认关。惰性建流，避免每次 write 都判 env。
+let inputCapStream: import('fs').WriteStream | null = null
+function inputCapture(data: string): void {
+  const f = process.env['CC2DESK_PTY_CAPTURE']
+  if (!f) return
+  if (!inputCapStream) inputCapStream = require('fs').createWriteStream(f + '.in', { flags: 'a' })
+  const stream = inputCapStream
+  if (!stream) return
+  stream.write(`\n\x1b[35m=== IN ${new Date().toISOString()} ===\x1b[0m\n`)
+  stream.write(data)
+}
+
 export function writePty(ptyId: string, data: string): void {
   const s = sessions.get(ptyId)
   if (!s) return
+  inputCapture(data)
   s.pty.write(data)
   // TUI 里 Ctrl+C（\x03）= 中止当前任务。中止不一定触发 Stop 钩子，状态机会卡在
   // running（绿圆闪）；这里嗅到 \x03 就显式置 idle。

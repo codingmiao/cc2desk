@@ -60,6 +60,7 @@ interface FormVals {
   timeoutMs: string // API_TIMEOUT_MS
   disableTraffic: boolean // CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC（"1" = 勾选）
   compactWindow: string // CLAUDE_CODE_AUTO_COMPACT_WINDOW
+  maxOutputTokens: string // CLAUDE_CODE_MAX_OUTPUT_TOKENS
 }
 
 const FORM_KEYS: Record<keyof FormVals, string> = {
@@ -67,10 +68,11 @@ const FORM_KEYS: Record<keyof FormVals, string> = {
   baseUrl: 'ANTHROPIC_BASE_URL',
   timeoutMs: 'API_TIMEOUT_MS',
   disableTraffic: 'CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC',
-  compactWindow: 'CLAUDE_CODE_AUTO_COMPACT_WINDOW'
+  compactWindow: 'CLAUDE_CODE_AUTO_COMPACT_WINDOW',
+  maxOutputTokens: 'CLAUDE_CODE_MAX_OUTPUT_TOKENS'
 }
 
-const EMPTY_FORM: FormVals = { token: '', baseUrl: '', timeoutMs: '', disableTraffic: false, compactWindow: '' }
+const EMPTY_FORM: FormVals = { token: '', baseUrl: '', timeoutMs: '', disableTraffic: false, compactWindow: '', maxOutputTokens: '' }
 
 function formFromRaw(raw: string): FormVals {
   try {
@@ -84,7 +86,8 @@ function formFromRaw(raw: string): FormVals {
       baseUrl: s(FORM_KEYS.baseUrl),
       timeoutMs: s(FORM_KEYS.timeoutMs),
       disableTraffic: !!env[FORM_KEYS.disableTraffic] && env[FORM_KEYS.disableTraffic] !== '0',
-      compactWindow: s(FORM_KEYS.compactWindow)
+      compactWindow: s(FORM_KEYS.compactWindow),
+      maxOutputTokens: s(FORM_KEYS.maxOutputTokens)
     }
   } catch {
     return { ...EMPTY_FORM }
@@ -144,6 +147,7 @@ function EditorImpl({
     setK('baseUrl', next.baseUrl)
     setK('timeoutMs', next.timeoutMs)
     setK('compactWindow', next.compactWindow)
+    setK('maxOutputTokens', next.maxOutputTokens)
     if (next.disableTraffic) env[FORM_KEYS.disableTraffic] = '1'
     if (Object.keys(env).length) obj.env = env
     else delete obj.env
@@ -161,7 +165,7 @@ function EditorImpl({
     }
   }
 
-  // 数字字段只许数字（超时/压缩窗口是毫秒数）
+  // 数字字段只许数字（超时是毫秒；压缩窗口/最大输出是 token 数）
   const num = (v: string): string => v.replace(/[^\d]/g, '')
 
   return (
@@ -199,13 +203,21 @@ function EditorImpl({
               placeholder="3600000"
               onChange={(e) => { const f = { ...form, timeoutMs: num(e.target.value) }; setForm(f); applyForm(f) }}
             />
-            <label>自动压缩窗口（CLAUDE_CODE_AUTO_COMPACT_WINDOW，毫秒，0 = 自动）</label>
+            <label>自动压缩窗口（CLAUDE_CODE_AUTO_COMPACT_WINDOW，token 数；上下文达到该值即自动压缩，0 = 自动）</label>
             <input
               type="number"
               min={0}
               value={form.compactWindow}
-              placeholder="600000"
+              placeholder="131072"
               onChange={(e) => { const f = { ...form, compactWindow: num(e.target.value) }; setForm(f); applyForm(f) }}
+            />
+            <label>最大输出 token（CLAUDE_CODE_MAX_OUTPUT_TOKENS，单次回复上限；调小可避免 输入+输出 超过模型上下文上限）</label>
+            <input
+              type="number"
+              min={0}
+              value={form.maxOutputTokens}
+              placeholder="32768"
+              onChange={(e) => { const f = { ...form, maxOutputTokens: num(e.target.value) }; setForm(f); applyForm(f) }}
             />
             <label className="check-row">
               <input

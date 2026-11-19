@@ -22,6 +22,7 @@ interface Selection {
   extraArgs?: string[] // 该会话的额外参数（sidecar 持久化，开启时带上）
   settingsPath?: string // 该会话的 settings 文件路径（sidecar 持久化，开启时带上）
   fullPermissions?: boolean // 完全权限（--dangerously-skip-permissions，sidecar 持久化，开启时带上）
+  mode?: 'tui' | 'visual' // 该会话的显示模式（sidecar 持久化）；未设 → 打开时回落应用默认模式
   ptyId?: string // 新会话的 ptyId（tui-new-<tok>）；已有会话可省，按 sessionId 推导
 }
 
@@ -69,12 +70,29 @@ export default function App(): JSX.Element {
   }, [newTok])
   // 新会话「信任目录」瞬时提示（新目录首次起 claude 会问是否信任，提示用户在终端确认）
   const [trustHint, setTrustHint] = useState(false)
-  // 会话「设置」弹窗：名称 + 额外参数 + settings 文件路径（合并写 sidecar，下次开启带上）
+  // 会话「设置」弹窗：名称 + 额外参数 + settings 文件路径（合并写 sidecar，下次开启带上）。
+  // oldSettingsPath / oldExtra 记打开时的旧值，保存时据此判断"settings 是否变了"——
+  // 变了且会话在跑才需要提示重启（settings 只在 spawn 时读，活进程不会自动换）。
   const [settings, setSettings] = useState<
-    { sel: SessionSel; title: string; extra: string; settingsPath: string; fullPermissions: boolean } | null
+    | {
+        sel: SessionSel
+        title: string
+        extra: string
+        settingsPath: string
+        fullPermissions: boolean
+        oldSettingsPath: string
+        oldExtra: string
+      }
+    | null
   >(null)
   // 目录右键「新建会话」：预填该目录的 cwd + host
   const [newInDir, setNewInDir] = useState<Workspace | null>(null)
+  // 迁移弹窗：dir = 整工作区挪到新路径；user = WSL 会话挪到目标用户。
+  const [migrate, setMigrate] = useState<
+    | { kind: 'dir'; ws: Workspace; newCwd: string }
+    | { kind: 'user'; sel: SessionSel; toUser: string }
+    | null
+  >(null)
   // 打开的文件 tab（右侧下方）。active = 当前显示的 tab。
   const [tabs, setTabs] = useState<{ path: string; line?: number }[]>([])
   const [activeTab, setActiveTab] = useState<string | null>(null)
@@ -120,9 +138,20 @@ export default function App(): JSX.Element {
   const curKey = selection ? ptyIdOf(selection) : ''
   const currentIsTui = !!selection && !!openTui[curKey]
 
+  // 会话当前是否有活进程（可视化进程 或 TUI pty）—— 即侧边栏绿点亮的"打开"状态。
+  // 切换模式会杀掉它并重启 → 切换前先据此提示用户。
+  const isSessionLive = useCallback(async (sel: Selection): Promise<boolean> => {
+    if (sel.host === 'ssh') return false
+    if (sel.sessionId && (await api.isLive(sel.sessionId))) return true
+    const pid = ptyIdOf(sel)
+    if (pid && (await api.ptyIsLive(pid))) return true
+    return false
+  }, [])
+
   // 切到 TUI：停掉该会话的可视化进程（同一会话 visual/TUI 互斥），
   // 把会话加入 openTui —— 对应 <Terminal> 挂载时幂等起 pty（resume 续接同一会话）。
-  const switchToTui = useCallback(() => {
+  // 会话正打开（有活进程）时先确认（切换会中断并重启）；切完把该会话模式记为 TUI。
+  const switchToTui = useCallback(async () => {
     const sel = selectionRef.current
     if (!sel) return
     if (sel.host === 'ssh') {
@@ -133,17 +162,21 @@ export default function App(): JSX.Element {
       setErrMsg('该会话无法进入 TUI。')
       return
     }
+    if ((await isSessionLive(sel)) && !window.confirm('切换到 TUI 会中断并重启该会话的进程，继续？')) return
     api.kill(sel.sessionId) // 切到 TUI 前真杀可视化进程（同一会话 visual/TUI 互斥）
     setOpenTui((prev) => ({ ...prev, [ptyIdOf(sel)]: sel }))
     setBusy(false)
     setStatus('running')
-  }, [])
+    if (sel.sessionId) api.saveMeta(sel.wsDir, sel.sessionId, { mode: 'tui' }, sel.host, sel.wslUser)
+  }, [isSessionLive])
 
   // 切回可视化：停该会话的 pty，从 openTui 移除（对应 <Terminal> 卸载，但 pty 已停），
   // 起可视化 idle 进程（后台待命，幂等），重读 jsonl。
+  // 会话正打开（有活进程）时先确认（切换会中断并重启）；切完把该会话模式记为可视化。
   const switchToVisual = useCallback(async () => {
     const sel = selectionRef.current
     if (!sel) return
+    if ((await isSessionLive(sel)) && !window.confirm('切换到可视化会中断并重启该会话的进程，继续？')) return
     api.ptyStop(ptyIdOf(sel))
     setOpenTui((prev) => {
       const n = { ...prev }
@@ -168,7 +201,8 @@ export default function App(): JSX.Element {
     } else {
       setMessages([])
     }
-  }, [])
+    if (sel.sessionId) api.saveMeta(sel.wsDir, sel.sessionId, { mode: 'visual' }, sel.host, sel.wslUser)
+  }, [isSessionLive])
 
   // 把 tool_use + tool_result 合并成工具卡片（历史与实时流都走这里）
   const merged = useMemo(() => mergeMessages(messages), [messages])
@@ -229,12 +263,19 @@ export default function App(): JSX.Element {
     setStatus('stopped')
   }, [])
 
-  // 应用设置：轮询间隔（毫秒）+ WSL 监听用户。改设置后动态生效（重设 interval / 下次轮询按新用户读）。
+  // 应用设置：轮询间隔（毫秒）+ WSL 监听用户 + 默认显示模式。改设置后动态生效。
   const [refreshMs, setRefreshMs] = useState(5000)
   const [showSettings, setShowSettings] = useState(false)
   const [wslUsers, setWslUsers] = useState<string[]>([])
   const [newWslUser, setNewWslUser] = useState('')
   const [refreshMsInput, setRefreshMsInput] = useState('5000')
+  // 默认显示模式（打开会话时该会话没设 mode 就按它来）。'tui' | 'visual'，缺省 'tui'。
+  const [defaultMode, setDefaultMode] = useState<'tui' | 'visual'>('tui')
+  const [defaultModeInput, setDefaultModeInput] = useState<'tui' | 'visual'>('tui')
+  const defaultModeRef = useRef<'tui' | 'visual'>('tui')
+  useEffect(() => {
+    defaultModeRef.current = defaultMode
+  }, [defaultMode])
 
   // 自动轮询：poll=true，死会话吃缓存（0 IO），只重读 live（jsonl 在写，会变）。
   const refresh = useCallback(async () => {
@@ -245,6 +286,48 @@ export default function App(): JSX.Element {
   const refreshFull = useCallback(async () => {
     setWorkspaces(await api.listWorkspaces(false))
   }, [])
+
+  // 重启某会话的进程（settings 文件 / 额外参数变了才需要——它们只在 spawn 时读，
+  // 改完不重启，活着的进程继续用老配置，用户会觉得"没生效"）。
+  //   TUI：停 pty 再按新 settings 重起（ptyId 不变，<Terminal> 的 onPtyEvent 订阅
+  //        按 ptyId 过滤，新 pty 的输出自动接上，无需重挂）。
+  //   可视化：kill 旧进程（同步从 sessions 移除）再 startSessionIdle 重起（幂等）。
+  // 调用方负责先确认（会中断正在进行的回合）。
+  const restartSession = useCallback(
+    async (sel: Selection, settingsPath?: string, extraArgs?: string[]) => {
+      const pid = ptyIdOf(sel)
+      if (openTuiRef.current[pid]) {
+        // TUI：停 pty + 重起（ptyId 不变，Terminal 不重挂）
+        api.ptyStop(pid)
+        setOpenTui((prev) => (prev[pid] ? { ...prev, [pid]: { ...prev[pid], settingsPath, extraArgs } } : prev))
+        void api.ptyStart(pid, sel.cwd, sel.sessionId || undefined, sel.host, extraArgs, settingsPath, sel.wslUser, sel.fullPermissions)
+      } else {
+        // 可视化：kill（同步移除）+ 重起 idle 进程
+        if (sel.sessionId) {
+          api.kill(sel.sessionId)
+          api.startSessionIdle({
+            host: sel.host,
+            cwd: sel.cwd,
+            resumeId: sel.sessionId,
+            extraArgs,
+            settingsPath,
+            wslUser: sel.wslUser,
+            fullPermissions: sel.fullPermissions
+          })
+        }
+        // 当前选中的会话：同步 selection + 重读历史（进程已换，旧实时流作废）
+        const cur = selectionRef.current
+        if (cur?.sessionId === sel.sessionId) {
+          const next = { ...cur, settingsPath, extraArgs }
+          setSelection(next)
+          selectionRef.current = next
+          setMessages(await api.readHistory(sel.wsDir, sel.sessionId, sel.host, sel.wslUser))
+        }
+      }
+      refreshFull()
+    },
+    [refreshFull]
+  )
 
   // 关闭全部：批量停掉所有 live 会话（可视化进程 + TUI pty），清空 openTui 与选中
   const closeAllSessions = useCallback(() => {
@@ -274,12 +357,15 @@ export default function App(): JSX.Element {
     return () => clearInterval(t)
   }, [refresh, refreshMs])
 
-  // 启动时读应用设置：轮询间隔 + WSL 监听用户（回显到设置弹窗）。
+  // 启动时读应用设置：轮询间隔 + WSL 监听用户 + 默认显示模式（回显到设置弹窗）。
   useEffect(() => {
-    api.settingsGet().then((s: { refreshMs: number; wslUsers: string[] }) => {
+    api.settingsGet().then((s: { refreshMs: number; wslUsers: string[]; defaultMode?: 'tui' | 'visual' }) => {
       setRefreshMs(s.refreshMs)
       setRefreshMsInput(String(s.refreshMs))
       setWslUsers(s.wslUsers)
+      const dm = s.defaultMode === 'visual' ? 'visual' : 'tui'
+      setDefaultMode(dm)
+      setDefaultModeInput(dm)
     })
   }, [])
 
@@ -338,16 +424,18 @@ export default function App(): JSX.Element {
       extraArgs?: string[]
       settingsPath?: string
       fullPermissions?: boolean
+      mode?: 'tui' | 'visual'
     }) => {
       // 多会话并发：切走不停上一个会话的进程。不同会话各写各的 jsonl，互不冲突。
       const host = sel.host
       setSelection({ ...sel, host })
       setBusy(false)
       setErrMsg('')
-      // 默认 TUI：非 SSH 且有 sessionId 的会话，点开即进 TUI（<Terminal> 挂载时幂等起 pty --resume）。
-      // 不再在打开时起可视化 idle 进程 —— 切到可视化时才起（见 switchToVisual）。
-      // SSH 会话 TUI 不支持 → 只读可视化（读历史）。
-      if (host !== 'ssh' && sel.sessionId) {
+      // 打开模式 = 该会话设的 mode（sidecar 持久化），没设就回落应用默认模式。
+      // TUI：非 SSH 且有 sessionId 的会话，进 TUI（<Terminal> 挂载时幂等起 pty --resume）。
+      // 可视化：读历史；SSH 会话 TUI 不支持 → 只读可视化。
+      const wantTui = (sel.mode ?? defaultModeRef.current) === 'tui'
+      if (wantTui && host !== 'ssh' && sel.sessionId) {
         setOpenTui((prev) => (prev[ptyIdOf(sel)] ? prev : { ...prev, [ptyIdOf(sel)]: sel }))
         setStatus('running')
         return
@@ -431,14 +519,17 @@ export default function App(): JSX.Element {
         wslUser: s.wslUser,
         extraArgs: s.extraArgs,
         settingsPath: s.settingsPath,
-        fullPermissions: s.fullPermissions
+        fullPermissions: s.fullPermissions,
+        mode: s.mode
       })
     })
     return off
   }, [openSession])
 
-  // 新建会话：直接进 TUI（起一个无 resume 的交互 claude），轮询 projects 回填真实 session id。
-  // 新会话没有 id，用 tok 当稳定身份（ptyId = tui-new-<tok>），回填后 ptyId 不变。
+  // 新建会话：按应用默认模式开。
+  //   TUI（默认）：起一个无 resume 的交互 claude，轮询 projects 回填真实 session id。
+  //     新会话没有 id，用 tok 当稳定身份（ptyId = tui-new-<tok>），回填后 ptyId 不变。
+  //   可视化：不起 pty，等首条消息才起进程（send → startSession 回填 id）。
   const onNewSession = useCallback(
     (cwd: string, host: HostKind, extraArgs?: string[], settingsPath?: string, wslUser?: string, fullPermissions?: boolean) => {
       setShowNew(false)
@@ -446,6 +537,14 @@ export default function App(): JSX.Element {
       if (host === 'ssh') {
         // SSH 暂不支持 TUI 驱动：回落到可视化（等首条消息才起进程）
         setSelection({ wsDir: '', cwd, sessionId: '', title: '新会话', host, extraArgs, settingsPath, fullPermissions })
+        setMessages([])
+        setStatus('idle')
+        setErrMsg('')
+        return
+      }
+      // 默认可视化：不起 pty，等首条消息才起进程（send → startSession 回填 id）
+      if (defaultModeRef.current === 'visual') {
+        setSelection({ wsDir: '', cwd, sessionId: '', title: '新会话', host, extraArgs, settingsPath, wslUser: wslUser || undefined, fullPermissions })
         setMessages([])
         setStatus('idle')
         setErrMsg('')
@@ -513,7 +612,8 @@ export default function App(): JSX.Element {
             wslUser: sel.wslUser,
             extraArgs: sel.extraArgs,
             settingsPath: sel.settingsPath,
-            fullPermissions: sel.fullPermissions
+            fullPermissions: sel.fullPermissions,
+            mode: sel.mode
           })
         }
         return
@@ -533,14 +633,22 @@ export default function App(): JSX.Element {
         return
       }
       if (action === 'settings') {
-        // 打开「设置」弹窗：名称 + 额外参数 + settings 文件路径 + 完全权限（都从 sidecar 读）
+        // 打开「设置」弹窗：名称 + 额外参数 + settings 文件路径 + 完全权限（都从 sidecar 读）。
+        // oldSettingsPath / oldExtra 记旧值，保存时判断 settings 是否变了（变了且会话在跑→提示重启）。
         setSettings({
           sel,
           title: sel.title,
           extra: (sel.extraArgs ?? []).join(' '),
           settingsPath: sel.settingsPath ?? '',
-          fullPermissions: !!sel.fullPermissions
+          fullPermissions: !!sel.fullPermissions,
+          oldSettingsPath: sel.settingsPath ?? '',
+          oldExtra: (sel.extraArgs ?? []).join(' ')
         })
+        return
+      }
+      if (action === 'migrateUser') {
+        // WSL 会话迁移用户：弹弹窗选目标用户（监听用户列表去掉当前用户）
+        setMigrate({ kind: 'user', sel, toUser: '' })
         return
       }
       if (action === 'delete') {
@@ -565,6 +673,11 @@ export default function App(): JSX.Element {
     },
     [openSession, refreshFull]
   )
+
+  // 目录右键「迁移目录…」：弹弹窗输入新路径，整工作区挪过去 + 改写 jsonl 里的 cwd。
+  const onMigrateDir = useCallback((ws: Workspace) => {
+    setMigrate({ kind: 'dir', ws, newCwd: ws.cwd })
+  }, [])
 
   // 批量关闭：停掉选中里所有 live 会话（可视化进程 + TUI pty），清 openTui。
   // 非 live 的本来就是关着的，不动。
@@ -709,6 +822,7 @@ export default function App(): JSX.Element {
           onSelect={openSession}
           onAction={onSessionAction}
           onNewInDir={(ws) => setNewInDir(ws)}
+          onMigrateDir={onMigrateDir}
           onCloseAll={closeAllSessions}
           onRefresh={refreshFull}
           onBatchClose={onBatchClose}
@@ -903,27 +1017,137 @@ export default function App(): JSX.Element {
               </button>
               <button
                 className="btn primary"
-                onClick={() => {
-                  const { sel, title, extra, settingsPath, fullPermissions } = settings
+                onClick={async () => {
+                  const { sel, title, extra, settingsPath, fullPermissions, oldSettingsPath, oldExtra } = settings
                   setSettings(null)
                   const args = extra
                     .split(/\s+/)
                     .map((s) => s.trim())
                     .filter(Boolean)
-                  api
-                    .saveMeta(
-                      sel.wsDir,
-                      sel.sessionId,
-                      { title, extraArgs: args, settingsPath: settingsPath.trim(), fullPermissions },
-                      sel.host,
-                      sel.wslUser
-                    )
-                    .then(refreshFull)
+                  const newSettingsPath = settingsPath.trim()
+                  // settings 文件 / 额外参数变了，且该会话正在跑 → 活进程不会自动换配置
+                  // （--settings 只在 spawn 时读），需重启才生效。先确认再重启。
+                  const changed =
+                    newSettingsPath !== oldSettingsPath.trim() || extra.trim() !== oldExtra.trim()
+                  const live = sel.live || (await isSessionLive(sel))
+                  if (changed && live) {
+                    if (
+                      window.confirm(
+                        'settings 文件 / 额外参数已修改，但该会话正在运行。\n\n新配置需重启会话进程才生效（会中断当前回合）。\n\n现在重启吗？'
+                      )
+                    ) {
+                      await restartSession(sel, newSettingsPath, args)
+                    }
+                  }
+                  await api.saveMeta(
+                    sel.wsDir,
+                    sel.sessionId,
+                    { title, extraArgs: args, settingsPath: newSettingsPath, fullPermissions },
+                    sel.host,
+                    sel.wslUser
+                  )
+                  refreshFull()
                 }}
               >
                 保存
               </button>
             </div>
+          </div>
+        </div>
+      )}
+      {migrate && (
+        <div className="modal-backdrop" onClick={() => setMigrate(null)}>
+          <div className="modal" onClick={(e) => e.stopPropagation()}>
+            {migrate.kind === 'dir' ? (
+              <>
+                <h3>迁移目录</h3>
+                <div className="form-hint">
+                  把整个工作区（{migrate.ws.sessions.length} 个会话）挪到新路径，并改写会话记录里的
+                  工作目录。目标已存在同名会话时按"较新者"保留。
+                </div>
+                <label>新工作目录</label>
+                <input
+                  autoFocus
+                  value={migrate.newCwd}
+                  onChange={(e) => setMigrate((p) => (p && p.kind === 'dir' ? { ...p, newCwd: e.target.value } : p))}
+                  placeholder={migrate.ws.host === 'wsl' ? '/mnt/d/... 或 WSL 内路径' : 'D:\\... 新路径'}
+                />
+                <div className="actions">
+                  <button className="btn" onClick={() => setMigrate(null)}>
+                    取消
+                  </button>
+                  <button
+                    className="btn primary"
+                    disabled={!migrate.newCwd.trim()}
+                    onClick={() => {
+                      const ws = migrate.ws
+                      const newCwd = migrate.newCwd.trim()
+                      setMigrate(null)
+                      api
+                        .migrateWorkspace(ws.host, ws.dir, ws.host === 'wsl' ? ws.sessions[0]?.wslUser : undefined, ws.cwd, newCwd)
+                        .then((r: { moved: number; conflicts: string[] }) => {
+                          setToast(`已迁移 ${r.moved} 个会话${r.conflicts.length ? `（${r.conflicts.join('；')}）` : ''}`)
+                          setTimeout(() => setToast(''), 3000)
+                          refreshFull()
+                        })
+                        .catch((e: any) => setErrMsg(`迁移目录失败：${e?.message ?? String(e)}`))
+                    }}
+                  >
+                    迁移
+                  </button>
+                </div>
+              </>
+            ) : (
+              <>
+                <h3>迁移用户</h3>
+                <div className="form-hint">
+                  把会话「{migrate.sel.title}」挪到目标 WSL 用户的会话存储下（不改工作目录）。
+                  目标用户已有同名会话时按"较新者"保留。
+                </div>
+                <label>目标用户</label>
+                <select
+                  autoFocus
+                  value={migrate.toUser}
+                  onChange={(e) => setMigrate((p) => (p && p.kind === 'user' ? { ...p, toUser: e.target.value } : p))}
+                >
+                  <option value="">选择用户…</option>
+                  {/* 默认用户（空串）永远可作目标；监听用户去掉当前所属用户 */}
+                  {['', ...wslUsers]
+                    .filter((u) => u !== (migrate.sel.wslUser ?? ''))
+                    .map((u) => (
+                      <option key={u || 'default'} value={u}>
+                        {u || '默认用户'}
+                      </option>
+                    ))}
+                </select>
+                {['', ...wslUsers].filter((u) => u !== (migrate.sel.wslUser ?? '')).length === 0 && (
+                  <div className="form-hint">没有其它监听用户。可在「设置」里添加 WSL 监听用户。</div>
+                )}
+                <div className="actions">
+                  <button className="btn" onClick={() => setMigrate(null)}>
+                    取消
+                  </button>
+                  <button
+                    className="btn primary"
+                    disabled={!migrate.toUser}
+                    onClick={() => {
+                      const { sel, toUser } = migrate
+                      setMigrate(null)
+                      api
+                        .migrateSessionUser(sel.wsDir, sel.wslUser ?? '', toUser, sel.sessionId)
+                        .then((r: { conflicts: string[] }) => {
+                          setToast(`已迁移会话到用户 ${toUser}${r.conflicts.length ? `（${r.conflicts.join('；')}）` : ''}`)
+                          setTimeout(() => setToast(''), 3000)
+                          refreshFull()
+                        })
+                        .catch((e: any) => setErrMsg(`迁移用户失败：${e?.message ?? String(e)}`))
+                    }}
+                  >
+                    迁移
+                  </button>
+                </div>
+              </>
+            )}
           </div>
         </div>
       )}
@@ -941,6 +1165,17 @@ export default function App(): JSX.Element {
             />
             <div className="form-hint">
               自动轮询只重读运行中的会话（死会话吃缓存）；改完立即生效。
+            </div>
+            <label>默认显示模式（会话没单独设模式时，打开 / 新建按它来）</label>
+            <select
+              value={defaultModeInput}
+              onChange={(e) => setDefaultModeInput(e.target.value as 'tui' | 'visual')}
+            >
+              <option value="tui">TUI（终端）</option>
+              <option value="visual">可视化</option>
+            </select>
+            <div className="form-hint">
+              每个会话可在右上角 TUI / 可视化 切换里单独设，切换即记住（下次打开沿用）。
             </div>
             <label>WSL 监听用户（会话列表会读这些用户下的会话；留空 = 只默认用户）</label>
             <div className="wsl-users">
@@ -993,9 +1228,14 @@ export default function App(): JSX.Element {
                 onClick={() => {
                   const ms = Math.max(1000, parseInt(refreshMsInput, 10) || 5000)
                   setRefreshMsInput(String(ms))
-                  api.settingsSet({ refreshMs: ms, wslUsers }).then((s: { refreshMs: number }) => {
-                    setRefreshMs(s.refreshMs)
-                  })
+                  api
+                    .settingsSet({ refreshMs: ms, wslUsers, defaultMode: defaultModeInput })
+                    .then((s: { refreshMs: number; defaultMode?: 'tui' | 'visual' }) => {
+                      setRefreshMs(s.refreshMs)
+                      const dm = s.defaultMode === 'visual' ? 'visual' : 'tui'
+                      setDefaultMode(dm)
+                      setDefaultModeInput(dm)
+                    })
                   setShowSettings(false)
                 }}
               >

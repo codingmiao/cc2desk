@@ -22,7 +22,7 @@ contextBridge.exposeInMainWorld('cc2desk', {
   saveMeta: (
     wsDir: string,
     sessionId: string,
-    meta: { title?: string; extraArgs?: string[]; settingsPath?: string; fullPermissions?: boolean },
+    meta: { title?: string; extraArgs?: string[]; settingsPath?: string; fullPermissions?: boolean; mode?: 'tui' | 'visual' },
     host: string,
     wslUser?: string
   ) => ipcRenderer.invoke('session:saveMeta', wsDir, sessionId, meta, host, wslUser),
@@ -30,13 +30,20 @@ contextBridge.exposeInMainWorld('cc2desk', {
     ipcRenderer.invoke('session:delete', wsDir, sessionId, host, wslUser),
   copySession: (wsDir: string, sessionId: string, host: string, wslUser?: string) =>
     ipcRenderer.invoke('session:copy', wsDir, sessionId, host, wslUser),
+  // 迁移目录（Windows + WSL）：整工作区挪到新路径编码目录 + 改写 jsonl 里的 cwd。
+  migrateWorkspace: (host: string, dir: string, wslUser: string | undefined, oldCwd: string, newCwd: string) =>
+    ipcRenderer.invoke('ws:migrate', host, dir, wslUser, oldCwd, newCwd),
+  // 迁移用户（仅 WSL，会话级）：把某会话挪到目标用户的 projects 根。
+  migrateSessionUser: (dir: string, fromUser: string, toUser: string, sessionId: string) =>
+    ipcRenderer.invoke('session:migrateUser', dir, fromUser, toUser, sessionId),
   home: () => ipcRenderer.invoke('app:home'),
   pickDir: () => ipcRenderer.invoke('dialog:pickDir'),
   // WSL 某用户的 $HOME（目录导航器起点）。user 空 = 默认用户。
   wslHome: (user?: string) => ipcRenderer.invoke('wsl:home', user),
   // 应用设置：读（refreshMs + wslUsers）/ 改（合并写 + 落盘 + 应用）。
   settingsGet: () => ipcRenderer.invoke('settings:get'),
-  settingsSet: (patch: { refreshMs?: number; wslUsers?: string[] }) => ipcRenderer.invoke('settings:set', patch),
+  settingsSet: (patch: { refreshMs?: number; wslUsers?: string[]; defaultMode?: 'tui' | 'visual' }) =>
+    ipcRenderer.invoke('settings:set', patch),
   // 托管配置文件（<data>/settings-files/*.json）：会话可直接选一个当 settings
   settingsFilesList: () => ipcRenderer.invoke('settingsFiles:list'),
   settingsFilesRead: (name: string) => ipcRenderer.invoke('settingsFiles:read', name),
