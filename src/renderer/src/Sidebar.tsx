@@ -13,9 +13,10 @@ export interface SessionSel {
   extraArgs?: string[]
   settingsPath?: string
   fullPermissions?: boolean
+  mode?: 'tui' | 'visual'
 }
 
-export type SessionAction = 'toggle' | 'copy' | 'settings' | 'delete'
+export type SessionAction = 'toggle' | 'copy' | 'settings' | 'delete' | 'migrateUser'
 
 interface Props {
   workspaces: Workspace[]
@@ -30,9 +31,12 @@ interface Props {
     extraArgs?: string[]
     settingsPath?: string
     fullPermissions?: boolean
+    mode?: 'tui' | 'visual'
   }) => void
   onAction: (action: SessionAction, sel: SessionSel) => void
   onNewInDir: (ws: Workspace) => void
+  // 目录右键「迁移目录…」：整工作区挪到新路径
+  onMigrateDir: (ws: Workspace) => void
   onCloseAll: () => void
   // 手动刷新会话列表（全量重读，poll=false）。挪到会话区，让用户看出刷新只作用于列表。
   onRefresh: () => void
@@ -131,6 +135,7 @@ export function Sidebar({
   onSelect,
   onAction,
   onNewInDir,
+  onMigrateDir,
   onCloseAll,
   onRefresh,
   onBatchClose,
@@ -242,7 +247,8 @@ export function Sidebar({
       wslUser: s.wslUser,
       extraArgs: s.extraArgs,
       settingsPath: s.settingsPath,
-      fullPermissions: s.fullPermissions
+      fullPermissions: s.fullPermissions,
+      mode: s.mode
     })
   }
 
@@ -468,6 +474,11 @@ export function Sidebar({
                     <div className="ctx-item" onClick={() => { onAction('settings', menu.sel); close() }}>
                       设置
                     </div>
+                    {menu.sel.host === 'wsl' && (
+                      <div className="ctx-item" onClick={() => { onAction('migrateUser', menu.sel); close() }}>
+                        迁移用户…
+                      </div>
+                    )}
                     <div className="ctx-item danger" onClick={() => { onAction('delete', menu.sel); close() }}>
                       删除
                     </div>
@@ -491,6 +502,15 @@ export function Sidebar({
               }}
             >
               新建会话
+            </div>
+            <div
+              className="ctx-item"
+              onClick={() => {
+                onMigrateDir(dirMenu.ws)
+                setDirMenu(null)
+              }}
+            >
+              迁移目录…
             </div>
           </div>
         </>

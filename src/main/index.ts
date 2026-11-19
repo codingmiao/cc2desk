@@ -11,15 +11,37 @@ import {
   renameSession,
   deleteSession,
   copySession,
-  saveMeta
+  saveMeta,
+  migrateWorkspace,
+  migrateSessionUser
 } from './storage'
 import { wslProjectsRoot, wslHome } from './wsl'
 import { getSettings, loadSettings, updateSettings } from './settings'
-import { startSession, startSessionIdle, sendUserMessage, stopSession, killSession, stopAllSessions, liveSessionIds, isLive } from './claude'
+import {
+  startSession,
+  startSessionIdle,
+  sendUserMessage,
+  stopSession,
+  killSession,
+  stopAllSessions,
+  liveSessionIds,
+  isLive,
+  isRunning,
+  pendingResolver
+} from './claude'
 import { startPty, writePty, resizePty, stopPty, stopPtyBySession, stopAllPty, isPtyLive, livePtyIds, ptySessionId, adoptPty, sweepOrphanConhosts, sweepDeadParentConhosts } from './pty'
 import { readFile, statFile, isDir, completeFiles, writeFile, listDir, savePastedImage } from './files'
-import { initHooks, setForeground, markIdle, setFallbackHandler, setSessionIndex, setNotifyClickHandler } from './hooks'
-import type { HostKind, StartSessionOpts } from '../shared/types'
+import {
+  initHooks,
+  setForeground,
+  markIdle,
+  setFallbackHandler,
+  setSessionIndex,
+  setNotifyClickHandler,
+  runningSessionIds
+} from './hooks'
+import type { HostKind, StartSessionOpts, PermissionRespond } from '../shared/types'
+import type { PermissionUpdate } from '@anthropic-ai/claude-agent-sdk'
 import { listSettingsFiles, readSettingsFile, writeSettingsFile, deleteSettingsFile } from './settingsFiles'
 
 // 数据目录便携化：所有运行数据（应用设置 / 钩子脚本 / 托管配置文件 / Chromium 缓存
@@ -47,12 +69,29 @@ function sendToWin(channel: string, ...args: unknown[]): void {
   }
 }
 
+// 把窗口提到前台（点系统通知时用）：后台/最小化都恢复并聚焦。
+function focusWindow(): void {
+  if (!win || win.isDestroyed()) return
+  if (win.isMinimized()) win.restore()
+  win.show()
+  win.focus()
+}
+
 // 会话文件目录：windows 用本地 projects 根，wsl 用 UNC 根（//wsl.localhost/<distro>/...）。
 // workspaceDir 是编码后的目录名（如 D--IDEA-me-... 或 -mnt-d-IDEA-me-...）。
 // wsl 按会话自己的 wslUser 定位（空 = 默认用户），不再用全局单值。
 async function sessionDir(workspaceDir: string, host: string, wslUser?: string): Promise<string> {
   const root = host === 'wsl' ? (await wslProjectsRoot(wslUser)) ?? projectsRoot() : projectsRoot()
   return path.join(root, workspaceDir)
+}
+
+// 当前活着的 sessionId 集合（可视化进程 + TUI pty）。迁移前用它做 live 守卫。
+function liveIdSet(): Set<string> {
+  const live = new Set(liveSessionIds())
+  for (const pid of livePtyIds()) {
+    if (pid.startsWith('tui-')) live.add(ptySessionId(pid))
+  }
+  return live
 }
 
 // 应用图标：放项目根（app.getAppPath() 下），dev 与打包后都能解析到。
@@ -96,10 +135,7 @@ function registerIpc(): void {
   // ptyId 形如 `tui-<sessionId>`，映射回 sessionId 后并入 live 集合。
   // poll=true（自动轮询）→ 死会话吃缓存（0 IO），只重读 live；poll=false（手动刷新/变更）→ 全量重读。
   ipcMain.handle('ws:list', async (_e, poll: boolean) => {
-    const live = new Set(liveSessionIds())
-    for (const pid of livePtyIds()) {
-      if (pid.startsWith('tui-')) live.add(ptySessionId(pid))
-    }
+    const live = liveIdSet()
     // Windows + WSL 工作区合并（WSL 无发行版时返回空，不影响 Windows）
     const [win, wsl] = await Promise.all([listWorkspaces(live, poll), listWorkspacesWsl(live, poll)])
     const all = [...win, ...wsl]
@@ -109,6 +145,29 @@ function registerIpc(): void {
     setSessionIndex(idx)
     return all
   })
+
+  // 迁移目录（Windows + WSL）：整工作区挪到新路径编码目录 + 改写 jsonl 里的 cwd。
+  ipcMain.handle(
+    'ws:migrate',
+    async (_e, host: string, dir: string, wslUser: string | undefined, oldCwd: string, newCwd: string) => {
+      return migrateWorkspace({
+        host: host as HostKind,
+        dir,
+        wslUser,
+        oldCwd,
+        newCwd,
+        liveIds: liveIdSet()
+      })
+    }
+  )
+
+  // 迁移用户（仅 WSL，会话级）：把某会话挪到目标用户的 projects 根。
+  ipcMain.handle(
+    'session:migrateUser',
+    async (_e, dir: string, fromUser: string, toUser: string, sessionId: string) => {
+      return migrateSessionUser({ dir, fromUser, toUser, sessionId, liveIds: liveIdSet() })
+    }
+  )
 
   // 读某会话历史
   ipcMain.handle(
@@ -158,6 +217,20 @@ function registerIpc(): void {
     killSession(sessionId)
   })
 
+  // 权限卡片答复（内置模式）：renderer 点 允许/拒绝/总是允许 → 解 canUseTool 的挂起。
+  // 幂等：resolver 取出即删，重复提交（双击）第二次返回 false，不炸。
+  ipcMain.handle('session:permRespond', (_e, r: PermissionRespond) => {
+    const resolve = pendingResolver(r.sessionId, r.toolUseID)
+    if (!resolve) return false // 已被兜底 resolve（会话关闭）或从未存在
+    resolve(
+      r.behavior === 'allow'
+        ? { behavior: 'allow', updatedPermissions: r.updatedPermissions as PermissionUpdate[] | undefined }
+        : { behavior: 'deny', message: r.message ?? '用户在 cc2desk 中拒绝了此操作' }
+    )
+    sendToWin('session:event', { type: 'permission-resolved', sessionId: r.sessionId, toolUseID: r.toolUseID })
+    return true
+  })
+
   // 查询是否 live
   ipcMain.handle('session:isLive', (_e, sessionId: string) => isLive(sessionId))
 
@@ -180,7 +253,7 @@ function registerIpc(): void {
       _e,
       workspaceDir: string,
       sessionId: string,
-      meta: { title?: string; extraArgs?: string[]; settingsPath?: string; fullPermissions?: boolean },
+      meta: { title?: string; extraArgs?: string[]; settingsPath?: string; fullPermissions?: boolean; mode?: 'tui' | 'visual' },
       host: string,
       wslUser?: string
     ) => {
@@ -198,12 +271,13 @@ function registerIpc(): void {
     }
   )
 
-  // 复制会话（保留上下文，返回新 sessionId）
+  // 复制会话（保留上下文，返回新 sessionId）。WSL 侧新 jsonl 以目标用户身份在 WSL 内落盘
+  // （9P 写会成 root 属主 → claude 写不了 → /compact EACCES），所以把 host/wslUser 传下去。
   ipcMain.handle(
     'session:copy',
     async (_e, workspaceDir: string, sessionId: string, host: string, wslUser?: string) => {
       const dir = await sessionDir(workspaceDir, host, wslUser)
-      return await copySession(dir, sessionId)
+      return await copySession(dir, sessionId, host as HostKind, wslUser)
     }
   )
 
@@ -229,7 +303,10 @@ function registerIpc(): void {
   )
   ipcMain.handle('settingsFiles:delete', (_e, name: string) => deleteSettingsFile(name))
   // 应用设置：改（合并写 + 落盘 + 应用）。返回新设置供 UI 回显。
-  ipcMain.handle('settings:set', (_e, patch: { refreshMs?: number; wslUsers?: string[] }) => updateSettings(patch))
+  ipcMain.handle(
+    'settings:set',
+    (_e, patch: { refreshMs?: number; wslUsers?: string[]; defaultMode?: 'tui' | 'visual' }) => updateSettings(patch)
+  )
 
   // 列项目自定义斜杠命令（/ 补全菜单用）
   ipcMain.handle('commands:list', (_e, cwd: string) => listCommands(cwd))
@@ -334,7 +411,11 @@ app.whenReady().then(() => {
   // WSL 回调走文件兜底时，通知用户（不静默）
   setFallbackHandler((msg) => sendToWin('hooks:fallback', msg))
   // 点系统通知 → 让 renderer 切到该会话
-  setNotifyClickHandler((sessionId) => sendToWin('hooks:notifyClick', sessionId))
+  // 点通知：先把窗口提到前台（后台/最小化都恢复），再切到该会话。
+  setNotifyClickHandler((sessionId) => {
+    focusWindow()
+    sendToWin('hooks:notifyClick', sessionId)
+  })
   app.on('activate', () => {
     if (BrowserWindow.getAllWindows().length === 0) createWindow()
   })
@@ -342,6 +423,33 @@ app.whenReady().then(() => {
 
 app.on('window-all-closed', () => {
   if (process.platform !== 'darwin') app.quit()
+})
+
+// 退出警告（G 组 / P1-9）：有会话任务在跑时，关窗/Ctrl+Q 先确认。
+// quitting 标志：用户点"退出"后置 true，before-quit 二次进入直接放行（无死循环）。
+// 无任务在跑 → 直接 return，退出路径与现状完全一致（G3）。
+let quitting = false
+app.on('before-quit', (e) => {
+  if (quitting) return
+  // 在跑 = 状态机 running/needs-confirm（两模式共用）∩ 仍 live（滤掉已关闭会话的陈旧状态）。
+  const running = runningSessionIds()
+  const live = liveIdSet()
+  let n = 0
+  for (const id of running) if (live.has(id)) n++
+  if (n === 0) return
+  e.preventDefault()
+  const r = dialog.showMessageBoxSync(win!, {
+    type: 'warning',
+    title: 'cc2desk',
+    message: `有 ${n} 个会话任务在运行，退出会中断。仍要退出？`,
+    buttons: ['退出', '取消'],
+    defaultId: 1,
+    cancelId: 1
+  })
+  if (r === 0) {
+    quitting = true
+    app.quit() // 二次进入 before-quit 时 quitting=true → 放行 → will-quit 杀进程
+  }
 })
 
 // 退出前同步销毁所有子进程，避免 ConPTY 控制台宿主（conhost.exe）/ wsl.exe 残留。

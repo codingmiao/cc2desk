@@ -1,19 +1,94 @@
-// 驱动 claude CLI 子进程（stream-json 协议）。
-// Phase 1 只做 Windows host。WSL/SSH 在 Phase 2 用同一套协议扩展。
-import { spawn, type ChildProcess } from 'child_process'
-import crypto from 'crypto'
+// 内置模式引擎：用 @anthropic-ai/claude-agent-sdk 的 query() 驱动 claude。
+// 只服务 Windows 会话（WSL/SSH 的内置已砍掉，终端模式不经过本模块）。
+//
+// 与旧版（spawn claude --input-format stream-json）的区别：
+//   - 权限请求从"CLI 在 stdin 上干等"变成进程内回调 canUseTool → 弹权限卡片；
+//   - 多轮输入走流式输入泵 InputPump（AsyncIterable<SDKUserMessage>）；
+//   - 状态机由消息流显式驱动（applyStreamEvent），不再靠 HTTP 钩子。
+// 公共 API 签名与旧版一致（index.ts 调用点零改动）：
+//   startSession / startSessionIdle / sendUserMessage / stopSession /
+//   killSession / isLive / liveSessionIds / stopAllSessions
+// 新增：pendingResolver（permRespond 用）、isRunning（退出警告用）。
 import { parseEvent } from './storage'
-import { wslDistro, toLinuxPath, shQuote } from './wsl'
-import { resolveSettingsPath, extractSettingsArg, warnSettingsConflict } from './hooks'
-import type { LiveEvent, SessionStatus, StartSessionOpts } from '../shared/types'
+import { extractSettingsArg, applyStreamEvent } from './hooks'
+import type {
+  LiveEvent,
+  SessionStatus,
+  StartSessionOpts,
+  PermissionRequest
+} from '../shared/types'
+import type {
+  Query,
+  Options,
+  SDKUserMessage,
+  PermissionResult,
+  CanUseTool
+} from '@anthropic-ai/claude-agent-sdk'
 
+// ---- SDK 动态加载（ESM-only，CJS main 里用 import()）----
+// SDK 在 dependencies 里 → externalizeDepsPlugin 自动 external，运行时从 node_modules 解析。
+// 缓存：整个进程只 import 一次。
+let sdk: typeof import('@anthropic-ai/claude-agent-sdk') | null = null
+async function loadSdk(): Promise<typeof import('@anthropic-ai/claude-agent-sdk')> {
+  if (!sdk) sdk = await import('@anthropic-ai/claude-agent-sdk')
+  return sdk
+}
+
+// ---- 流式输入泵：统一"首条 + 后续"两条路径 ----
+// promise 队列实现 AsyncIterable<SDKUserMessage>：有数据吐数据，无数据挂起等 push。
+// query({ prompt: pump }) 让 SDK 把它当输入流读；kill 时 end() 让迭代自然结束。
+class InputPump implements AsyncIterable<SDKUserMessage> {
+  private queue: SDKUserMessage[] = []
+  private notify: (() => void) | null = null
+  private ended = false
+  private err: Error | null = null
+
+  push(msg: SDKUserMessage): void {
+    if (this.ended) return
+    this.queue.push(msg)
+    if (this.notify) {
+      const n = this.notify
+      this.notify = null
+      n()
+    }
+  }
+
+  end(err?: Error): void {
+    if (this.ended) return
+    this.ended = true
+    this.err = err ?? null
+    if (this.notify) {
+      const n = this.notify
+      this.notify = null
+      n()
+    }
+  }
+
+  async *[Symbol.asyncIterator](): AsyncGenerator<SDKUserMessage> {
+    for (;;) {
+      while (this.queue.length > 0) {
+        yield this.queue.shift()!
+      }
+      if (this.ended) {
+        if (this.err) throw this.err
+        return
+      }
+      await new Promise<void>((resolve) => {
+        this.notify = resolve
+      })
+    }
+  }
+}
+
+// ---- 会话句柄 ----
 interface LiveSession {
-  id: string
-  proc: ChildProcess
+  id: string // sessionId（system/init 回填后有效；startSessionIdle 用已知 resumeId 预注册）
   status: SessionStatus
-  lineBuf: string
   emit: (e: LiveEvent) => void
-  host: StartSessionOpts['host']
+  q?: Query // query() 返回的异步生成器句柄（创建后赋值）
+  pump: InputPump // 流式输入泵（多轮的载体）
+  pendingPerms: Map<string, (r: PermissionResult) => void> // toolUseID → resolver
+  models?: string[] // P2：supportedModels() 懒加载缓存
 }
 
 const sessions = new Map<string, LiveSession>()
@@ -26,235 +101,303 @@ export function isLive(sessionId: string): boolean {
   return sessions.has(sessionId)
 }
 
+// 退出警告用：内置会话是否"在跑"（running / 等权限）。
+export function isRunning(sessionId: string): boolean {
+  const s = sessions.get(sessionId)
+  return !!s && (s.status === 'running' || s.status === 'waiting-permission')
+}
+
 function setStatus(s: LiveSession, status: SessionStatus): void {
   s.status = status
   s.emit({ type: 'status', sessionId: s.id, status })
 }
 
-// 构造启动命令。windows：claude.cmd + shell。wsl：wsl -d <distro> -- bash -c 'cd <cwd> && exec claude ...'。
-// 返回 { cmd, args, shell, cwd }。wsl 的真实工作目录由 bash -c 里的 cd 设置；
-// spawn 的 cwd 必须是 Windows 有效路径（linux 路径会让 spawn 抛 ENOENT），所以 wsl 不传 cwd。
-async function buildSpawn(opts: StartSessionOpts): Promise<{ cmd: string; args: string[]; shell: boolean; cwd?: string }> {
-  const flags = ['--input-format', 'stream-json', '--output-format', 'stream-json', '--verbose']
-  if (opts.resumeId) flags.push('--resume', opts.resumeId)
-  // 额外参数里可能带 --settings <path>（用户习惯）：抽出来和"settings 路径"字段二选一
-  // 走统一合并——不抽的话会和我们自动追加的 --settings 重复，用户的被覆盖。
-  const { rest: extraArgs, settingsPath: settingsFromArgs } = extractSettingsArg(opts.extraArgs)
-  if (extraArgs.length) flags.push(...extraArgs)
-  // 完全权限：bypass permissions（会话级，sidecar 持久化）
-  if (opts.fullPermissions) flags.push('--dangerously-skip-permissions')
-  // 两处同时填了 settings：字段优先，但要让用户知道额外参数里那份被忽略了
-  if (opts.settingsPath && settingsFromArgs) {
-    warnSettingsConflict(`「settings 路径」和「额外参数」里的 --settings 同时存在，已用前者：${opts.settingsPath}`)
-  }
-  // 状态监测钩子：--settings 指向含 cc2desk 钩子的文件（与用户全局/项目 settings 自动合并，已实测共存）
-  const settingsPath = await resolveSettingsPath(opts.host, opts.settingsPath || settingsFromArgs)
-  // 路径可能含空格（Windows 用户名带空格 → /mnt/c/Users/My Name/... 或 C:\...\My Set.json）。
-  // WSL 分支拼 bash -c 字符串、Windows 分支 shell:true（Node 不给参数自动加引号），
-  // 都会按空格拆参数，这里手动加引号。
-  flags.push('--settings', opts.host === 'wsl' ? shQuote(settingsPath) : `"${settingsPath}"`)
-
-  if (opts.host === 'wsl') {
-    const distro = (await wslDistro()) ?? ''
-    // 按会话自己的 wslUser 起（空 = 默认用户），不再用全局单值（修掉 resume 用错用户）。
-    const userArgs = opts.wslUser ? ['-u', opts.wslUser] : []
-    const linuxCwd = toLinuxPath(opts.cwd)
-    const inner = `cd ${shQuote(linuxCwd)} && exec claude ${flags.join(' ')}`
-    // 不用 `wsl --cd`（对 /mnt 路径有 bug），用 bash -c 包一层 cd。
-    // 指定了 WSL 用户就 -u <user>，让 claude 以该用户身份跑（会话落该用户 home 下）。
-    return { cmd: 'wsl', args: ['-d', distro, ...userArgs, '--', 'bash', '-c', inner], shell: false }
-  }
-
-  // Windows 坑：claude 是 npm shim，必须用 claude.cmd + shell:true
-  return { cmd: 'claude.cmd', args: flags, shell: true, cwd: opts.cwd }
+// permRespond 用：取出并删除某条权限请求的 resolver（取出即删 → 双击/重复提交幂等）。
+// 返回 null = 已被兜底 resolve（会话关闭）或从未存在。
+export function pendingResolver(
+  sessionId: string,
+  toolUseID: string
+): ((r: PermissionResult) => void) | null {
+  const s = sessions.get(sessionId)
+  if (!s) return null
+  const resolve = s.pendingPerms.get(toolUseID)
+  if (!resolve) return null
+  s.pendingPerms.delete(toolUseID)
+  return resolve
 }
 
-// 启动会话并发出第一条消息，等 system/init 拿到真实 session_id 后 resolve。
-// 关键：stream-json 的 init 事件要等第一条输入才发，所以这里必须带 firstMessage，
-// 否则干等 init 会死锁。renderer 拿到的 id 与 jsonl 文件名一致，和左侧树对得上。
+// ---- opts → SDK Options ----
+// 映射（见 DESIGN-DETAIL §2.2）：
+//   cwd → cwd；resumeId → resume；settingsPath → extraArgs['settings']（用户文件原样，
+//   不合并 cc2desk 钩子——内置会话状态机由消息流驱动，注入钩子会双驱动）；
+//   extraArgs string[] → Record（'--foo'→'foo'，值跟在后）；
+//   fullPermissions → permissionMode:'bypassPermissions' + allowDangerouslySkipPermissions
+//   （此时 canUseTool 不会被调）；固定 includePartialMessages:true + canUseTool。
+// 注意：prompt 不在 Options 里，是 query() 的顶层参数（见 startSession）。
+function buildSdkOptions(opts: StartSessionOpts, canUseTool: CanUseTool): Options {
+  const { rest: extraArgs, settingsPath: settingsFromArgs } = extractSettingsArg(opts.extraArgs)
+  const extra: Record<string, string | null> = {}
+  for (let i = 0; i < extraArgs.length; i++) {
+    const a = extraArgs[i]
+    if (a.startsWith('--') && i + 1 < extraArgs.length && !extraArgs[i + 1].startsWith('--')) {
+      extra[a.slice(2)] = extraArgs[i + 1]
+      i++
+    } else if (a.startsWith('--')) {
+      extra[a.slice(2)] = null
+    }
+  }
+  // settings 路径：字段优先（与旧版一致），额外参数里那份已被 extractSettingsArg 抽走。
+  const settingsPath = opts.settingsPath || settingsFromArgs
+  if (settingsPath) extra['settings'] = settingsPath
+
+  const o: Options = {
+    cwd: opts.cwd,
+    includePartialMessages: true,
+    canUseTool,
+    extraArgs: extra
+  }
+  if (opts.resumeId) o.resume = opts.resumeId
+  if (opts.fullPermissions) {
+    o.permissionMode = 'bypassPermissions'
+    o.allowDangerouslySkipPermissions = true
+  }
+  return o
+}
+
+// ---- 消息循环（唯一的分发中枢）----
+// for-await 遍历 query() 的异步生成器：
+//   system/init → 回填 session_id、注册、resolve startPromise
+//   其余 → parseEvent 归一化 → emit；并按消息流驱动状态机（§3.3）
+// 循环自然退出（query 结束 / 进程退出）→ 从 sessions 移除 + status 事件。
+async function runMessageLoop(
+  s: LiveSession,
+  resolveId: (id: string) => void,
+  rejectId: (e: Error) => void
+): Promise<void> {
+  const q = s.q!
+  let settled = false
+  // 只有"等 init 回填 id"的新会话（s.id 为空）才需要超时。
+  // startSessionIdle 的 s.id 已预置为 resumeId：init 不来（或迟迟不来）也不该杀它，
+  // 否则点开已有会话 15s 后进程被误杀（B5 回归）。
+  const timeout = s.id
+    ? null
+    : setTimeout(() => {
+        if (!settled) {
+          settled = true
+          // 超时：init 没来 → 清理 + reject
+          s.pump.end()
+          void q.return().catch(() => {})
+          rejectId(new Error('claude 未返回 session_id（15s 超时）'))
+        }
+      }, 15000)
+  try {
+    for await (const msg of q) {
+      if (msg.type === 'system' && msg.subtype === 'init') {
+        const sid = (msg as { session_id?: string }).session_id
+        if (sid && !s.id) {
+          // 新会话：init 带回真实 session_id，回填 + 注册
+          s.id = sid
+          sessions.set(s.id, s)
+        }
+        if (!settled) {
+          settled = true
+          if (timeout) clearTimeout(timeout)
+          resolveId(s.id)
+        }
+        continue
+      }
+      // 其余消息：归一化 + 下发
+      const msgs = parseEvent(msg)
+      for (const m of msgs) s.emit({ type: 'event', sessionId: s.id, event: m })
+      // 状态机驱动点（§3.3）
+      if (msg.type === 'assistant') {
+        const c = (msg as { message?: { content?: unknown[] } }).message?.content
+        if (Array.isArray(c) && c.some((b) => (b as { type?: string })?.type === 'tool_use')) {
+          applyStreamEvent(s.id, 'PreToolUse')
+        }
+      } else if (msg.type === 'result') {
+        applyStreamEvent(s.id, 'Stop')
+        setStatus(s, 'idle')
+      }
+    }
+  } catch (e) {
+    // query 抛错（子进程崩溃 / 协议错误）
+    if (!settled) {
+      settled = true
+      if (timeout) clearTimeout(timeout)
+      rejectId(e instanceof Error ? e : new Error(String(e)))
+    } else {
+      s.emit({ type: 'error', sessionId: s.id, message: e instanceof Error ? e.message : String(e) })
+      setStatus(s, 'error')
+    }
+  } finally {
+    if (timeout) clearTimeout(timeout)
+    // 循环退出 = 进程结束。若该句柄仍是当前会话（没被 kill 换掉）→ 移除 + 通知。
+    if (sessions.get(s.id) === s) {
+      sessions.delete(s.id)
+      if (s.status !== 'stopped') setStatus(s, 'stopped')
+    }
+  }
+}
+
+// ---- canUseTool（权限中介，P1 灵魂）----
+// SDK 在工具需要授权时回调这里。我们：置 waiting-permission → 驱动状态机（蓝 needs-confirm
+// + 系统通知）→ emit 权限卡片 → 挂起等 renderer 答复（permRespond 解）。
+// 始终显式返回 allow / deny（绝不返回 null）——我们要弹卡片，不交给 SDK 默认。
+function makeCanUseTool(s: LiveSession): CanUseTool {
+  return async (toolName, input, o) => {
+    s.status = 'waiting-permission'
+    applyStreamEvent(s.id, 'Notification', 'permission_prompt')
+    s.emit({ type: 'status', sessionId: s.id, status: 'waiting-permission' })
+    const request: PermissionRequest = {
+      sessionId: s.id,
+      toolUseID: o.toolUseID,
+      toolName,
+      input,
+      title: o.title,
+      description: o.description,
+      suggestions: o.suggestions
+    }
+    s.emit({ type: 'permission', sessionId: s.id, request })
+    const decision = await new Promise<PermissionResult>((resolve) => {
+      s.pendingPerms.set(o.toolUseID, resolve)
+    })
+    // 解开后：状态由后续 PreToolUse（assistant tool_use）拉回 running
+    return decision
+  }
+}
+
+// ---- 启动会话并发出第一条消息，等 system/init 拿到真实 session_id 后 resolve ----
+// host 兜底：非 windows → 立即 emit error + reject（UI 已挡，这是双保险）。
 export function startSession(
   opts: StartSessionOpts,
   firstMessage: string,
   emit: (e: LiveEvent) => void
 ): Promise<string> {
-  return new Promise((resolve, reject) => {
-    let settled = false
-    buildSpawn(opts).then(({ cmd, args, shell, cwd }) => {
-      const proc = spawn(cmd, args, { cwd, shell, stdio: ['pipe', 'pipe', 'pipe'] })
-      const s: LiveSession = { id: '', proc, status: 'running', lineBuf: '', emit, host: opts.host }
-
-    // 立刻发第一条消息，触发 init
-    proc.stdin?.write(JSON.stringify({ type: 'user', message: { role: 'user', content: firstMessage } }) + '\n')
-
-    const timeout = setTimeout(() => {
-      if (!settled) {
-        settled = true
-        try {
-          proc.kill()
-        } catch {
-          /* ignore */
-        }
-        reject(new Error('claude 未返回 session_id（15s 超时）'))
-      }
-    }, 15000)
-
-    proc.stdout?.on('data', (chunk: Buffer) => {
-      s.lineBuf += chunk.toString('utf8')
-      let nl: number
-      while ((nl = s.lineBuf.indexOf('\n')) !== -1) {
-        const line = s.lineBuf.slice(0, nl).replace(/\r$/, '')
-        s.lineBuf = s.lineBuf.slice(nl + 1)
-        if (!line.trim()) continue
-        let ev: any
-        try {
-          ev = JSON.parse(line)
-        } catch {
-          continue
-        }
-        if (ev.type === 'system' && ev.subtype === 'init' && ev.session_id) {
-          s.id = ev.session_id
-          sessions.set(s.id, s)
-          if (!settled) {
-            settled = true
-            clearTimeout(timeout)
-            resolve(s.id)
-          }
-        }
-        for (const m of parseEvent(ev)) emit({ type: 'event', sessionId: s.id || 'pending', event: m })
-        if (ev.type === 'result') setStatus(s, 'idle')
-      }
-    })
-
-    proc.stderr?.on('data', (d: Buffer) => {
-      const t = d.toString('utf8').trim()
-      if (t) emit({ type: 'error', sessionId: s.id || 'pending', message: t.slice(0, 500) })
-    })
-
-    proc.on('error', (e) => {
-      emit({ type: 'error', sessionId: s.id || 'pending', message: e.message })
-      if (!settled) {
-        settled = true
-        clearTimeout(timeout)
-        reject(e)
-      } else {
-        setStatus(s, 'error')
-      }
-    })
-
-    proc.on('close', (code) => {
-      if (s.id) sessions.delete(s.id)
-      if (code !== 0 && s.status !== 'stopped') setStatus(s, 'error')
-    })
-    }).catch((e) => {
-      if (!settled) {
-        settled = true
-        reject(e)
-      }
-    })
+  return new Promise<string>(async (resolve, reject) => {
+    if (opts.host !== 'windows') {
+      emit({ type: 'error', sessionId: opts.resumeId ?? 'pending', message: 'WSL/SSH 会话只提供终端模式' })
+      reject(new Error('WSL/SSH 会话只提供终端模式'))
+      return
+    }
+    let sdkMod: typeof import('@anthropic-ai/claude-agent-sdk')
+    try {
+      sdkMod = await loadSdk()
+    } catch (e) {
+      emit({ type: 'error', sessionId: 'pending', message: `SDK 加载失败：${e instanceof Error ? e.message : String(e)}` })
+      reject(e instanceof Error ? e : new Error(String(e)))
+      return
+    }
+    const pump = new InputPump()
+    const s: LiveSession = {
+      id: '',
+      status: 'running',
+      emit,
+      pump,
+      pendingPerms: new Map()
+    }
+    const canUseTool = makeCanUseTool(s)
+    const options = buildSdkOptions(opts, canUseTool)
+    // 首条消息先入泵，query() 起进程后 SDK 会读到它 → 触发 init
+    pump.push({ type: 'user', message: { role: 'user', content: firstMessage }, parent_tool_use_id: null })
+    try {
+      s.q = sdkMod.query({ prompt: pump, options })
+    } catch (e) {
+      emit({ type: 'error', sessionId: 'pending', message: e instanceof Error ? e.message : String(e) })
+      reject(e instanceof Error ? e : new Error(String(e)))
+      return
+    }
+    void runMessageLoop(s, resolve, reject)
   })
 }
 
-// 点开即起：resume 一个已有会话但不发首条消息，让进程在后台待命。
-// 与 startSession 的区别：不发 firstMessage（stream-json 的 init 要等首条输入才发，
-// 所以这里不等 init），直接按已知 id 注册。已验证 claude 空闲（无输入）也保持存活。
-// 幂等：该 id 已活着就返回，不重复 spawn。
+// ---- 点开即起：resume 已有会话但不发首条消息，让进程在后台待命 ----
+// 与 startSession 的区别：pump 不 push（空泵挂着等首条），按已知 resumeId 预注册。
+// 幂等：该 id 已活着就返回，不重复起。
 export function startSessionIdle(opts: StartSessionOpts, emit: (e: LiveEvent) => void): void {
   if (!opts.resumeId) return
   if (sessions.has(opts.resumeId)) return
-  const id = opts.resumeId
-  buildSpawn(opts).then(({ cmd, args, shell, cwd }) => {
-    const proc = spawn(cmd, args, { cwd, shell, stdio: ['pipe', 'pipe', 'pipe'] })
-    const s: LiveSession = { id, proc, status: 'idle', lineBuf: '', emit, host: opts.host }
-    sessions.set(id, s)
-
-    proc.stdout?.on('data', (chunk: Buffer) => {
-      s.lineBuf += chunk.toString('utf8')
-      let nl: number
-      while ((nl = s.lineBuf.indexOf('\n')) !== -1) {
-        const line = s.lineBuf.slice(0, nl).replace(/\r$/, '')
-        s.lineBuf = s.lineBuf.slice(nl + 1)
-        if (!line.trim()) continue
-        let ev: any
-        try {
-          ev = JSON.parse(line)
-        } catch {
-          continue
-        }
-        for (const m of parseEvent(ev)) emit({ type: 'event', sessionId: id, event: m })
-        if (ev.type === 'result') setStatus(s, 'idle')
-      }
-    })
-
-    proc.stderr?.on('data', (d: Buffer) => {
-      const t = d.toString('utf8').trim()
-      if (t) emit({ type: 'error', sessionId: id, message: t.slice(0, 500) })
-    })
-
-    proc.on('error', (e) => {
-      emit({ type: 'error', sessionId: id, message: e.message })
-      if (sessions.get(id) === s) sessions.delete(id)
-    })
-
-    proc.on('close', (code) => {
-      if (sessions.get(id) === s) sessions.delete(id)
-      if (code !== 0 && s.status !== 'stopped') setStatus(s, 'error')
-    })
-  })
+  if (opts.host !== 'windows') {
+    emit({ type: 'error', sessionId: opts.resumeId, message: 'WSL/SSH 会话只提供终端模式' })
+    return
+  }
+  void (async () => {
+    let sdkMod: typeof import('@anthropic-ai/claude-agent-sdk')
+    try {
+      sdkMod = await loadSdk()
+    } catch (e) {
+      emit({ type: 'error', sessionId: opts.resumeId!, message: `SDK 加载失败：${e instanceof Error ? e.message : String(e)}` })
+      return
+    }
+    const pump = new InputPump()
+    const s: LiveSession = {
+      id: opts.resumeId!,
+      status: 'idle',
+      emit,
+      pump,
+      pendingPerms: new Map()
+    }
+    const canUseTool = makeCanUseTool(s)
+    const options = buildSdkOptions(opts, canUseTool)
+    sessions.set(s.id, s)
+    try {
+      s.q = sdkMod.query({ prompt: pump, options })
+    } catch (e) {
+      sessions.delete(s.id)
+      emit({ type: 'error', sessionId: s.id, message: e instanceof Error ? e.message : String(e) })
+      return
+    }
+    // idle 不等 init resolve（没有首条消息）；init 来了 runMessageLoop 会确认 id。
+    void runMessageLoop(s, () => {}, () => {})
+  })()
 }
 
-// 发送一条 user 消息
+// ---- 发送一条 user 消息 ----
 export function sendUserMessage(sessionId: string, text: string): void {
   const s = sessions.get(sessionId)
   if (!s) return
   if (s.status === 'idle' || s.status === 'running') setStatus(s, 'running')
-  s.proc.stdin?.write(JSON.stringify({ type: 'user', message: { role: 'user', content: text } }) + '\n')
+  s.pump.push({ type: 'user', message: { role: 'user', content: text }, parent_tool_use_id: null })
+  applyStreamEvent(s.id, 'UserPromptSubmit')
 }
 
-// 中止当前回合（不杀进程）：往 stdin 发一条 control_request{subtype:'interrupt'}。
-// 这是 claude stream-json 协议的中止帧（已从二进制确认：CLI 的 stdin 处理器对
-// T.request.subtype==='interrupt' 走 Me(...) 分发）。进程保持存活 → 会话仍 live（绿圆不闪），
-// 和 TUI 里 Ctrl+C 的语义一致（中止当前任务，进程继续待命）。
-// 进程不活着（已退出 / 未起）→ 无操作。
-export function interruptSession(sessionId: string): void {
+// ---- 停止会话 = 中止当前回合（不杀进程）----
+// q.interrupt()：进程内中止当前回合，进程留活 → 会话仍 live（绿点不闪），可继续发新消息。
+// 与旧版 control_request{interrupt} 语义一致（TUI Ctrl+C）。
+export function stopSession(sessionId: string): void {
   const s = sessions.get(sessionId)
   if (!s) return
-  try {
-    const frame = JSON.stringify({
-      type: 'control_request',
-      request_id: crypto.randomUUID(),
-      request: { subtype: 'interrupt' }
-    })
-    s.proc.stdin?.write(frame + '\n')
-  } catch {
-    /* stdin 已关（进程退出竞态），忽略 */
-  }
+  void s.q?.interrupt().catch(() => {
+    /* 进程已退出竞态，忽略 */
+  })
 }
 
-// 停止会话 = 中止当前回合（不杀进程）。
-// 之前这里 proc.kill() 会把进程杀掉 → 会话不再 live → 2.5s 轮询把绿圆变灰。
-// 现在改成 interrupt：进程留着待命，绿圆保持不闪绿（与 TUI Ctrl+C 一致）。
-// 真正"关闭"（杀进程）走 killSession / stopAllSessions。
-export function stopSession(sessionId: string): void {
-  interruptSession(sessionId)
-}
-
-// 关闭会话 = 真杀进程（右键"关闭" / 关闭全部 / 切到 TUI 前释放会话用）。
-// 与 stopSession（interrupt，留活）相对：这里把进程杀掉并从 sessions 移除，
-// 会话不再 live → 绿圆变灰。
+// ---- 关闭会话 = 真杀进程 ----
+// 序列（§3.1）：① pendingPerms 全部 deny 兜底（防 promise 悬挂卡死 query）
+//   ② pump.end() ③ q.return()（触发 SDK cleanup → 杀子进程）④ sessions.delete → 绿点灭。
 export function killSession(sessionId: string): void {
   const s = sessions.get(sessionId)
   if (!s) return
-  setStatus(s, 'stopped')
+  // ① 兜底 deny 所有挂起的权限请求
+  for (const resolve of s.pendingPerms.values()) {
+    resolve({ behavior: 'deny', message: '会话已关闭' })
+  }
+  s.pendingPerms.clear()
+  // ② 结束输入泵
+  s.pump.end()
+  // ③ 关闭 query（杀子进程）
   try {
-    s.proc.kill()
+    void s.q?.return().catch(() => {})
   } catch {
     /* ignore */
   }
+  // ④ 移除 + 通知
+  s.status = 'stopped'
+  s.emit({ type: 'status', sessionId: s.id, status: 'stopped' })
   sessions.delete(sessionId)
 }
 
-// 停掉所有活着的可视化会话（app 退出前调）。WSL 会话的 wsl.exe 是 electron 的子进程，
-// 不显式 kill 会在退出后残留（Windows 不自动杀子进程）。这里要真杀进程（不是 interrupt）。
+// ---- 停掉所有活着的内置会话（app 退出前调）----
 export function stopAllSessions(): void {
   for (const id of [...sessions.keys()]) killSession(id)
 }

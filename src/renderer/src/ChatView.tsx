@@ -1,5 +1,5 @@
 import { memo, useEffect, useMemo, useRef, useState } from 'react'
-import type { ChatMessage, HostKind, SessionStatus } from '../../shared/types'
+import type { ChatMessage, HostKind, PermissionRequest, SessionStatus } from '../../shared/types'
 import { Markdown } from './Markdown'
 import { ToolCard } from './ToolCard'
 import { CommandMenu, type CommandItem } from './CommandMenu'
@@ -24,6 +24,9 @@ interface Props {
   title: string
   cwd: string
   host: HostKind
+  // 权限卡片（内置模式）：当前会话挂起的权限请求；无 = 不显示。
+  pendingPerm?: PermissionRequest
+  onPermRespond?: (toolUseID: string, behavior: 'allow' | 'deny', always: boolean) => void
 }
 
 const STATUS_TEXT: Record<SessionStatus, string> = {
@@ -32,6 +35,33 @@ const STATUS_TEXT: Record<SessionStatus, string> = {
   'waiting-permission': '等待许可',
   error: '出错',
   stopped: '已停止'
+}
+
+// 权限卡片里"input 摘要"：把工具入参压成一行可读文本（Bash→command、Write→file_path…）。
+// 取最可能有信息量的字段；都没有就 JSON 截断。
+function summarizeInput(toolName: string, input: unknown): string {
+  if (input && typeof input === 'object') {
+    const o = input as Record<string, unknown>
+    const pick = (k: string): string | undefined => {
+      const v = o[k]
+      return typeof v === 'string' && v ? v : undefined
+    }
+    const line =
+      pick('command') ??
+      pick('file_path') ??
+      pick('path') ??
+      pick('url') ??
+      pick('pattern') ??
+      pick('prompt') ??
+      pick('description')
+    if (line) return line
+  }
+  try {
+    const s = JSON.stringify(input)
+    return s && s !== 'null' ? (s.length > 120 ? s.slice(0, 120) + '…' : s) : ''
+  } catch {
+    return ''
+  }
 }
 
 // 内置斜杠命令（项目自定义命令走 api.listCommands 追加）
@@ -102,7 +132,9 @@ export function ChatView({
   readOnly,
   title,
   cwd,
-  host
+  host,
+  pendingPerm,
+  onPermRespond
 }: Props): JSX.Element {
   const taRef = useRef<HTMLTextAreaElement>(null)
   const [caret, setCaret] = useState(0)
@@ -414,6 +446,35 @@ export function ChatView({
       {errMsg && (
         <div className="error-banner" title={errMsg}>
           ⚠ {errMsg}
+        </div>
+      )}
+      {pendingPerm && (
+        <div className="perm-card">
+          <div className="perm-head">
+            <span className="perm-tool">{pendingPerm.toolName}</span>
+            {pendingPerm.title && <span className="perm-title">{pendingPerm.title}</span>}
+          </div>
+          {pendingPerm.description && <div className="perm-desc">{pendingPerm.description}</div>}
+          {(() => {
+            const sum = summarizeInput(pendingPerm.toolName, pendingPerm.input)
+            return sum ? <div className="perm-input" title={sum}>{sum}</div> : null
+          })()}
+          <div className="perm-actions">
+            {pendingPerm.suggestions && pendingPerm.suggestions.length > 0 && (
+              <button
+                className="perm-btn always"
+                onClick={() => onPermRespond?.(pendingPerm.toolUseID, 'allow', true)}
+              >
+                总是允许
+              </button>
+            )}
+            <button className="perm-btn allow" onClick={() => onPermRespond?.(pendingPerm.toolUseID, 'allow', false)}>
+              允许
+            </button>
+            <button className="perm-btn deny" onClick={() => onPermRespond?.(pendingPerm.toolUseID, 'deny', false)}>
+              拒绝
+            </button>
+          </div>
         </div>
       )}
       <div

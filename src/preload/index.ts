@@ -15,6 +15,8 @@ contextBridge.exposeInMainWorld('cc2desk', {
   stop: (sessionId: string) => ipcRenderer.send('session:stop', sessionId),
   // 关闭会话 = 真杀进程（区别于 stop 的中止）。右键关闭 / 关闭全部 / 切 TUI 前用。
   kill: (sessionId: string) => ipcRenderer.send('session:kill', sessionId),
+  // 权限卡片答复（内置模式）：renderer 点 允许/拒绝/总是允许 → main 解 canUseTool 的挂起。
+  permRespond: (r: unknown) => ipcRenderer.invoke('session:permRespond', r),
   isLive: (sessionId: string) => ipcRenderer.invoke('session:isLive', sessionId),
   setForeground: (sessionId: string | null) => ipcRenderer.send('session:setForeground', sessionId),
   renameSession: (wsDir: string, sessionId: string, title: string, host: string, wslUser?: string) =>
@@ -22,7 +24,7 @@ contextBridge.exposeInMainWorld('cc2desk', {
   saveMeta: (
     wsDir: string,
     sessionId: string,
-    meta: { title?: string; extraArgs?: string[]; settingsPath?: string; fullPermissions?: boolean },
+    meta: { title?: string; extraArgs?: string[]; settingsPath?: string; fullPermissions?: boolean; mode?: 'tui' | 'visual' },
     host: string,
     wslUser?: string
   ) => ipcRenderer.invoke('session:saveMeta', wsDir, sessionId, meta, host, wslUser),
@@ -30,13 +32,20 @@ contextBridge.exposeInMainWorld('cc2desk', {
     ipcRenderer.invoke('session:delete', wsDir, sessionId, host, wslUser),
   copySession: (wsDir: string, sessionId: string, host: string, wslUser?: string) =>
     ipcRenderer.invoke('session:copy', wsDir, sessionId, host, wslUser),
+  // 迁移目录（Windows + WSL）：整工作区挪到新路径编码目录 + 改写 jsonl 里的 cwd。
+  migrateWorkspace: (host: string, dir: string, wslUser: string | undefined, oldCwd: string, newCwd: string) =>
+    ipcRenderer.invoke('ws:migrate', host, dir, wslUser, oldCwd, newCwd),
+  // 迁移用户（仅 WSL，会话级）：把某会话挪到目标用户的 projects 根。
+  migrateSessionUser: (dir: string, fromUser: string, toUser: string, sessionId: string) =>
+    ipcRenderer.invoke('session:migrateUser', dir, fromUser, toUser, sessionId),
   home: () => ipcRenderer.invoke('app:home'),
   pickDir: () => ipcRenderer.invoke('dialog:pickDir'),
   // WSL 某用户的 $HOME（目录导航器起点）。user 空 = 默认用户。
   wslHome: (user?: string) => ipcRenderer.invoke('wsl:home', user),
   // 应用设置：读（refreshMs + wslUsers）/ 改（合并写 + 落盘 + 应用）。
   settingsGet: () => ipcRenderer.invoke('settings:get'),
-  settingsSet: (patch: { refreshMs?: number; wslUsers?: string[] }) => ipcRenderer.invoke('settings:set', patch),
+  settingsSet: (patch: { refreshMs?: number; wslUsers?: string[]; defaultMode?: 'tui' | 'visual' }) =>
+    ipcRenderer.invoke('settings:set', patch),
   // 托管配置文件（<data>/settings-files/*.json）：会话可直接选一个当 settings
   settingsFilesList: () => ipcRenderer.invoke('settingsFiles:list'),
   settingsFilesRead: (name: string) => ipcRenderer.invoke('settingsFiles:read', name),

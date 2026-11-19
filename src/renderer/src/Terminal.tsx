@@ -238,8 +238,26 @@ export function Terminal({
     }
     hostEl.addEventListener('paste', onPasteCapture, true)
 
+    // 中文输入卡白块（xterm 特有的 CJK 渲染残留；原生终端干净，已确认非 claude 问题）。
+    // 打中文停顿 ~300ms 后调 term.refresh() 重画 xterm 自己的 buffer——不碰 claude、不改尺寸、
+    // 不闪。若白块是 buffer 层脏 cell（refresh 清不掉），再退回 SIGWINCH 全屏重画（见 redraw）。
+    let cjkRefreshTimer: ReturnType<typeof setTimeout> | undefined
+    const scheduleCjkRefresh = (data: string) => {
+      // 只关心 CJK（基本区 + 扩展 A + CJK 标点 + 全角），英文/命令输入不触发
+      if (!/[⺀-⿿一-鿿　-〿＀-￯]/.test(data)) return
+      if (cjkRefreshTimer) clearTimeout(cjkRefreshTimer)
+      cjkRefreshTimer = setTimeout(() => {
+        cjkRefreshTimer = undefined
+        const t = termRef.current
+        if (!t || !visibleRef.current) return
+        t.refresh(0, t.rows - 1)
+      }, 300)
+    }
     // 键盘 → pty
-    const dataSub = term.onData((data) => api.ptyWrite(ptyId, data))
+    const dataSub = term.onData((data) => {
+      api.ptyWrite(ptyId, data)
+      scheduleCjkRefresh(data)
+    })
     // 尺寸 → pty。隐藏时（display:none）fit 会算出 0 尺寸，不能 resize 到 0，
     // 否则切回时 claude 全屏 TUI 不会重绘（它空闲时不主动重画）。
     const doResize = () => {
@@ -284,6 +302,7 @@ export function Terminal({
     if (visibleRef.current) term.focus()
 
     return () => {
+      if (cjkRefreshTimer) clearTimeout(cjkRefreshTimer)
       hostEl.removeEventListener('paste', onPasteCapture, true)
       dataSub.dispose()
       ro.disconnect()
@@ -337,7 +356,7 @@ export function Terminal({
           把 .tui-host 的 flex:1 可用高度实打实压掉 42px → FitAddon 行数减少。
           右下角放「重绘」按钮：TUI 偶发字符错位时点一下，全屏重画恢复。 */}
       <div className="tui-im-space">
-        <button className="tui-redraw-btn" onClick={redraw} title="TUI 字符错位时点一下全屏重画">
+        <button className="tui-redraw-btn" onClick={redraw} title="终端字符错位时点一下全屏重画">
           重绘
         </button>
       </div>

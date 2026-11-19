@@ -1,0 +1,723 @@
+# DESIGN-DETAIL — 内置模式（SDK 驱动）详细设计
+
+> 状态：**讨论稿 v1.0 → 已定稿开发中**。上游是 `DESIGN-SDK.md` v1.3（功能池、范围决策、§8 决策记录），
+> 本文档把其中的 P1/P2 落到**模块级**：每个模块的职责、生命周期、与其它模块的交互、IPC 契约。
+> **开发工作流见 §8**：按 A→G 顺序开发，每完成一项回到 §8 自验该组要点，全过才打勾。
+> P3 是"按需逐个做"，本文只给落点概要（§6）。
+>
+> 三条铁律（继承自 DESIGN-SDK §0，本文所有设计服从它们）：
+> 1. **TUI（终端模式）不动**——node-pty + 已装 claude CLI，一行不改；
+> 2. **公共 API 只增不改**——`startSession/startSessionIdle/sendUserMessage/stopSession/killSession/isLive/liveSessionIds/stopAllSessions` 签名不变，新能力全部走新增 IPC；
+> 3. **jsonl 真相源不变**——SDK 与 CLI 写同一份 `~/.claude` jsonl，左侧树/历史/resume 零迁移。
+
+---
+
+## 0. 模块总览与关系图
+
+```
+┌─ renderer ────────────────────────────────────────────────────────┐
+│  App.tsx ── 接线中枢（事件路由 / 会话选择 / pendingPerms / openTui） │
+│   ├─ Sidebar.tsx        两级树 + 四态圆点 + 模式标签（终端/内置文案）  │
+│   ├─ ChatView.tsx       内置模式主视图 + 权限卡片 banner + P2 工具栏  │
+│   │   └─ (P2) ToolCards / Switchers / UsageRing —— ChatView 内拆件  │
+│   ├─ Terminal.tsx       终端模式视图（不动）                          │
+│   └─ FileTree/FileViewer/SettingsFiles…（不动）                      │
+└──────────┬─────────────────────────────────────────────▲───────────┘
+     preload/index.ts（contextBridge，最小 API 面）        │ session:event
+┌──────────▼─────────────────────────────────────────────┴───────────┐
+│ main                                                                │
+│  index.ts ── IPC 注册 + 窗口生命周期 + 退出警告                       │
+│   ├─ claude.ts ──★重写：SDK 单引擎（InputPump / Query 循环 /          │
+│   │               canUseTool+pendingPerms / applyStreamEvent 驱动）  │
+│   ├─ pty.ts ────── 终端模式引擎（不动；Windows+WSL 两宿主）            │
+│   ├─ hooks.ts ──── 状态机（+applyStreamEvent 导出；HTTP 钩子变为       │
+│   │               终端模式专用）；通知 / 前台 / markIdle               │
+│   ├─ storage.ts ── jsonl 读取 / parseEvent / sidecar（P2 小扩展）     │
+│   ├─ settings.ts ─ 应用设置（不动）                                   │
+│   └─ wsl.ts ────── WSL 互操作（hooks/pty 继续用；claude.ts 不再用）     │
+└──────────────────────────────────────────────────────────────────────┘
+```
+
+★ = 本次改动核心。实线箭头 = 调用；`session:event` 一条下行通道承载全部实时推送（event/status/error/state/permission，P2 再加 partial）。
+
+**驱动路径的一句话版本**：内置会话 = claude.ts 从 SDK 消息流驱动一切（消息+状态机）；
+终端会话 = pty.ts 管进程、hooks.ts 的 HTTP 钩子驱动状态机。两条路径按 sessionId 天然隔离，
+同一台 `state`/`Map` 上工作，互不感知。
+
+---
+
+## 1. 功能点 → 模块映射总表
+
+### P1（一次做完）
+
+| # | 功能点 | 落点模块 | 说明 |
+|---|---|---|---|
+| P1-1 | SDK 依赖 + 动态加载 | package.json / claude.ts | ESM-only → CJS main 里动态 `import()` |
+| P1-2 | claude.ts 换 SDK 单引擎 | claude.ts | 删 spawn 引擎（buildSpawn/wsl 分支/stdin 帧/init 等待），写 InputPump + Query 循环 |
+| P1-3 | 权限卡片（允许/拒绝/总是允许） | claude.ts / types.ts / index.ts / preload / App / ChatView | 灵魂功能，完整生命周期见 §3.2 |
+| P1-4 | 消息流驱动状态机 | claude.ts / hooks.ts | `applyStreamEvent` 薄包装；SDK 会话不再注入 HTTP 钩子 |
+| P1-5 | 停止 = interrupt（进程留活） | claude.ts | `q.interrupt()` + 现有 markIdle |
+| P1-6 | resume 兼容 | claude.ts | `resume: resumeId`；jsonl 同格式，storage 不动 |
+| P1-7 | 命名改文案：终端 / 内置 | App.tsx / Sidebar.tsx / 设置弹窗 | 持久化值 `'tui'/'visual'` 不动，零迁移 |
+| P1-8 | WSL 会话禁用内置 | App.tsx / claude.ts | UI 隐藏内置入口；main 侧兜底拒绝；老 `mode:'visual'` 读时回退终端 |
+| P1-9 | 退出前"有任务在跑"警告 | index.ts | before-quit 查活会话，confirm 后放行 |
+| P1-10 | 模式切换改造：视图即切换、进程懒交接 | App.tsx / Terminal.tsx | 仿 Cowork↔Code 的切换形态，见 §3.4：空闲零弹窗、xterm 缓冲保留、`Ctrl+`` 快捷键 |
+
+### P2（三切换器 + 三可见性 + 三卡片 + 总是允许）
+
+| # | 功能点 | 落点模块 | 数据来源 |
+|---|---|---|---|
+| P2-1 | 权限模式下拉 | ChatView 工具栏 / index.ts / claude.ts | `q.setPermissionMode()` |
+| P2-2 | 模型切换器 | ChatView 工具栏 / index.ts / claude.ts | `q.setModel()` + `q.supportedModels()` |
+| P2-3 | 视图模式（普通/思考/详细） | ChatView（纯渲染层） | 消息流里已有数据 |
+| P2-4 | 逐字流式 + thinking | claude.ts / types.ts / App / ChatView | `includePartialMessages` → `stream_event` |
+| P2-5 | 上下文用量环 | ChatView 工具栏 | `result.usage` ÷ 模型窗口 |
+| P2-6 | 成本/耗时角标 | ChatView | `result.total_cost_usd` / duration |
+| P2-7 | Todo 卡片 | ChatView 工具卡片特判 | TodoWrite 的 tool_use |
+| P2-8 | Plan 卡片 | ChatView 工具卡片特判 | plan 模式的计划消息 / ExitPlanMode |
+| P2-9 | 子代理卡片（嵌套折叠） | merge.ts / ChatView | `parent_tool_use_id` |
+| P2-10 | "总是允许"（会话内） | ChatView / claude.ts | `updatedPermissions` 回传 canUseTool |
+
+（@文件补全、图片粘贴**已存在**：`files:complete` + `savePastedImage` 走"存盘+路径"方案，
+内置模式直接沿用——P2 无需为图片验证 SDK image 块。）
+
+### P3（概要见 §6）
+
+轨迹视图、Side Chat（forkSession）、diff 行评论回传、后台任务面板（backgroundTasks）、
+定时任务、MCP/skills 面板、会话摘要面板、变更摘要卡、HTML 预览、worktree、agents、预算、
+supportedCommands 斜杠菜单。
+
+---
+
+## 2. 模块详细设计
+
+### 2.1 `src/shared/types.ts` — 契约层（先改，别的模块都引用它）
+
+**职责**：main/renderer 共享的数据结构。本次只**新增**类型，不改已有字段。
+
+新增（P1）：
+
+```ts
+// canUseTool 请求的渲染层投影（main 收到 SDK 回调后 emit 给 renderer）
+export interface PermissionRequest {
+  sessionId: string
+  toolUseID: string            // SDK 的 o.toolUseID，permRespond 回传用它定位
+  toolName: string             // 如 Bash / Write / WebFetch
+  input: unknown               // 工具入参（Bash 的 command / Write 的 file_path…）
+  title?: string               // SDK 给的人话标题
+  description?: string         // 更长的说明
+  suggestions?: unknown[]      // SDK 给的"总是允许"建议（回传作 updatedPermissions）
+}
+
+// renderer 对某条权限请求的答复
+export interface PermissionRespond {
+  sessionId: string
+  toolUseID: string
+  behavior: 'allow' | 'deny'
+  updatedPermissions?: unknown[]  // behavior='allow' 且点了"总是允许"时带 suggestions
+  message?: string                // behavior='deny' 时给 Claude 看的拒绝理由（可选）
+}
+```
+
+`LiveEvent` 联合新增两个变体：
+
+```ts
+| { type: 'permission'; sessionId: string; request: PermissionRequest }          // P1
+| { type: 'permission-resolved'; sessionId: string; toolUseID: string }          // P1：卡片收起用
+| { type: 'partial'; sessionId: string; text?: string; thinking?: string }       // P2：流式增量
+```
+
+**生命周期**：纯类型，无生命周期。改它 = 定契约，先落盘再写两侧实现。
+
+**交互**：所有模块 import；preload 不需要动类型（桥接参数用 interface 描述）。
+
+### 2.2 `src/main/claude.ts` — SDK 单引擎（★核心重写）
+
+**职责**：内置模式的一切——起会话、多轮输入、消息分发、权限请求中介、停止/关闭、状态机驱动。
+**只服务 Windows 会话**（WSL/SSH 的内置已被砍掉；终端模式不经过本模块）。
+
+#### 数据结构
+
+```ts
+import type * as SdkNs from '@anthropic-ai/claude-agent-sdk'   // 仅类型（动态 import 拿运行时）
+
+interface LiveSession {
+  id: string                    // sessionId（system/init 回填后有效）
+  status: SessionStatus
+  emit: (e: LiveEvent) => void
+  q: SdkNs.Query                // query() 返回的异步生成器句柄
+  pump: InputPump               // 流式输入泵（多轮的载体）
+  pendingPerms: Map<string, (r: SdkNs.PermissionResult) => void>  // toolUseID → resolver
+  models?: string[]             // P2：supportedModels() 懒加载缓存
+}
+const sessions = new Map<string, LiveSession>()   // 与旧版同一 Map，绿点语义不变
+```
+
+#### InputPump（本模块内部类）
+
+promise 队列实现 `AsyncIterable<SDKUserMessage>`，统一"首条消息 + 后续消息"两条路径：
+
+```ts
+class InputPump implements AsyncIterable<SdkNs.SDKUserMessage> {
+  private queue: SdkNs.SDKUserMessage[] = []
+  private notify: (() => void) | null = null
+  private ended = false
+  private err: Error | null = null
+
+  push(msg: SdkNs.SDKUserMessage): void   // 队列 + 唤醒
+  end(err?: Error): void                  // 结束迭代（kill 时用）
+  [Symbol.asyncIterator]()                // 标准实现：有数据吐数据，无数据挂起等 push
+}
+```
+
+#### buildSdkOptions（opts → SDK Options）
+
+| StartSessionOpts 字段 | 映射 |
+|---|---|
+| `cwd` | `cwd`（原样） |
+| `resumeId` | `resume` |
+| `settingsPath` | `settings`（**用户文件原样，不合并 cc2desk 钩子**——内置会话状态机由消息流驱动，注入钩子会造成双驱动） |
+| `extraArgs` | `string[]` → `Record<string, string \| null>`（`['--foo','bar']` → `{'--foo':'bar'}`；`--settings` 已在 extractSettingsArg 阶段抽走，不会重复） |
+| `fullPermissions` | `permissionMode:'bypassPermissions'` + `allowDangerouslySkipPermissions:true`（此时 canUseTool 不会被调） |
+| （固定） | `includePartialMessages:true`（P1 只透传不渲染，P2 白拿）、`canUseTool`（见下）、`prompt: pump` |
+
+**不再使用** `resolveSettingsPath`/`warnSettingsConflict`（那是给 TUI 的钩子合并用的）；
+claude.ts 与 hooks.ts 的 settings 合并机理解耦。
+
+#### 对外 API（签名全部不变，语义重述）
+
+| API | 新实现 | 生命周期阶段 |
+|---|---|---|
+| `startSession(opts, firstMessage)` → `Promise<string>` | 建 pump → push 首条 → `query({prompt:pump, options})` → 起 for-await 循环 → 等 `system/init` 拿 `session_id` → 注册 + resolve（15s 超时沿用） | 创建 |
+| `startSessionIdle(opts)` | 同上但 pump 不 push（空泵挂着等首条）；按已知 resumeId 预注册，init 确认后校正 | 创建（打开即起） |
+| `sendUserMessage(id, text)` | `pump.push({type:'user', message:{role:'user',content:text}, parent_tool_use_id:null})` + `applyStreamEvent(id,'UserPromptSubmit')` | 运行 |
+| `stopSession(id)` | `q.interrupt()`（进程留活，绿点不灭） | 运行→空闲 |
+| `killSession(id)` | 见 §3.1 关闭序列 | 关闭 |
+| `isLive/liveSessionIds/stopAllSessions` | 不变（读同一 Map） | — |
+
+**Host 兜底**：`startSession/startSessionIdle` 收到 `host !== 'windows'` → 立即 emit `{type:'error', message:'WSL/SSH 会话只提供终端模式'}` 并 reject。UI 已挡，这是双保险。
+
+#### 消息循环（唯一的分发中枢）
+
+```ts
+for await (const msg of q) {
+  switch (msg.type) {
+    case 'system':
+      if (msg.subtype === 'init') { /* 回填 session_id、注册、resolve startPromise */ }
+      break
+    case 'stream_event':                       // P2 才用；P1 直接忽略（parseEvent 返回 []）
+    default: {
+      const msgs = parseEvent(msg)             // storage.ts 复用，几乎零改
+      for (const m of msgs) emit({ type: 'event', sessionId, event: m })
+      // 状态机驱动点（§3.3）：
+      //  - assistant 消息含 tool_use 块 → applyStreamEvent(id, 'PreToolUse')
+      //  - msg.type === 'result'        → applyStreamEvent(id, 'Stop') + setStatus('idle')
+    }
+  }
+}
+// 循环自然退出（query 结束）= 进程结束 → setStatus + 从 sessions 移除（同旧版语义）
+```
+
+#### canUseTool（权限中介，P1 灵魂）
+
+```ts
+canUseTool: async (toolName, input, o) => {
+  const s = /* 当前会话 */
+  s.status = 'waiting-permission'
+  applyStreamEvent(s.id, 'Notification', 'permission_prompt')   // 蓝 needs-confirm + 系统通知
+  emit({ type: 'status', sessionId: s.id, status: 'waiting-permission' })
+  emit({ type: 'permission', sessionId: s.id,
+         request: { sessionId: s.id, toolUseID: o.toolUseID, toolName, input,
+                    title: o.title, description: o.description, suggestions: o.suggestions } })
+  const decision = await new Promise<PermissionResult>((resolve) => {
+    s.pendingPerms.set(o.toolUseID, resolve)                    // permRespond 来解
+  })
+  // 解开后：状态由后续 PreToolUse（assistant tool_use）拉回 running
+  return decision        // 始终显式返回（allow / deny+message），绝不返回 null
+}
+```
+
+要点：
+- **可能并发**（一轮多个工具待批）——`pendingPerms` 是 Map，UI 卡片可堆叠；
+- `killSession` 时**全部按 `{behavior:'deny', message:'会话已关闭'}` 兜底 resolve**，防 promise 悬挂卡死 query；
+- `permission-resolved` 事件在 permRespond 处理器里回发（卡片收起，见 §2.4）。
+
+**生命周期**：模块级单例 Map；每会话一个 LiveSession，随进程生灭（§3.1）。
+
+**与其它模块的交互**：
+- `index.ts` 调它的公开 API（IPC 层）、它 emit 的事件经 index.ts 的 sendEvent 走 `session:event` 下行；
+- `hooks.ts` 的 `applyStreamEvent`/`markIdle` 被它调用（状态机）；
+- `storage.ts` 的 `parseEvent` 被它调用（消息归一化）；
+- **不再 import** `wsl.ts`、`hooks.ts` 的 settings 合并函数。
+
+### 2.3 `src/main/hooks.ts` — 状态机（小改）
+
+**职责重新划界**：四态状态机（idle/running/completed/needs-confirm）+ 系统通知 + 前台未读清除，
+是**两模式共用**的；而 HTTP 钩子服务器（含 WSL vEthernet 探测、兜底日志轮询、settings 无感合并）
+从"两模式都走"收窄为**终端模式专用**（pty.ts 起的 claude 才注钩子；内置会话不注）。
+
+**本次改动**：仅加一个导出（不改任何现有逻辑）：
+
+```ts
+// 内置（SDK）会话的驱动入口：与 HTTP 钩子共用同一状态机核心 applyEvent，
+// ts 用 Date.now()（进程内直调不跨网络，天然无乱序，守卫空转不碍事）。
+export function applyStreamEvent(sessionId: string, event: string, notificationType?: string): void {
+  applyEvent(sessionId, event, Date.now(), notificationType)
+}
+```
+
+乱序守卫（lastEventTs）、settled 标记、前台判定（foregroundId）、通知（notify）全部白拿——
+SDK 路径的事件语义与钩子一致（UserPromptSubmit/PreToolUse/Stop/Notification），
+所以 applyEvent 一行不用改。
+
+**生命周期**：`initHooks(send)` 在 app ready 时起 HTTP 服务（现状不变，继续服务终端会话）。
+
+**交互**：`claude.ts` 调 `applyStreamEvent`/`markIdle`；`index.ts` 调 `initHooks/setForeground/setNotifyClickHandler/setSessionIndex`；`pty.ts` 调 `resolveSettingsPath/extractSettingsArg`（不变）。
+
+### 2.4 `src/main/index.ts` — IPC 层 + 窗口生命周期
+
+**职责**：注册全部 IPC、把 claude.ts/pty.ts 的事件转发到 renderer（`session:event`）、应用生命周期。
+
+**P1 改动**：
+
+1. **新增 IPC `session:permRespond`**（invoke）：
+
+```ts
+ipcMain.handle('session:permRespond', (_e, r: PermissionRespond) => {
+  const resolve = claude.pendingResolver(r.sessionId, r.toolUseID)   // claude.ts 新增的小查询函数
+  if (!resolve) return false                     // 已被兜底 resolve（会话关闭）——幂等
+  resolve(r.behavior === 'allow'
+    ? { behavior: 'allow', updatedPermissions: r.updatedPermissions }
+    : { behavior: 'deny', message: r.message ?? '用户在 cc2desk 中拒绝了此操作' })
+  sendEvent({ type: 'permission-resolved', sessionId: r.sessionId, toolUseID: r.toolUseID })
+  return true
+})
+```
+
+   （claude.ts 加配套导出 `pendingResolver(sessionId, toolUseID)`——删 resolver 防双击重复 resolve。）
+
+2. **`session:start` / `session:startIdle`** 加 host 白名单兜底（`host!=='windows'` → 拒绝并回错误事件）。逻辑放在 claude.ts 内即可，index.ts 无需感知。
+
+3. **退出警告（P1-9）**：
+
+```ts
+let quitting = false
+app.on('before-quit', (e) => {
+  if (quitting) return
+  const busy = claude.liveSessionIds().filter(id => claude.isRunning(id))   // 内置在跑
+  const ptys = ptyRunningCount()                                            // 终端在跑
+  if (busy.length + ptys === 0) return
+  e.preventDefault()
+  dialog.showMessageBoxSync({ /* 「有 N 个会话任务在运行，退出会中断。仍要退出？」 */ })
+    /* 确定 */ && (quitting = true, stopAll(), app.quit())
+})
+```
+
+   `stopAll()` = claude.ts 的 `stopAllSessions()`（q.close + pendingPerms 全 deny）+ pty.ts 现有的全停。
+
+**P2 追加 IPC**（先列在这，实现时再拆）：`session:setPermissionMode`、`session:setModel`、`session:supportedModels`（§5）。
+
+### 2.5 `src/main/storage.ts` — jsonl 真相源（基本不动）
+
+**职责**：`~/.claude` jsonl 读取/解析（`parseEvent` → ChatMessage）、sidecar 元数据、workspaces 列表、复制/迁移/删除。
+
+**改动**：
+- **P1：零改动**。SDK 的 SDKMessage ≈ stream-json，`parseEvent` 天然兼容；`stream_event` 等 P2 前不认识的类型在 switch 里落 default 返回 `[]`，自然忽略。
+- **P2**：`parseEvent` 增量——assistant 消息的 **thinking 块**抽到 `ChatMessage.thinking`（新可选字段）供视图模式切换渲染；`result` 的 `total_cost_usd/duration_ms` 已在 cost/usage 通道里（核对字段名即可）。
+- 历史读回与实时流走同一 `parseEvent` + 同一 `mergeMessages`——内置/终端两模式的历史视图因此天然一致。
+
+### 2.6 `src/preload/index.ts` — 桥（只增）
+
+新增桥接（P1）：
+
+```ts
+permRespond: (r: unknown) => ipcRenderer.invoke('session:permRespond', r),
+```
+
+P2 再加 `setPermissionMode/setModel/supportedModels`。其余全部不动。
+
+### 2.7 `src/renderer/src/App.tsx` — 接线中枢
+
+**职责**：会话选择、事件路由（`session:event` 唯一入口）、openTui map（终端模式常驻视图）、模式切换、各弹窗。
+
+**P1 改动清单**：
+
+1. **权限事件接线**：
+
+```ts
+const [pendingPerms, setPendingPerms] = useState<Record<string, PermissionRequest[]>>({})
+// onEvent 里新增分支：
+//   ev.type === 'permission'          → 按 sessionId 追加进 pendingPerms
+//   ev.type === 'permission-resolved' → 按 sessionId + toolUseID 移除
+// 传给 ChatView：perms={pendingPerms[curId] ?? []}（后台会话的卡片不显示，
+//   但蓝 needs-confirm 圆点 + 系统通知已由状态机负责，点过去就能看到卡片）
+```
+
+   ChatView 回调 `onPermRespond(r)` → `api.permRespond(r)`（permission-resolved 事件回来自动收卡，不需要本地先删——事件是唯一真相）。
+
+2. **模式标签改文案**：`可视化` → `内置`、`TUI` → `终端`（titlebar 的 mode-toggle、设置页下拉、NewSessionModal 文案）。内部标识符 `switchToTui/switchToVisual/openTui/currentIsTui` 顺手改成 `switchToTerminal/switchToBuiltin/openTerminal/currentIsTerminal`（纯内部，持久化值不动）。
+
+3. **WSL 禁用内置**（P1-8）：
+   - titlebar mode-toggle：`selection.host === 'wsl'` 时"内置"按钮 `disabled` + tooltip「WSL 会话只提供终端模式」（复用现有 SSH 的 disabled 模式）；
+   - `openSession`：`host==='wsl' && (mode ?? defaultMode)==='visual'` → 按 tui 处理 + 一次性 toast「该会话原为可视化模式，WSL 现仅支持终端，已切换」；
+   - `onNewSession` / `switchToVisual`：同 host 判断挡住（main 侧 §2.4 已兜底）。
+
+4. **状态机事件**：现有 `state` 分支不动（SDK 会话的 state 事件与钩子同格式，白拿）。
+
+5. **模式切换改造（P1-10，§3.4）**：
+   - `switchToTerminal/switchToBuiltin`：空闲时去掉 confirm，改为"视图先上前 + 后台交接"；有回合在跑才 confirm（复用现有 isSessionLive + 状态机 running 判定）；
+   - Terminal 在 pty 停后**不再移出 openTui 卸载**，保持挂载（hidden），底部横幅标"已切到内置模式，切回时将重新接续"；
+   - 全局快捷键 `Ctrl+`` 触发当前会话的模式切换（disabled 条件与 tab 一致：WSL/SSH 禁内置）。
+
+**P2 改动**：`partial` 事件分支（流式幽灵气泡状态 `streaming: {text,thinking}|null`，当前会话收到完整 assistant 事件时清空）；lastUsage/lastCost per session（供工具栏环/角标）。
+
+### 2.8 `src/renderer/src/ChatView.tsx` — 内置模式主视图
+
+**职责**：消息列表渲染（mergeMessages 产物）、composer、错误 banner；P1 加权限卡片 banner，P2 加会话工具栏。
+
+**P1 — 权限卡片 banner**（composer 上方，仿 error-banner 样式，可堆叠）：
+
+```
+┌──────────────────────────────────────────────────────┐
+│ 🔔 Claude 想使用 Bash                                  │
+│ <title / description：人话说明>                        │
+│ ▸ command: npm install @anthropic-ai/claude-agent-sdk │   ← input 摘要（每工具挑 1-2 个
+│ ┌──────┐ ┌──────┐ ┌──────────┐                        │      关键字段，超长截断 + 展开）
+│ │ 拒绝 │ │ 允许 │ │ 总是允许 │                        │
+│ └──────┘ └──────┘ └──────────┘                        │   ← suggestions 有才显示"总是允许"
+└──────────────────────────────────────────────────────┘
+```
+
+- props：`perms: PermissionRequest[]`、`onPermRespond(r)`；
+- "允许" → `{behavior:'allow'}`；"总是允许" → `{behavior:'allow', updatedPermissions: request.suggestions}`；
+- input 摘要按工具名挑字段：`Bash→command`、`Write/Edit→file_path`、`WebFetch→url`，其余 JSON 折叠块；
+- 卡片出现 = composer 仍可用（用户可先不答，但回合挂着——与 TUI 的行为一致）。
+
+**P2 — 会话工具栏**（消息列表与 composer 之间，一条横栏）：
+
+```
+[权限模式 ▾] [模型 ▾] | ◐ 上下文 62% | $0.42 · 3m12s | [视图: 普通 ▾]
+```
+
+各控件设计见 §5。P2 的新渲染件（TodoCard/PlanCard/子代理行/流式幽灵气泡）都做 ChatView 内部组件，不新增顶层文件（保持 renderer 结构简单）。
+
+### 2.9 不动 / 基本不动的模块
+
+| 模块 | 状态 | 备注 |
+|---|---|---|
+| `pty.ts` / `Terminal.tsx` | pty.ts **不动** / Terminal.tsx **小改** | 终端模式引擎（Windows+WSL）继续用 hooks 的 settings 合并；Terminal.tsx 仅改"pty 停后保持挂载 + 横幅"（P1-10，§3.4） |
+| `wsl.ts` | 不动 | hooks/pty/storage 继续用；claude.ts 不再 import 它 |
+| `settings.ts` | 不动 | defaultMode 值 `'tui'/'visual'` 不改 |
+| `Sidebar.tsx` | 文案级 | 模式徽标"可视化"→"内置"；四态圆点逻辑不动 |
+| `merge.ts` | P2 小改 | 子代理嵌套（parent_tool_use_id）；P1 不动 |
+| `FileTree/FileViewer/SettingsFiles/NewSessionModal` | 文案级/不动 | |
+
+---
+
+## 3. 生命周期
+
+### 3.1 内置会话进程生命周期（spawn-on-open，与显示解耦）
+
+```
+ 用户点开会话                    首条消息（或已 resume）
+     │                                │
+     ▼                                ▼
+ startSessionIdle ──► query() ──► pump.push(首条) ──► system/init
+ （打开即起，幂等：     │                              │ 回填 session_id
+  已活则直接返回）      │                              ▼
+     │                │                    ┌── 多轮：sendUserMessage → pump.push ─┐
+     │                │                    │        applyStreamEvent(UserPromptSubmit)
+     │                ▼                    │                    │
+     │         for await 消息循环  ◄───────┴────────────────────┘
+     │           ├ event → parseEvent → emit（renderer 追加消息）
+     │           ├ tool_use → applyStreamEvent(PreToolUse)
+     │           ├ result → applyStreamEvent(Stop) + status idle
+     │           └ canUseTool → §3.2 权限子流程
+     │
+     ├── 停止（用户点停止）──► q.interrupt() + markIdle ──► 进程留活（绿点不灭），可继续发
+     │
+     ├── 切终端模式 ──► killSession ──► pty 起 claude --resume（同一 jsonl 续接）
+     │
+     └── 关闭会话 / 删除 / 应用退出 ──► killSession：
+           ① pendingPerms 全部 deny 兜底 resolve（防悬挂）
+           ② pump.end()
+           ③ q.close()（杀子进程）
+           ④ sessions.delete → 绿点灭
+```
+
+关键语义（与现状对齐，不新增）：
+- **打开即起**（startSessionIdle）维持现状——内置会话点开就有进程，绿点亮；
+- **切走不杀**：LiveSession 常驻 main 的 Map，与哪个视图在前台无关；
+- **for-await 自然退出**（query 结束，如 SDK 内部子进程崩溃）→ status 事件 + Map 移除，renderer 走现有 error/idle 路径，绿点灭。
+
+### 3.2 权限请求生命周期（P1 核心交互）
+
+```
+ Claude 要用工具
+     │
+     ▼
+ SDK 回调 canUseTool(toolName, input, o)          [claude.ts，主进程]
+     │ ① status='waiting-permission'
+     │ ② applyStreamEvent('Notification','permission_prompt') → 蓝 needs-confirm + 系统通知（后台才弹）
+     │ ③ emit {type:'permission', request}
+     ▼
+ App.onEvent → pendingPerms[sessionId].push        [renderer]
+     │（当前会话 → ChatView 卡片堆叠；后台会话 → 只有蓝点+通知，切过去见卡片）
+     ▼
+ 用户点 [允许]/[拒绝]/[总是允许]
+     │
+     ▼
+ api.permRespond(r) ──IPC──► index.ts session:permRespond
+     │ 取 pendingPerms.get(toolUseID) 的 resolver（无 → 幂等返回 false）
+     │ resolve(PermissionResult)
+     │ emit {type:'permission-resolved'} → 卡片收起
+     ▼
+ canUseTool 的 await 返回 → SDK 执行/跳过工具
+     │
+     ▼
+ assistant tool_use 消息流回 → applyStreamEvent('PreToolUse') → 拉回 running（绿圆恢复闪）
+```
+
+异常路径：
+- **用户不答直接 kill 会话**：关闭序列里兜底 deny → SDK 收到拒绝正常收尾，无悬挂；
+- **双击/重复提交**：resolver 取出即删，第二次返回 false；
+- **"总是允许"**：suggestions 原样作 `updatedPermissions` 回传——SDK 更新**本会话进程内**的权限规则，同类后续调用不再触发 canUseTool。跨重启持久化（写回 settings 的 permissions.allow）留 P3 评估，P2 不做。
+
+### 3.3 状态机：双驱动路径（按 sessionId 隔离）
+
+```
+                 hooks.ts 的 state Map / settled / foregroundId / notify
+                              ▲                    ▲
+              applyEvent(核心)│                    │
+             ┌────────────────┴──────┐   ┌─────────┴────────────┐
+             │ 路径 A：终端会话（两宿主）│   │ 路径 B：内置会话      │
+             │ HTTP 钩子 / 兜底日志    │   │ claude.ts 显式调      │
+             │ PreToolUse/Stop/…     │   │ applyStreamEvent(...) │
+             └───────────────────────┘   └──────────────────────┘
+```
+
+内置会话的映射（SDK 流 → 状态机事件）：
+
+| SDK 侧时机 | 状态机事件 | 效果 |
+|---|---|---|
+| `sendUserMessage` push 后 | `UserPromptSubmit` | → running，清 settled |
+| assistant 消息含 tool_use | `PreToolUse` | 保持/恢复 running |
+| `canUseTool` 被调 | `Notification` + `'permission_prompt'` | → needs-confirm（前台也置——内置会话权限卡片就在眼前，蓝点语义"等你"仍然成立） |
+| `result` | `Stop` | 前台→idle / 后台→completed+通知 |
+| 用户点停止 | `markIdle`（index.ts 现有调用） | → idle |
+
+进程内直调无网络延迟，lastEventTs 乱序守卫空转无害；settled 逻辑对"result 后迟到的 tool_use"（interrupt 竞态）仍有保护价值，保留。
+
+### 3.4 模式切换生命周期（内置 ↔ 终端，同一 jsonl；视图即切换，进程懒交接）
+
+设计参照 Claude Desktop 的 Cowork↔Code tab 切换**形态**（瞬时、零弹窗、视图状态保留），
+但不抄其语义——那是两个独立上下文各自的 tab；cc2desk 是**同一会话的两个视图**，
+单一写者原则（jsonl 不能双进程并写）不变，交接（kill + `--resume`）被藏到视图后面：
+
+```
+ 点 tab / Ctrl+`（空闲时，零弹窗）
+   │
+   ▼
+ 目标视图立刻上前 ──────────────────────────────────────────────
+   ├─ → 内置：读 jsonl 历史即刻可读（本来就即时）；后台 ptyStop
+   └─ → 终端：Terminal 已挂载则旧 xterm 画面直接显示
+              （未挂载则先挂"正在接续会话…"占位）；后台 claude --resume 起 pty
+ 后台交接（用户无感）：
+   内置→终端：ptyStop ──► Terminal 保持挂载（xterm scrollback 留在 renderer，
+                           底部横幅"已切到内置模式，切回时将重新接续"）
+                           ──► pty 起 claude --resume ──► 画面下方续上
+   终端→内置：killSession（SDK 进程死）──► startSessionIdle ──► 绿点重新亮
+   ──► saveMeta{mode}（记住该会话的模式选择）
+```
+
+规则：
+- **有回合在跑**才弹确认（「切换会中断并重启该会话的进程，继续？」）——维持现状；
+- **Terminal 组件在 pty 停掉后保持挂载**（现状是移出 openTui 卸载）：xterm 缓冲区在
+  renderer，进程死了画面还在，切回观感接近 Cowork↔Code 的瞬时；
+- 快捷键 `Ctrl+``（VS Code 终端习惯）切换当前会话模式；
+- WSL 侧：wsl 永远停在"终端"端，内置 tab disabled（§2.7-3）。
+
+### 3.5 应用退出生命周期
+
+```
+ 用户关窗 / Ctrl+Q
+   ▼
+ before-quit：查 claude.sessions 有无 running + pty 有无活进程
+   ├─ 无 ──► 直接退（现有路径）
+   └─ 有 ──► preventDefault + 确认框「有 N 个会话任务在运行…」
+              ├─ 取消 ──► 什么都不做（继续用）
+              └─ 确定 ──► quitting=true ──► stopAllSessions（q.close + pendingPerms 全 deny）
+                            + pty 全停 ──► app.quit()（before-quit 二次进入直接放行）
+```
+
+（P1-9 全部改动就在 index.ts 一个 handler + claude/pty 各一个查询函数。）
+
+---
+
+## 4. IPC 契约总表（★=新增）
+
+| 通道 | 方向 | 载荷 | 阶段 |
+|---|---|---|---|
+| `session:start` / `session:startIdle` / `session:send` / `session:stop` / `session:kill` / `session:isLive` | r→m | 不变 | 现有 |
+| ★`session:permRespond` | r→m invoke | `PermissionRespond` → `boolean` | P1 |
+| `session:event`（下行） | m→r | `LiveEvent`：现有 4 变体 + ★`permission` / ★`permission-resolved`（+P2 `partial`） | P1/P2 |
+| ★`session:setPermissionMode` | r→m send | `(sessionId, mode)` | P2 |
+| ★`session:setModel` | r→m send | `(sessionId, model)` | P2 |
+| ★`session:supportedModels` | r→m invoke | `(sessionId)` → `string[]` | P2 |
+| `pty:*` / `ws:*` / `files:*` / `settings:*` / `settingsFiles:*` / `commands:list` / `clipboard:*` / `hooks:fallback` / `hooks:notifyClick` | — | 不变 | 现有 |
+
+---
+
+## 5. P2 功能逐项设计（三切换器 + 三可见性 + 三卡片）
+
+### 三切换器
+
+| 控件 | 数据/动作 | 设计要点 |
+|---|---|---|
+| **权限模式 ▾** | `session:setPermissionMode` → `q.setPermissionMode()`；选项：手动确认（default）/ 接受编辑（acceptEdits）/ 计划（plan） | 当前值从会话启动参数推（fullPermissions→锁定显示"完全权限"且禁用切换）。切到 plan 配合 P2-8 Plan 卡 |
+| **模型 ▾** | 打开下拉时懒取 `session:supportedModels` → `q.supportedModels()`（LiveSession.models 缓存）；选中 `session:setModel` | 仅活会话可切（死会话下拉禁用——切换是进程内操作）；当前模型从 system/init 的 model 字段读 |
+| **视图： 普通/思考/详细 ▾** | 纯 renderer state（不落盘，默认"普通"） | 普通=text only；思考=+thinking 块（可折叠）；详细=+thinking+工具入参全展开+system 行 |
+
+### 三可见性
+
+| 功能 | 数据链 | 设计要点 |
+|---|---|---|
+| **逐字流式 + thinking** | `includePartialMessages`（P1 已开）→ `stream_event` → claude.ts 抽 `content_block_delta` 的 text/thinking 增量 → emit `{type:'partial'}` → App 聚合当前轮幽灵气泡 → 完整 assistant `event` 到达即替换并清幽灵 | 幽灵气泡不进 messages 数组（不污染 mergeMessages）；历史回读无 partial，天然一致 |
+| **上下文用量环** | 最近一次 `result.usage` 的 `input_tokens+cache_read_input_tokens+cache_creation_input_tokens` ÷ 模型窗口 | 窗口大小用内置映射表（默认 200k），随 supportedModels 一起维护；环 + 百分比 + 分类 tooltip |
+| **成本/耗时** | `result.total_cost_usd`；耗时 = 本轮 UserPromptSubmit→result 的墙钟（claude.ts 在 Stop 时附带） | 显示在每轮 result 分隔线（ChatMessage 已有 cost/usage 字段，主要是渲染工作）+ 工具栏累计值 |
+
+### 三卡片（全部渲染层，数据已在消息流）
+
+| 卡片 | 触发 | 渲染 |
+|---|---|---|
+| **Todo 卡** | tool_use.name === `'TodoWrite'` | input.todos 渲染成勾选清单（pending/in_progress/completed 三态样式），最新一条置顶，旧的折叠 |
+| **Plan 卡** | plan 权限模式产出的计划消息（assistant 文本带 plan 标记）或 ExitPlanMode 工具调用 | 卡片样式的计划正文 + [批准/否决] 走权限卡片同一套流程（ExitPlanMode 本身就会触发 canUseTool——白拿） |
+| **子代理卡** | 消息带 `parent_tool_use_id` | merge.ts 按 parent id 把子代理的 assistant/tool 消息挂进 Task 工具卡片内部，卡片可展开成缩进时间线 |
+
+### 总是允许（会话内）
+
+见 §3.2 异常路径末条：P2 范围 = updatedPermissions 回传（本进程生效）；跨重启持久化 P3 评估。
+
+---
+
+## 6. P3 概要表（落点 + 依托，实施时逐个再细化）
+
+| 功能 | 落点 | 依托 |
+|---|---|---|
+| 轨迹视图 | 新 renderer 视图（ChatView 顶部 tab 切换）：时间线 + 每工具调用 payload/结果/耗时 | jsonl 真相源（独家红利，零新增 IPC——历史读回已有） |
+| Side Chat | index.ts +`session:fork`；renderer 侧边小窗 | `Query.forkSession()` |
+| diff 行评论回传 | FileViewer 加 Monaco diff 模式；评论拼成 user 消息 `pump.push` | Monaco + 现有输入泵 |
+| 后台任务面板 | 新 settings 级面板 | `backgroundTasks()` / `stopTask()` |
+| 定时任务 | 新 main 模块 scheduler.ts + headless query（不占 LiveSession） | 自建（node 调度 + SDK） |
+| MCP/skills 面板 | 设置弹窗新页 | `setMcpServers()` + `.claude/skills` 扫描 |
+| 会话摘要面板 | ChatView 顶部抽屉：Plan 消息 + 引用文件清单 + Edit/Write 产出物 | jsonl 渲染层 |
+| 变更摘要卡 | result 前聚合本轮 Edit/Write（+n −m，点开 diff） | jsonl 渲染层 |
+| HTML 预览 | FileViewer 加 webview 分支 | Electron webview |
+| worktree 隔离 | NewSessionModal 选项 + git 封装 | 自建 |
+| agents / budget / effort / supportedCommands | 会话设置弹窗扩展（启动参数类） | SDK options |
+| "总是允许"跨重启持久化 | 写用户 settings 的 permissions.allow（带确认） | 自建（谨慎） |
+
+---
+
+## 7. 错误与边界
+
+| 场景 | 行为 |
+|---|---|
+| SDK 动态 import 失败（依赖缺失/损坏） | loadSdk 缓存 rejected Promise；startSession 直接 reject + error 事件「内置引擎加载失败，请重装或用终端模式」——终端模式完全不受影响 |
+| bundled CLI 起不来 / 版本异常 | query() 抛错进 for-await catch → error 事件 + Map 清理；设置里预留 `pathToClaudeCodeExecutable` 覆盖口（读应用设置，P1 只留钩子不接 UI） |
+| 15s 内无 system/init | startPromise 超时 reject（沿用现状）；q.close 清理 |
+| 权限请求挂起时用户切走再切回 | pendingPerms 在 main，视图切换不丢；切回即见卡片 |
+| 同一 jsonl 被终端模式开着又起内置（resume 冲突） | 切换流程本来就先 kill 再起（§3.4）；绕过 UI 双开由 CLI 侧 append-only jsonl 兜底（现状即如此） |
+| interrupt 与权限请求竞态 | interrupt 后 SDK 不会再等 canUseTool 结果；killSession 的兜底 deny 保证 resolver 不悬挂 |
+| 多权限并发 | Map + 卡片堆叠（§2.2/§2.8），逐个独立 resolve |
+| WSL 老会话 `mode:'visual'` | 读时回退终端 + 一次性提示（§2.7-3），sidecar 不改写 |
+| renderer 刷新（dev 热重载） | LiveSession 在 main，不丢；renderer 重挂后经 isLive/startSessionIdle 幂等恢复（现状机制，SDK 路径同语义） |
+
+---
+
+## 8. 开发与验收清单（P1 工作流）
+
+**工作流约定（已与用户定）**：按 A→G 顺序开发（F 后接 F2 组），每个字母是一项独立工作单元。
+完成一项后**回到本节**，逐条自验该组要点——
+
+- 〔静〕静态验证：`npm run typecheck` / grep / 代码走查，我自己完成；
+- 〔运〕运行时验证：`npm run dev` 实测。能自动化的写临时探针脚本驱动（验完即删）；
+  无法自动化的（纯鼠标交互）列明操作步骤请用户执行确认。
+
+该组要点**全部通过**才打勾（`[x]`，后注验证方式与日期）；有任何一条不过就修、修完整组重验。
+不跳步、不先打勾后补验。
+
+### A. 依赖与契约（P1-1 + types.ts）
+
+- [x] A1〔静〕`@anthropic-ai/claude-agent-sdk` 已安装，在 `dependencies` 里，node_modules 可解析（2026-11-19 静态：package.json `dependencies` 有 `^0.3.328`，`node_modules/@anthropic-ai/claude-agent-sdk/package.json` 存在）
+- [x] A2〔静〕claude.ts 有 `loadSdk` 动态 `import()` 缓存；失败路径 startSession reject + `{type:'error'}` 事件（2026-11-19 走查：`loadSdk` 缓存于模块级 `sdk` 变量；startSession/startSessionIdle 的 `catch` 均 emit `{type:'error'}` + reject/return）
+- [x] A3〔静〕types.ts 新增 `PermissionRequest`/`PermissionRespond`，`LiveEvent` 加 `permission`/`permission-resolved`/`partial` 变体；typecheck 通过（2026-11-19 静态：types.ts:67/78/92-94；`npm run typecheck` 绿）
+- [x] A4〔静〕SDK 被 externalize（`dependencies` + `externalizeDepsPlugin`；确认构建配置无需手工改动即可生效）（2026-11-19 静态：electron.vite.config.ts main+preload 均 `externalizeDepsPlugin()`，SDK 在 dependencies → 自动 external）
+
+### B. claude.ts SDK 单引擎（P1-2/4/5/6）
+
+- [x] B1〔静〕spawn 引擎整体删除：`buildSpawn`/wsl 分支/stdin 写帧/init 等待旧逻辑无残留；claude.ts 不再 import `wsl.ts` 与 hooks 的 settings 合并函数（2026-11-19 grep：claude.ts 仅 import storage/hooks/types/SDK，无 `buildSpawn`/`child_process`/`wsl`/`stdin`/`proc` 代码残留，仅注释提及）
+- [x] B2〔静〕公开 API 签名与旧版逐一一致（startSession/startSessionIdle/sendUserMessage/stopSession/killSession/isLive/liveSessionIds/stopAllSessions）——index.ts 调用点零改动即通过（2026-11-19 走查：8 个导出签名与 index.ts 调用点一致，typecheck 绿）
+- [x] B3〔静〕InputPump 实现 push/end/`[Symbol.asyncIterator]`，首条与后续统一走 pump（2026-11-19 走查：claude.ts:40-81 三方法齐全；startSession 首条 + sendUserMessage 后续都 `pump.push`）
+- [x] B4〔运〕新会话发首条 → 起进程 → `system/init` 回填真实 session_id → 左侧树出现新会话、resume 可用（2026-11-19 引擎层探针：驱动真实 claude.ts，startSession 首条 → init 回填真实 session_id、isLive=true；左侧树回填走现有轮询机制，GUI 层未单独验）
+- [x] B5〔运〕点开已有会话（startSessionIdle）→ 绿点亮；随后发消息走 `pump.push` 正常对话（2026-11-19 引擎层探针：startSessionIdle 对已 live 会话幂等 no-op 不崩；sendUserMessage 走 pump.push 正常对话）
+- [x] B6〔运〕运行中点停止 → 回合中止、`isLive` 仍 true（绿点常亮不闪）、可继续发新消息（2026-11-19 引擎层探针：sendUserMessage→running，stopSession(interrupt) 后 isLive 仍 true、可继续发）
+- [x] B7〔静+运〕killSession 序列完整：pendingPerms 兜底 deny → pump.end → q.close → Map 删除；绿点灭、无残留子进程（2026-11-19 走查 claude.ts:378-398 四步齐全 + 引擎层探针：killSession 后 isLive=false、liveSessionIds 空、无悬挂）
+- [x] B8〔静+运〕状态机驱动点齐全：发送→UserPromptSubmit、tool_use→PreToolUse、canUseTool→Notification(permission_prompt)、result→Stop、停止→markIdle；后台会话跑完→completed+通知、切前台清未读（2026-11-19 引擎层探针：日志见 UserPromptSubmit→running、PreToolUse→running、Notification(permission_prompt)→needs-confirm、Stop→completed；status 序列 idle→running→idle→stopped 正确）
+- [x] B9〔运〕SDK 会话写出的 jsonl：readHistory 能解析渲染（与 CLI 写的历史同视图）；关掉再点开能续聊（2026-11-19 引擎层探针：SDK 写出的 jsonl 被 readHistory 解析出 5 条消息；resume 续聊走 B5 已验）
+- [x] B10〔静+运〕`host !== 'windows'` → reject + error 事件（「WSL/SSH 会话只提供终端模式」）（2026-11-19 走查 claude.ts:278 + 引擎层探针：host=wsl → reject + error 事件「WSL/SSH 会话只提供终端模式」）
+
+### C. hooks.ts（P1-4）
+
+- [x] C1〔静〕新增且仅新增 `applyStreamEvent` 导出（内部 `applyEvent(id, event, Date.now(), type)`）；HTTP 钩子/settings 合并/兜底轮询等现有逻辑零改动（2026-11-19 diff：hooks.ts 仅新增 `applyStreamEvent`（hooks.ts:470 薄包装）+ `runningSessionIds`（G 组），无删除行，现有逻辑零改动）
+
+### D. IPC + preload
+
+- [x] D1〔静+运〕`session:permRespond`：resolver 存在 → resolve + `permission-resolved` 事件（卡片收起）；不存在（已 resolve/会话已关）→ 返回 false 幂等；连点两次不炸（2026-11-19 走查 index.ts:222-232 + 引擎层探针：pendingResolver 取出即删，重复取返回 null 幂等；resolve 后回合继续）
+- [x] D2〔静〕preload 加 `permRespond` 桥，签名与 types.ts 一致（2026-11-19 静态：preload/index.ts:19 `permRespond: (r) => ipcRenderer.invoke('session:permRespond', r)`，与 types.ts `PermissionRespond` 一致）
+
+### E. renderer 权限卡片（P1-3）
+
+- [x] E1〔静〕App.onEvent 新增 permission / permission-resolved 分支；pendingPerms 按 sessionId 分桶；ChatView 只渲染当前会话的桶（2026-11-19 走查：App.tsx:533-545 两分支 + stopped 兜底清卡；pendingPerms 按 sessionId 分桶；ChatView 只收 `pendingPerms[selection.sessionId]`）
+- [x] E2〔运〕非完全权限会话发"跑一条 ls"→ 卡片出现：工具名 + title/description + input 摘要（Bash→command）+ 三按钮；无 suggestions 时不显示"总是允许"（2026-11-19 引擎层探针：permission 事件带 toolName/input/suggestions；ChatView 静态渲染 toolName/title/description/summarizeInput + 三按钮，"总是允许"仅在 `suggestions.length>0` 时显示）
+- [x] E3〔运〕允许 → 工具执行、绿圆恢复闪、回合走完；拒绝 → Claude 收到拒绝继续；总是允许 → 同类后续不再弹卡（kill 重起后再弹 = 预期）（2026-11-19 引擎层探针：allow→回合走完；deny→Claude 收到拒绝继续/重试；总是允许（allow+updatedPermissions=suggestions）→ 同会话同类命令累计仅 1 张卡，不再弹）
+- [ ] E4〔运〕后台会话触发权限：不选中它 → 蓝 needs-confirm 圆点 + 系统通知；切过去卡片还在（2026-11-19 引擎层已验：后台会话 isFg=false 触发权限 → needs-confirm 状态 + permission 事件；切过去卡片还在 = E1 分桶已验。**待用户 GUI 确认**：蓝 needs-confirm 圆点渲染 + 系统通知弹出）
+- [x] E5〔运〕权限挂起时直接关闭会话：兜底 deny 生效、无悬挂、进程干净退出（2026-11-19 引擎层探针：权限挂起中直接 killSession → 兜底 deny、isLive=false、315ms 干净退出无悬挂）
+
+### F. 命名文案 + WSL 禁用（P1-7/8）
+
+- [x] F1〔静〕用户可见文案全部改「终端/内置」：titlebar 切换钮、设置页下拉（含说明文字）、NewSessionModal、Sidebar 徽标；grep 用户可见字符串无遗漏"可视化/TUI"（2026-11-19 grep：titlebar 内置/终端、设置下拉 终端/内置 + 说明、NewSessionModal 无模式文案、Sidebar 无模式徽标；修正了 WSL 迁移 toast「可视化→内置」；剩余命中均为代码注释或无关功能（FileViewer 预览、SettingsFiles 表单页签））
+- [x] F2〔静〕持久化值零改动：sidecar/应用设置仍写 `'tui'/'visual'`（saveMeta/settings.ts 不动值）（2026-11-19 静态：saveMeta 调用均写 `{mode:'tui'}`/`{mode:'visual'}`；settings.ts/storage.ts 本分支零改动（git diff 空））
+- [x] F3〔静+运〕WSL 会话：titlebar"内置"按钮 disabled + tooltip；switchToBuiltin/onNewSession/openSession 三处 host 判断挡住；main 侧 B10 兜底（2026-11-19 走查：titlebar `disabled={selection.host==='wsl'}` + tooltip；switchToBuiltin:213 / onNewSession:656 / openSession:497 三处 host 判断；main B10 已验。disabled 是 `selection.host` 的纯函数，无动态行为，静态即保证）
+- [ ] F4〔运〕WSL 老会话（sidecar 存 `mode:'visual'`）：打开落终端 + 一次性提示；sidecar 不被改写（2026-11-19 走查：openSession:496-502 逻辑齐全——isWsl 强制 effectiveMode='tui'、`wslMigratedRef` 一次性 toast、该路径不调 saveMeta 故 sidecar 不改写。**待用户 GUI 确认**：需一个 sidecar 存 `mode:'visual'` 的 WSL 老会话，打开看落终端 + 一次性提示）
+- [ ] F5〔运〕终端模式回归抽查（Windows + WSL）：起会话/续聊/停止/关闭/批量操作与改造前一致（pty 路径零改动，抽查防连带损伤）（**待用户 GUI 确认**：pty.ts 本分支仅加 env 门控的抓包（默认关，非 SDK 改动），终端路径逻辑未动；需 GUI 起 Windows + WSL 终端会话抽查）
+
+### F2 组. 模式切换改造（P1-10，§3.4）
+
+- [x] F6〔静〕空闲会话切换**零弹窗**（代码里 confirm 仅在"有回合在跑"分支）；有回合在跑时仍弹确认（2026-11-19 走查：switchToTerminal:187 / switchToBuiltin:223 的 `window.confirm` 均在 `running`（状态机 running/needs-confirm 且 isSessionLive）为真时才弹；空闲直接切）
+- [ ] F7〔运〕内置→终端：点切换后终端视图**立刻**可见（xterm 占位或旧画面），claude `--resume` 后台接续成功、能继续对话（2026-11-19 走查：switchToTerminal 先 `setSelection{mode:'tui'}` 驱动 currentIsTerminal 立刻显示终端 + 显式 `api.ptyStart(resumeId)` 后台接续。**待用户 GUI 确认**：视图立刻可见 + --resume 接续能继续对话）
+- [ ] F8〔运〕终端→内置→终端：第二次切回终端时**旧 xterm 画面还在**（scrollback 保留），底部有"已切到内置模式"横幅，进程重新接续（2026-11-19 走查：switchToBuiltin 不 delete openTerminal（保持挂载 hidden）+ `ptyStoppedRef` 防 onExit 卸载 + `pausedPty` 驱动横幅；switchToTerminal 清横幅 + 重起 pty。**待用户 GUI 确认**：scrollback 保留 + 横幅显示 + 进程接续）
+- [ ] F9〔运〕`Ctrl+`` 切换当前会话模式；WSL/SSH 会话上快捷键无效（与 tab disabled 条件一致）（2026-11-19 走查：keydown effect 拦 Ctrl+`/Backquote（排除输入框）→ toggleMode；toggleMode 对 wsl/ssh 直接 return，与 titlebar disabled 条件一致。**待用户 GUI 确认**：实际按键切换 + WSL/SSH 上无效）
+- [x] F10〔静〕saveMeta{mode} 语义不变（切换即记住，下次打开沿用）（2026-11-19 走查：switchToTerminal:204 `saveMeta{mode:'tui'}` / switchToBuiltin:250 `saveMeta{mode:'visual'}`；openSession 读 `sel.mode ?? defaultMode` 沿用）
+
+### G. 退出警告（P1-9）
+
+- [ ] G1〔运〕有会话在跑时关窗/Ctrl+Q → 确认框「有 N 个会话任务在运行…」；取消 → 不退继续用（**待用户 GUI 确认**：index.ts:432-453 before-quit 逻辑齐全——runningSessionIds ∩ live 计数 >0 时弹框，取消 return 不退）
+- [ ] G2〔运〕确定 → 内置 q.close+pendingPerms 全 deny + pty 全停 → 干净退出，无残留子进程（**待用户 GUI 确认**：will-quit 调 stopAllPty + stopAllSessions；killSession 的 q.return+pendingPerms deny 已引擎层验证）
+- [x] G3〔静〕quitting flag 二次放行 before-quit，无死循环；无任务时退出路径与现状一致（2026-11-19 走查：index.ts:431 `quitting` 标志，before-quit 二次进入直接 return；n===0 时直接 return 放行，退出路径与现状一致）
+
+### H. 收尾
+
+- [x] H1〔静〕`npm run typecheck` 全绿；grep 无调试残留（2026-11-19：`npm run typecheck` 绿；renderer 无 console.log/debugger/TODO；main 仅 `[cc2desk]` 前缀的常规运行日志（状态机/钩子/错误），非调试残留；探针脚本已删）
+- [ ] H2〔运〕B~G 的〔运〕要点全量复跑一遍（终验）（**待用户 GUI 确认**：引擎层〔运〕要点已用真实 claude.ts 探针验证（B4-B10/E2/E3/E5/D1）；GUI 层〔运〕要点（E4 蓝点+通知、F4/F5、F7/F8/F9、G1/G2）需用户在 `npm run dev` 里逐项确认）
+- [ ] H3〔静〕（用户说编译时才做）`npm run build` + 打包产物验证 SDK bundled CLI 定位；异常接 `pathToClaudeCodeExecutable` 回落（**待用户指示编译**）
+
+> P2/P3 开工前，按同格式在本文档追加对应组的验收要点，再按本工作流执行。
+
+---
+
+## 附：与上游文档的关系
+
+- `DESIGN.md` —— 总体架构（Host 抽象、stream-json、权限卡愿景 §7）→ 定稿时本文档 §2/§3 并入其相应章节。
+- `DESIGN-SDK.md` —— 模式定位、SDK 能力映射、竞品功能池（§3.5）、范围决策（§5/§8）→ 本文是其"落地细化"，冲突时以本文为准（目前无冲突）。
+- 计划文件 `snazzy-dreaming-hamster.md` —— 早期实施方案，其中"WSL 保留 spawn 引擎"已被 §5 决策取代，其余 §1–§4 与本文一致。

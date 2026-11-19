@@ -1,5 +1,13 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
-import type { ChatMessage, HostKind, LiveEvent, SessionStatus, TaskState, Workspace } from '../../shared/types'
+import type {
+  ChatMessage,
+  HostKind,
+  LiveEvent,
+  PermissionRequest,
+  SessionStatus,
+  TaskState,
+  Workspace
+} from '../../shared/types'
 import { Sidebar, type SessionAction, type SessionSel } from './Sidebar'
 import { ChatView } from './ChatView'
 import { NewSessionModal } from './NewSessionModal'
@@ -22,12 +30,13 @@ interface Selection {
   extraArgs?: string[] // 该会话的额外参数（sidecar 持久化，开启时带上）
   settingsPath?: string // 该会话的 settings 文件路径（sidecar 持久化，开启时带上）
   fullPermissions?: boolean // 完全权限（--dangerously-skip-permissions，sidecar 持久化，开启时带上）
+  mode?: 'tui' | 'visual' // 该会话的显示模式（sidecar 持久化）；未设 → 打开时回落应用默认模式
   ptyId?: string // 新会话的 ptyId（tui-new-<tok>）；已有会话可省，按 sessionId 推导
 }
 
 // 一个会话对应的 ptyId：新会话用创建时定的 ptyId（tui-new-<tok>，回填后不变），
 // 已有会话按 sessionId 推导（tui-<sessionId>）。ptyId 是"活进程"的稳定身份，
-// openTui 以它为键，回填 sessionId 时 ptyId 不变，<Terminal> 不会重挂。
+// openTerminal 以它为键，回填 sessionId 时 ptyId 不变，<Terminal> 不会重挂。
 const ptyIdOf = (sel: { sessionId: string; ptyId?: string }): string =>
   sel.ptyId || (sel.sessionId ? `tui-${sel.sessionId}` : '')
 
@@ -52,14 +61,20 @@ export default function App(): JSX.Element {
   const [status, setStatus] = useState<SessionStatus>('idle')
   // 每会话任务状态（钩子驱动，四态）：sessionId → idle/running/completed/needs-confirm
   const [sessionState, setSessionState] = useState<Record<string, TaskState>>({})
+  // 权限卡片（内置模式）：sessionId → 挂起的权限请求。按会话分桶，后台会话也存
+  // （切过去卡片还在，E4）；会话被杀（status:stopped）或答复后清掉。
+  const [pendingPerms, setPendingPerms] = useState<Record<string, PermissionRequest>>({})
   const [input, setInput] = useState('')
   const [showNew, setShowNew] = useState(false)
   const [busy, setBusy] = useState(false)
   const [errMsg, setErrMsg] = useState('')
   const [toast, setToast] = useState('')
+  // 切到内置后 pty 已停、终端保持挂载（hidden）的会话（key = ptyId）。终端视图底部据此显示
+  // "已切到内置模式，切回时将重新接续"横幅（§3.4 / F8）；切回终端重起 pty 后清除。
+  const [pausedPty, setPausedPty] = useState<Set<string>>(new Set())
   // 打开着的 TUI 会话（key = ptyId → 该会话的 Selection）。模式是"每会话"的：
   // 一个会话在 TUI 里就在这个 map 里，切走只是隐藏视图，进程/pty 继续跑。
-  const [openTui, setOpenTui] = useState<Record<string, Selection>>({})
+  const [openTerminal, setOpenTerminal] = useState<Record<string, Selection>>({})
   // 当前新会话的 token（ptyId = tui-new-<tok>）。新会话没有 sessionId，用 tok 当稳定身份，
   // 回填真实 id 后 ptyId 不变（避免 <Terminal> 重挂）。
   const [newTok, setNewTok] = useState('')
@@ -69,12 +84,29 @@ export default function App(): JSX.Element {
   }, [newTok])
   // 新会话「信任目录」瞬时提示（新目录首次起 claude 会问是否信任，提示用户在终端确认）
   const [trustHint, setTrustHint] = useState(false)
-  // 会话「设置」弹窗：名称 + 额外参数 + settings 文件路径（合并写 sidecar，下次开启带上）
+  // 会话「设置」弹窗：名称 + 额外参数 + settings 文件路径（合并写 sidecar，下次开启带上）。
+  // oldSettingsPath / oldExtra 记打开时的旧值，保存时据此判断"settings 是否变了"——
+  // 变了且会话在跑才需要提示重启（settings 只在 spawn 时读，活进程不会自动换）。
   const [settings, setSettings] = useState<
-    { sel: SessionSel; title: string; extra: string; settingsPath: string; fullPermissions: boolean } | null
+    | {
+        sel: SessionSel
+        title: string
+        extra: string
+        settingsPath: string
+        fullPermissions: boolean
+        oldSettingsPath: string
+        oldExtra: string
+      }
+    | null
   >(null)
   // 目录右键「新建会话」：预填该目录的 cwd + host
   const [newInDir, setNewInDir] = useState<Workspace | null>(null)
+  // 迁移弹窗：dir = 整工作区挪到新路径；user = WSL 会话挪到目标用户。
+  const [migrate, setMigrate] = useState<
+    | { kind: 'dir'; ws: Workspace; newCwd: string }
+    | { kind: 'user'; sel: SessionSel; toUser: string }
+    | null
+  >(null)
   // 打开的文件 tab（右侧下方）。active = 当前显示的 tab。
   const [tabs, setTabs] = useState<{ path: string; line?: number }[]>([])
   const [activeTab, setActiveTab] = useState<string | null>(null)
@@ -104,55 +136,100 @@ export default function App(): JSX.Element {
   }
   const bottomRef = useRef<HTMLDivElement>(null)
   const selectionRef = useRef<Selection | null>(null)
-  const openTuiRef = useRef<Record<string, Selection>>({})
+  const openTerminalRef = useRef<Record<string, Selection>>({})
   const workspacesRef = useRef<Workspace[]>([])
+  // 切到内置时 ptyStop 会异步触发 pty:exit → Terminal 的 onExit。onExit 默认会卸载终端，
+  // 但 §3.4 要求切到内置后终端【保持挂载】（hidden）以保留 scrollback。用这个 ref 标记
+  // "刚因切模式而停的 pty"，onExit 见到就跳过卸载（只清标记）。真实退出（用户 Ctrl+D /
+  // claude 退出）不在此集合里 → 正常卸载。
+  const ptyStoppedRef = useRef<Set<string>>(new Set())
+  // WSL 老会话（sidecar 存 mode:'visual'）打开时一次性提示"已切到终端"。按 sessionId 记，
+  // 避免每次打开都弹（F4）。sidecar 本身不改写。
+  const wslMigratedRef = useRef<Set<string>>(new Set())
   useEffect(() => {
     selectionRef.current = selection
   }, [selection])
   useEffect(() => {
-    openTuiRef.current = openTui
-  }, [openTui])
+    openTerminalRef.current = openTerminal
+  }, [openTerminal])
   useEffect(() => {
     workspacesRef.current = workspaces
   }, [workspaces])
 
-  // 当前选中会话是否处于 TUI 模式
-  const curKey = selection ? ptyIdOf(selection) : ''
-  const currentIsTui = !!selection && !!openTui[curKey]
+  // 会话当前是否有活进程（可视化进程 或 TUI pty）—— 即侧边栏绿点亮的"打开"状态。
+  // 切换模式会杀掉它并重启 → 切换前先据此提示用户。
+  const isSessionLive = useCallback(async (sel: Selection): Promise<boolean> => {
+    if (sel.host === 'ssh') return false
+    if (sel.sessionId && (await api.isLive(sel.sessionId))) return true
+    const pid = ptyIdOf(sel)
+    if (pid && (await api.ptyIsLive(pid))) return true
+    return false
+  }, [])
 
-  // 切到 TUI：停掉该会话的可视化进程（同一会话 visual/TUI 互斥），
-  // 把会话加入 openTui —— 对应 <Terminal> 挂载时幂等起 pty（resume 续接同一会话）。
-  const switchToTui = useCallback(() => {
+  // 切到终端：停掉该会话的内置进程（同一会话 内置/终端 互斥），
+  // 把会话加入 openTerminal —— 对应 <Terminal> 挂载时幂等起 pty（resume 续接同一会话）。
+  // §3.4：空闲时零弹窗（视图先上前 + 后台交接）；有回合在跑才 confirm。
+  // 切完把该会话模式记为终端（saveMeta{mode:'tui'}，F10），并更新 selection.mode 驱动显示。
+  const switchToTerminal = useCallback(async () => {
     const sel = selectionRef.current
     if (!sel) return
     if (sel.host === 'ssh') {
-      setErrMsg('该会话在 SSH 远程上，TUI 模式暂不支持。')
+      setErrMsg('该会话在 SSH 远程上，终端模式暂不支持。')
       return
     }
     if (!ptyIdOf(sel)) {
-      setErrMsg('该会话无法进入 TUI。')
+      setErrMsg('该会话无法进入终端。')
       return
     }
-    api.kill(sel.sessionId) // 切到 TUI 前真杀可视化进程（同一会话 visual/TUI 互斥）
-    setOpenTui((prev) => ({ ...prev, [ptyIdOf(sel)]: sel }))
-    setBusy(false)
-    setStatus('running')
-  }, [])
-
-  // 切回可视化：停该会话的 pty，从 openTui 移除（对应 <Terminal> 卸载，但 pty 已停），
-  // 起可视化 idle 进程（后台待命，幂等），重读 jsonl。
-  const switchToVisual = useCallback(async () => {
-    const sel = selectionRef.current
-    if (!sel) return
-    api.ptyStop(ptyIdOf(sel))
-    setOpenTui((prev) => {
-      const n = { ...prev }
-      delete n[ptyIdOf(sel)]
+    // 有回合在跑才确认（F6）：状态机 running/needs-confirm 且会话仍 live。
+    const st = sessionState[sel.sessionId]
+    const running = (st === 'running' || st === 'needs-confirm') && (await isSessionLive(sel))
+    if (running && !window.confirm('切换到终端会中断并重启该会话的进程，继续？')) return
+    api.kill(sel.sessionId) // 切到终端前真杀内置进程（同一会话 内置/终端 互斥）
+    const pid = ptyIdOf(sel)
+    setOpenTerminal((prev) => ({ ...prev, [pid]: sel }))
+    // 终端可能已挂载（从内置切回）→ 挂载 effect 不会重跑，需显式重起 pty（幂等：已活则 no-op）。
+    void api.ptyStart(pid, sel.cwd, sel.sessionId || undefined, sel.host, sel.extraArgs, sel.settingsPath, sel.wslUser, sel.fullPermissions)
+    // 切回终端：清掉"已切到内置"横幅（pty 重起后 scrollback 续上）
+    setPausedPty((prev) => {
+      if (!prev.has(pid)) return prev
+      const n = new Set(prev)
+      n.delete(pid)
       return n
     })
+    // 更新 selection.mode → 驱动 currentIsTerminal（显示模式切到终端）
+    setSelection((p) => (p ? { ...p, mode: 'tui' } : p))
+    setBusy(false)
+    setStatus('running')
+    if (sel.sessionId) api.saveMeta(sel.wsDir, sel.sessionId, { mode: 'tui' }, sel.host, sel.wslUser)
+  }, [isSessionLive, sessionState])
+
+  // 切到内置：停该会话的 pty（ptyStop），终端【保持挂载】（hidden）以保留 scrollback（§3.4），
+  // 起内置 idle 进程（后台待命，幂等），重读 jsonl。
+  // §3.4：空闲时零弹窗；有回合在跑才 confirm。切完把该会话模式记为内置（saveMeta{mode:'visual'}）。
+  const switchToBuiltin = useCallback(async () => {
+    const sel = selectionRef.current
+    if (!sel) return
+    if (sel.host === 'wsl') {
+      setErrMsg('WSL 会话只提供终端模式。')
+      return
+    }
+    if (sel.host === 'ssh') {
+      setErrMsg('该会话在 SSH 远程上，内置模式暂不支持。')
+      return
+    }
+    const st = sessionState[sel.sessionId]
+    const running = (st === 'running' || st === 'needs-confirm') && (await isSessionLive(sel))
+    if (running && !window.confirm('切换到内置会中断并重启该会话的进程，继续？')) return
+    const pid = ptyIdOf(sel)
+    // 标记"因切模式而停"：ptyStop 会异步触发 pty:exit → onExit，见到就跳过卸载（保留 scrollback）。
+    ptyStoppedRef.current.add(pid)
+    api.ptyStop(pid)
+    // 终端保持挂载（不 delete openTerminal[pid]）—— 只停 pty，xterm 画面留在 renderer。
+    setPausedPty((prev) => new Set(prev).add(pid))
     setErrMsg('')
-    // 起可视化 idle 进程（同一会话 visual/TUI 互斥，pty 已停）
-    if (sel.host !== 'ssh' && sel.sessionId) {
+    // 起内置 idle 进程（同一会话 内置/终端 互斥，pty 已停）
+    if (sel.sessionId) {
       api.startSessionIdle({
         host: sel.host,
         cwd: sel.cwd,
@@ -168,7 +245,10 @@ export default function App(): JSX.Element {
     } else {
       setMessages([])
     }
-  }, [])
+    // 更新 selection.mode → 驱动 currentIsTerminal（显示模式切到内置）
+    setSelection((p) => (p ? { ...p, mode: 'visual' } : p))
+    if (sel.sessionId) api.saveMeta(sel.wsDir, sel.sessionId, { mode: 'visual' }, sel.host, sel.wslUser)
+  }, [isSessionLive, sessionState])
 
   // 把 tool_use + tool_result 合并成工具卡片（历史与实时流都走这里）
   const merged = useMemo(() => mergeMessages(messages), [messages])
@@ -229,12 +309,36 @@ export default function App(): JSX.Element {
     setStatus('stopped')
   }, [])
 
-  // 应用设置：轮询间隔（毫秒）+ WSL 监听用户。改设置后动态生效（重设 interval / 下次轮询按新用户读）。
+  // 应用设置：轮询间隔（毫秒）+ WSL 监听用户 + 默认显示模式。改设置后动态生效。
   const [refreshMs, setRefreshMs] = useState(5000)
   const [showSettings, setShowSettings] = useState(false)
   const [wslUsers, setWslUsers] = useState<string[]>([])
   const [newWslUser, setNewWslUser] = useState('')
   const [refreshMsInput, setRefreshMsInput] = useState('5000')
+  // 默认显示模式（打开会话时该会话没设 mode 就按它来）。'tui' | 'visual'，缺省 'tui'。
+  const [defaultMode, setDefaultMode] = useState<'tui' | 'visual'>('tui')
+  const [defaultModeInput, setDefaultModeInput] = useState<'tui' | 'visual'>('tui')
+  const defaultModeRef = useRef<'tui' | 'visual'>('tui')
+  useEffect(() => {
+    defaultModeRef.current = defaultMode
+  }, [defaultMode])
+
+  // 当前选中会话的"显示模式"（终端 / 内置）。
+  // 关键：与"终端是否挂载"解耦——§3.4 要求终端在切到内置后【保持挂载】（hidden）以保留
+  // xterm scrollback，所以"挂载"≠"当前显示"。显示模式由 selection.mode 驱动（切换时更新），
+  // 没设 mode 的会话（新会话 / 未持久化）回落应用默认模式。
+  const currentIsTerminal = !!selection && (selection.mode ?? defaultModeRef.current) === 'tui'
+
+  // Ctrl+` 切换当前会话模式（§3.4 / F9）。disabled 条件与 titlebar 一致：
+  // WSL 禁内置、SSH 禁终端 → 这两种会话上快捷键无效。
+  const toggleMode = useCallback(() => {
+    const sel = selectionRef.current
+    if (!sel) return
+    if (sel.host === 'wsl') return // 内置 tab disabled
+    if (sel.host === 'ssh') return // 终端 tab disabled
+    if (currentIsTerminal) void switchToBuiltin()
+    else void switchToTerminal()
+  }, [currentIsTerminal, switchToBuiltin, switchToTerminal])
 
   // 自动轮询：poll=true，死会话吃缓存（0 IO），只重读 live（jsonl 在写，会变）。
   const refresh = useCallback(async () => {
@@ -246,7 +350,49 @@ export default function App(): JSX.Element {
     setWorkspaces(await api.listWorkspaces(false))
   }, [])
 
-  // 关闭全部：批量停掉所有 live 会话（可视化进程 + TUI pty），清空 openTui 与选中
+  // 重启某会话的进程（settings 文件 / 额外参数变了才需要——它们只在 spawn 时读，
+  // 改完不重启，活着的进程继续用老配置，用户会觉得"没生效"）。
+  //   TUI：停 pty 再按新 settings 重起（ptyId 不变，<Terminal> 的 onPtyEvent 订阅
+  //        按 ptyId 过滤，新 pty 的输出自动接上，无需重挂）。
+  //   可视化：kill 旧进程（同步从 sessions 移除）再 startSessionIdle 重起（幂等）。
+  // 调用方负责先确认（会中断正在进行的回合）。
+  const restartSession = useCallback(
+    async (sel: Selection, settingsPath?: string, extraArgs?: string[]) => {
+      const pid = ptyIdOf(sel)
+      if (openTerminalRef.current[pid]) {
+        // TUI：停 pty + 重起（ptyId 不变，Terminal 不重挂）
+        api.ptyStop(pid)
+        setOpenTerminal((prev) => (prev[pid] ? { ...prev, [pid]: { ...prev[pid], settingsPath, extraArgs } } : prev))
+        void api.ptyStart(pid, sel.cwd, sel.sessionId || undefined, sel.host, extraArgs, settingsPath, sel.wslUser, sel.fullPermissions)
+      } else {
+        // 可视化：kill（同步移除）+ 重起 idle 进程
+        if (sel.sessionId) {
+          api.kill(sel.sessionId)
+          api.startSessionIdle({
+            host: sel.host,
+            cwd: sel.cwd,
+            resumeId: sel.sessionId,
+            extraArgs,
+            settingsPath,
+            wslUser: sel.wslUser,
+            fullPermissions: sel.fullPermissions
+          })
+        }
+        // 当前选中的会话：同步 selection + 重读历史（进程已换，旧实时流作废）
+        const cur = selectionRef.current
+        if (cur?.sessionId === sel.sessionId) {
+          const next = { ...cur, settingsPath, extraArgs }
+          setSelection(next)
+          selectionRef.current = next
+          setMessages(await api.readHistory(sel.wsDir, sel.sessionId, sel.host, sel.wslUser))
+        }
+      }
+      refreshFull()
+    },
+    [refreshFull]
+  )
+
+  // 关闭全部：批量停掉所有 live 会话（可视化进程 + TUI pty），清空 openTerminal 与选中
   const closeAllSessions = useCallback(() => {
     const live = workspacesRef.current.flatMap((ws) =>
       ws.sessions.filter((s) => s.live).map((s) => s.sessionId)
@@ -257,7 +403,7 @@ export default function App(): JSX.Element {
       api.kill(id)
       api.ptyStopBySession(id)
     }
-    setOpenTui({})
+    setOpenTerminal({})
     setSelection(null)
     setMessages([])
     setStatus('idle')
@@ -274,17 +420,20 @@ export default function App(): JSX.Element {
     return () => clearInterval(t)
   }, [refresh, refreshMs])
 
-  // 启动时读应用设置：轮询间隔 + WSL 监听用户（回显到设置弹窗）。
+  // 启动时读应用设置：轮询间隔 + WSL 监听用户 + 默认显示模式（回显到设置弹窗）。
   useEffect(() => {
-    api.settingsGet().then((s: { refreshMs: number; wslUsers: string[] }) => {
+    api.settingsGet().then((s: { refreshMs: number; wslUsers: string[]; defaultMode?: 'tui' | 'visual' }) => {
       setRefreshMs(s.refreshMs)
       setRefreshMsInput(String(s.refreshMs))
       setWslUsers(s.wslUsers)
+      const dm = s.defaultMode === 'visual' ? 'visual' : 'tui'
+      setDefaultMode(dm)
+      setDefaultModeInput(dm)
     })
   }, [])
 
   // 新会话 TUI 回填：onNewSession 已同步快照该 cwd 下已有 session id；之后每次 workspaces 更新，
-  // 若该 cwd 出现快照外的新 id → 采纳（回填 selection + openTui 的 sessionId，ptyAdopt 点亮绿圆，
+  // 若该 cwd 出现快照外的新 id → 采纳（回填 selection + openTerminal 的 sessionId，ptyAdopt 点亮绿圆，
   // saveMeta 存 extraArgs）。信任目录提示只是让 id 晚出现，轮询对这段延迟健壮。
   const newSnapshotRef = useRef<Set<string> | null>(null)
   useEffect(() => {
@@ -303,7 +452,7 @@ export default function App(): JSX.Element {
     const wsDir = ws.dir
     api.ptyAdopt(`tui-new-${tok}`, realId)
     setSelection((p) => (p && p.ptyId === `tui-new-${tok}` ? { ...p, sessionId: realId, wsDir } : p))
-    setOpenTui((prev) => {
+    setOpenTerminal((prev) => {
       const cur = prev[`tui-new-${tok}`]
       if (!cur) return prev
       return { ...prev, [`tui-new-${tok}`]: { ...cur, sessionId: realId, wsDir } }
@@ -338,17 +487,28 @@ export default function App(): JSX.Element {
       extraArgs?: string[]
       settingsPath?: string
       fullPermissions?: boolean
+      mode?: 'tui' | 'visual'
     }) => {
       // 多会话并发：切走不停上一个会话的进程。不同会话各写各的 jsonl，互不冲突。
       const host = sel.host
-      setSelection({ ...sel, host })
+      // WSL 会话只提供终端模式（内置已砍，§2.7-3）。老会话 sidecar 可能存 mode:'visual'
+      // → 按终端打开 + 一次性提示（F4），sidecar 本身不改写。
+      const isWsl = host === 'wsl'
+      const effectiveMode: 'tui' | 'visual' = isWsl ? 'tui' : (sel.mode ?? defaultModeRef.current)
+      if (isWsl && sel.mode === 'visual' && sel.sessionId && !wslMigratedRef.current.has(sel.sessionId)) {
+        wslMigratedRef.current.add(sel.sessionId)
+        setToast('该会话原为内置模式，WSL 现仅支持终端，已切换')
+        setTimeout(() => setToast(''), 4000)
+      }
+      // mode 落到 selection 上 → 驱动 currentIsTerminal（显示模式）。WSL 强制 'tui'。
+      setSelection({ ...sel, host, mode: effectiveMode })
       setBusy(false)
       setErrMsg('')
-      // 默认 TUI：非 SSH 且有 sessionId 的会话，点开即进 TUI（<Terminal> 挂载时幂等起 pty --resume）。
-      // 不再在打开时起可视化 idle 进程 —— 切到可视化时才起（见 switchToVisual）。
-      // SSH 会话 TUI 不支持 → 只读可视化（读历史）。
-      if (host !== 'ssh' && sel.sessionId) {
-        setOpenTui((prev) => (prev[ptyIdOf(sel)] ? prev : { ...prev, [ptyIdOf(sel)]: sel }))
+      // 打开模式 = effectiveMode。终端：非 SSH 且有 sessionId 的会话，进终端
+      // （<Terminal> 挂载时幂等起 pty --resume）。内置：读历史；SSH 会话终端不支持 → 只读内置。
+      const wantTerminal = effectiveMode === 'tui'
+      if (wantTerminal && host !== 'ssh' && sel.sessionId) {
+        setOpenTerminal((prev) => (prev[ptyIdOf(sel)] ? prev : { ...prev, [ptyIdOf(sel)]: sel }))
         setStatus('running')
         return
       }
@@ -367,6 +527,30 @@ export default function App(): JSX.Element {
       if (ev.type === 'state') {
         setSessionState((prev) => ({ ...prev, [ev.sessionId]: ev.state }))
         return
+      }
+      // 权限卡片（内置模式）：按会话分桶，后台会话也存（切过去卡片还在，E4）。
+      // 在"是否选中"守卫之前处理，跟 state 一样无条件应用。
+      if (ev.type === 'permission') {
+        setPendingPerms((prev) => ({ ...prev, [ev.sessionId]: ev.request }))
+        return
+      }
+      if (ev.type === 'permission-resolved') {
+        setPendingPerms((prev) => {
+          if (!(ev.sessionId in prev)) return prev
+          const n = { ...prev }
+          delete n[ev.sessionId]
+          return n
+        })
+        return
+      }
+      // 会话被杀（stopped）→ 清它的权限卡片（兜底 deny 已在 main 侧生效，E5）。
+      if (ev.type === 'status' && ev.status === 'stopped') {
+        setPendingPerms((prev) => {
+          if (!(ev.sessionId in prev)) return prev
+          const n = { ...prev }
+          delete n[ev.sessionId]
+          return n
+        })
       }
       const sel = selectionRef.current
       if (!sel) return
@@ -407,6 +591,19 @@ export default function App(): JSX.Element {
     return () => window.removeEventListener('keydown', onKey)
   }, [viewerFullscreen])
 
+  // Ctrl+` 切换当前会话模式（§3.4 / F9）。在输入框/编辑器里打字时不触发（避免误切）。
+  useEffect(() => {
+    const onKey = (e: KeyboardEvent) => {
+      if (!(e.ctrlKey || e.metaKey) || (e.key !== '`' && e.code !== 'Backquote')) return
+      const t = e.target as HTMLElement | null
+      if (t && (t.tagName === 'INPUT' || t.tagName === 'TEXTAREA' || t.isContentEditable)) return
+      e.preventDefault()
+      toggleMode()
+    }
+    window.addEventListener('keydown', onKey)
+    return () => window.removeEventListener('keydown', onKey)
+  }, [toggleMode])
+
   // WSL 回调走文件兜底时弹提示（不静默）
   useEffect(() => {
     const off = api.onFallback((msg: string) => {
@@ -431,21 +628,33 @@ export default function App(): JSX.Element {
         wslUser: s.wslUser,
         extraArgs: s.extraArgs,
         settingsPath: s.settingsPath,
-        fullPermissions: s.fullPermissions
+        fullPermissions: s.fullPermissions,
+        mode: s.mode
       })
     })
     return off
   }, [openSession])
 
-  // 新建会话：直接进 TUI（起一个无 resume 的交互 claude），轮询 projects 回填真实 session id。
-  // 新会话没有 id，用 tok 当稳定身份（ptyId = tui-new-<tok>），回填后 ptyId 不变。
+  // 新建会话：按应用默认模式开。
+  //   终端（默认）：起一个无 resume 的交互 claude，轮询 projects 回填真实 session id。
+  //     新会话没有 id，用 tok 当稳定身份（ptyId = tui-new-<tok>），回填后 ptyId 不变。
+  //   内置：不起 pty，等首条消息才起进程（send → startSession 回填 id）。
+  //   WSL 只提供终端模式（内置已砍，§2.7-3）→ 强制走终端路径，无视默认模式。
   const onNewSession = useCallback(
     (cwd: string, host: HostKind, extraArgs?: string[], settingsPath?: string, wslUser?: string, fullPermissions?: boolean) => {
       setShowNew(false)
       setNewInDir(null)
       if (host === 'ssh') {
-        // SSH 暂不支持 TUI 驱动：回落到可视化（等首条消息才起进程）
-        setSelection({ wsDir: '', cwd, sessionId: '', title: '新会话', host, extraArgs, settingsPath, fullPermissions })
+        // SSH 暂不支持终端驱动：回落到内置（等首条消息才起进程）
+        setSelection({ wsDir: '', cwd, sessionId: '', title: '新会话', host, extraArgs, settingsPath, fullPermissions, mode: 'visual' })
+        setMessages([])
+        setStatus('idle')
+        setErrMsg('')
+        return
+      }
+      // 默认可视化（且非 WSL）：不起 pty，等首条消息才起进程（send → startSession 回填 id）
+      if (defaultModeRef.current === 'visual' && host !== 'wsl') {
+        setSelection({ wsDir: '', cwd, sessionId: '', title: '新会话', host, extraArgs, settingsPath, wslUser: wslUser || undefined, fullPermissions, mode: 'visual' })
         setMessages([])
         setStatus('idle')
         setErrMsg('')
@@ -463,14 +672,15 @@ export default function App(): JSX.Element {
         settingsPath,
         wslUser: wslUser || undefined,
         fullPermissions,
-        ptyId
+        ptyId,
+        mode: 'tui'
       }
       // 立刻快照该 cwd 下已有 id（同步，趁新会话 jsonl 还没落盘）。回填时找快照外的新 id。
       const ws = workspacesRef.current.find((w) => w.cwd === cwd && w.host === host)
       newSnapshotRef.current = new Set(ws ? ws.sessions.map((s) => s.sessionId) : [])
       setNewTok(tok)
       setSelection(sel)
-      setOpenTui((prev) => ({ ...prev, [ptyId]: sel }))
+      setOpenTerminal((prev) => ({ ...prev, [ptyId]: sel }))
       setMessages([])
       setStatus('running')
       setErrMsg('')
@@ -489,7 +699,7 @@ export default function App(): JSX.Element {
           // 移除 TUI 挂载（按 sessionId 匹配，不依赖 ptyId 形态），若删的是当前会话则取消选中
           api.kill(sel.sessionId)
           api.ptyStopBySession(sel.sessionId)
-          setOpenTui((prev) => {
+          setOpenTerminal((prev) => {
             const n: Record<string, Selection> = {}
             for (const [k, v] of Object.entries(prev)) if (v.sessionId !== sel.sessionId) n[k] = v
             return n
@@ -513,7 +723,8 @@ export default function App(): JSX.Element {
             wslUser: sel.wslUser,
             extraArgs: sel.extraArgs,
             settingsPath: sel.settingsPath,
-            fullPermissions: sel.fullPermissions
+            fullPermissions: sel.fullPermissions,
+            mode: sel.mode
           })
         }
         return
@@ -533,14 +744,22 @@ export default function App(): JSX.Element {
         return
       }
       if (action === 'settings') {
-        // 打开「设置」弹窗：名称 + 额外参数 + settings 文件路径 + 完全权限（都从 sidecar 读）
+        // 打开「设置」弹窗：名称 + 额外参数 + settings 文件路径 + 完全权限（都从 sidecar 读）。
+        // oldSettingsPath / oldExtra 记旧值，保存时判断 settings 是否变了（变了且会话在跑→提示重启）。
         setSettings({
           sel,
           title: sel.title,
           extra: (sel.extraArgs ?? []).join(' '),
           settingsPath: sel.settingsPath ?? '',
-          fullPermissions: !!sel.fullPermissions
+          fullPermissions: !!sel.fullPermissions,
+          oldSettingsPath: sel.settingsPath ?? '',
+          oldExtra: (sel.extraArgs ?? []).join(' ')
         })
+        return
+      }
+      if (action === 'migrateUser') {
+        // WSL 会话迁移用户：弹弹窗选目标用户（监听用户列表去掉当前用户）
+        setMigrate({ kind: 'user', sel, toUser: '' })
         return
       }
       if (action === 'delete') {
@@ -548,7 +767,7 @@ export default function App(): JSX.Element {
         if (sel.live) {
           api.kill(sel.sessionId)
           api.ptyStopBySession(sel.sessionId)
-          setOpenTui((prev) => {
+          setOpenTerminal((prev) => {
             const n: Record<string, Selection> = {}
             for (const [k, v] of Object.entries(prev)) if (v.sessionId !== sel.sessionId) n[k] = v
             return n
@@ -566,7 +785,12 @@ export default function App(): JSX.Element {
     [openSession, refreshFull]
   )
 
-  // 批量关闭：停掉选中里所有 live 会话（可视化进程 + TUI pty），清 openTui。
+  // 目录右键「迁移目录…」：弹弹窗输入新路径，整工作区挪过去 + 改写 jsonl 里的 cwd。
+  const onMigrateDir = useCallback((ws: Workspace) => {
+    setMigrate({ kind: 'dir', ws, newCwd: ws.cwd })
+  }, [])
+
+  // 批量关闭：停掉选中里所有 live 会话（可视化进程 + TUI pty），清 openTerminal。
   // 非 live 的本来就是关着的，不动。
   const onBatchClose = useCallback(
     (sels: SessionSel[]) => {
@@ -577,7 +801,7 @@ export default function App(): JSX.Element {
         api.ptyStopBySession(s.sessionId)
       }
       const ids = new Set(live.map((s) => s.sessionId))
-      setOpenTui((prev) => {
+      setOpenTerminal((prev) => {
         const n: Record<string, Selection> = {}
         for (const [k, v] of Object.entries(prev)) if (!ids.has(v.sessionId)) n[k] = v
         return n
@@ -605,7 +829,7 @@ export default function App(): JSX.Element {
         api.ptyStopBySession(s.sessionId)
       }
       const ids = new Set(sels.map((s) => s.sessionId))
-      setOpenTui((prev) => {
+      setOpenTerminal((prev) => {
         const n: Record<string, Selection> = {}
         for (const [k, v] of Object.entries(prev)) if (!ids.has(v.sessionId)) n[k] = v
         return n
@@ -667,6 +891,19 @@ export default function App(): JSX.Element {
     }
   }, [input, refreshFull])
 
+  // 权限卡片答复（内置模式）：允许 / 拒绝 / 总是允许。
+  // 总是允许 = 把 SDK 给的 suggestions 作为 updatedPermissions 回传（同类后续不再弹卡，E3）。
+  const onPermRespond = useCallback((toolUseID: string, behavior: 'allow' | 'deny', always: boolean) => {
+    const sel = selectionRef.current
+    if (!sel?.sessionId) return
+    void api.permRespond({
+      sessionId: sel.sessionId,
+      toolUseID,
+      behavior,
+      updatedPermissions: always && behavior === 'allow' ? (pendingPerms[sel.sessionId]?.suggestions as unknown[]) : undefined
+    })
+  }, [pendingPerms])
+
   useEffect(() => {
     bottomRef.current?.scrollIntoView({ behavior: 'smooth' })
   }, [messages])
@@ -680,18 +917,20 @@ export default function App(): JSX.Element {
         {selection && (
           <div className="mode-toggle">
             <button
-              className={`mode-btn ${!currentIsTui ? 'active' : ''}`}
-              onClick={() => currentIsTui && switchToVisual()}
+              className={`mode-btn ${!currentIsTerminal ? 'active' : ''}`}
+              onClick={() => currentIsTerminal && switchToBuiltin()}
+              disabled={selection.host === 'wsl'}
+              title={selection.host === 'wsl' ? 'WSL 会话只提供终端模式' : undefined}
             >
-              可视化
+              内置
             </button>
             <button
-              className={`mode-btn ${currentIsTui ? 'active' : ''}`}
-              onClick={() => !currentIsTui && switchToTui()}
+              className={`mode-btn ${currentIsTerminal ? 'active' : ''}`}
+              onClick={() => !currentIsTerminal && switchToTerminal()}
               disabled={selection.host === 'ssh'}
-              title={selection.host === 'ssh' ? 'TUI 暂不支持 SSH 会话' : undefined}
+              title={selection.host === 'ssh' ? '终端模式暂不支持 SSH 会话' : undefined}
             >
-              TUI
+              终端
             </button>
           </div>
         )}
@@ -709,6 +948,7 @@ export default function App(): JSX.Element {
           onSelect={openSession}
           onAction={onSessionAction}
           onNewInDir={(ws) => setNewInDir(ws)}
+          onMigrateDir={onMigrateDir}
           onCloseAll={closeAllSessions}
           onRefresh={refreshFull}
           onBatchClose={onBatchClose}
@@ -716,8 +956,8 @@ export default function App(): JSX.Element {
           sessionState={sessionState}
         />
         <div className="main-area">
-          {/* 可视化视图：当前会话在 TUI 时隐藏（不卸载，保留输入/滚动状态） */}
-          <div className={`pane ${currentIsTui ? 'hidden' : ''}`}>
+          {/* 内置视图：当前会话在终端时隐藏（不卸载，保留输入/滚动状态） */}
+          <div className={`pane ${currentIsTerminal ? 'hidden' : ''}`}>
             <ChatView
               messages={merged}
               status={status}
@@ -734,11 +974,15 @@ export default function App(): JSX.Element {
               title={selection?.title ?? ''}
               cwd={selection?.cwd ?? ''}
               host={selection?.host ?? 'windows'}
+              pendingPerm={selection ? pendingPerms[selection.sessionId] : undefined}
+              onPermRespond={onPermRespond}
             />
           </div>
-          {/* 所有打开的 TUI 会话：切走的隐藏（display:none），进程/pty 继续跑，切回即显示 */}
-          {Object.entries(openTui).map(([key, sel]) => {
-            const isCur = !!selection && key === ptyIdOf(selection)
+          {/* 所有打开的终端会话：切走的隐藏（display:none），进程/pty 继续跑，切回即显示。
+              切到内置后【保持挂载】（hidden）以保留 xterm scrollback（§3.4 / F8）。 */}
+          {Object.entries(openTerminal).map(([key, sel]) => {
+            // 当前显示 = 该终端属于选中会话 且 显示模式是终端（内置模式下所有终端都隐藏）。
+            const isCur = !!selection && key === ptyIdOf(selection) && currentIsTerminal
             return (
               <div key={key} className={`pane tui-wrap ${isCur ? '' : 'hidden'}`}>
                 <div className="chat-head">
@@ -752,6 +996,9 @@ export default function App(): JSX.Element {
                     </button>
                   </div>
                 )}
+                {isCur && pausedPty.has(key) && (
+                  <div className="mode-switch-banner">已切到内置模式，切回时将重新接续</div>
+                )}
                 <Terminal
                   ptyId={key}
                   cwd={sel.cwd}
@@ -764,9 +1011,14 @@ export default function App(): JSX.Element {
                   fullPermissions={sel.fullPermissions}
                   onOpenFile={onOpenFile}
                   onExit={() => {
-                    // 该 TUI 退出：移除挂载（视图回落到可视化），pty 已自行结束。
+                    // 切到内置时 ptyStop 触发的退出：不卸载（保留 scrollback），只清标记。
+                    if (ptyStoppedRef.current.has(key)) {
+                      ptyStoppedRef.current.delete(key)
+                      return
+                    }
+                    // 真实退出（用户 Ctrl+D / claude 退出）：移除挂载（视图回落到内置）。
                     // 只有当前会话的退出才重置共享 status（后台会话退出不动当前状态）。
-                    setOpenTui((prev) => {
+                    setOpenTerminal((prev) => {
                       const n = { ...prev }
                       delete n[key]
                       return n
@@ -903,27 +1155,137 @@ export default function App(): JSX.Element {
               </button>
               <button
                 className="btn primary"
-                onClick={() => {
-                  const { sel, title, extra, settingsPath, fullPermissions } = settings
+                onClick={async () => {
+                  const { sel, title, extra, settingsPath, fullPermissions, oldSettingsPath, oldExtra } = settings
                   setSettings(null)
                   const args = extra
                     .split(/\s+/)
                     .map((s) => s.trim())
                     .filter(Boolean)
-                  api
-                    .saveMeta(
-                      sel.wsDir,
-                      sel.sessionId,
-                      { title, extraArgs: args, settingsPath: settingsPath.trim(), fullPermissions },
-                      sel.host,
-                      sel.wslUser
-                    )
-                    .then(refreshFull)
+                  const newSettingsPath = settingsPath.trim()
+                  // settings 文件 / 额外参数变了，且该会话正在跑 → 活进程不会自动换配置
+                  // （--settings 只在 spawn 时读），需重启才生效。先确认再重启。
+                  const changed =
+                    newSettingsPath !== oldSettingsPath.trim() || extra.trim() !== oldExtra.trim()
+                  const live = sel.live || (await isSessionLive(sel))
+                  if (changed && live) {
+                    if (
+                      window.confirm(
+                        'settings 文件 / 额外参数已修改，但该会话正在运行。\n\n新配置需重启会话进程才生效（会中断当前回合）。\n\n现在重启吗？'
+                      )
+                    ) {
+                      await restartSession(sel, newSettingsPath, args)
+                    }
+                  }
+                  await api.saveMeta(
+                    sel.wsDir,
+                    sel.sessionId,
+                    { title, extraArgs: args, settingsPath: newSettingsPath, fullPermissions },
+                    sel.host,
+                    sel.wslUser
+                  )
+                  refreshFull()
                 }}
               >
                 保存
               </button>
             </div>
+          </div>
+        </div>
+      )}
+      {migrate && (
+        <div className="modal-backdrop" onClick={() => setMigrate(null)}>
+          <div className="modal" onClick={(e) => e.stopPropagation()}>
+            {migrate.kind === 'dir' ? (
+              <>
+                <h3>迁移目录</h3>
+                <div className="form-hint">
+                  把整个工作区（{migrate.ws.sessions.length} 个会话）挪到新路径，并改写会话记录里的
+                  工作目录。目标已存在同名会话时按"较新者"保留。
+                </div>
+                <label>新工作目录</label>
+                <input
+                  autoFocus
+                  value={migrate.newCwd}
+                  onChange={(e) => setMigrate((p) => (p && p.kind === 'dir' ? { ...p, newCwd: e.target.value } : p))}
+                  placeholder={migrate.ws.host === 'wsl' ? '/mnt/d/... 或 WSL 内路径' : 'D:\\... 新路径'}
+                />
+                <div className="actions">
+                  <button className="btn" onClick={() => setMigrate(null)}>
+                    取消
+                  </button>
+                  <button
+                    className="btn primary"
+                    disabled={!migrate.newCwd.trim()}
+                    onClick={() => {
+                      const ws = migrate.ws
+                      const newCwd = migrate.newCwd.trim()
+                      setMigrate(null)
+                      api
+                        .migrateWorkspace(ws.host, ws.dir, ws.host === 'wsl' ? ws.sessions[0]?.wslUser : undefined, ws.cwd, newCwd)
+                        .then((r: { moved: number; conflicts: string[] }) => {
+                          setToast(`已迁移 ${r.moved} 个会话${r.conflicts.length ? `（${r.conflicts.join('；')}）` : ''}`)
+                          setTimeout(() => setToast(''), 3000)
+                          refreshFull()
+                        })
+                        .catch((e: any) => setErrMsg(`迁移目录失败：${e?.message ?? String(e)}`))
+                    }}
+                  >
+                    迁移
+                  </button>
+                </div>
+              </>
+            ) : (
+              <>
+                <h3>迁移用户</h3>
+                <div className="form-hint">
+                  把会话「{migrate.sel.title}」挪到目标 WSL 用户的会话存储下（不改工作目录）。
+                  目标用户已有同名会话时按"较新者"保留。
+                </div>
+                <label>目标用户</label>
+                <select
+                  autoFocus
+                  value={migrate.toUser}
+                  onChange={(e) => setMigrate((p) => (p && p.kind === 'user' ? { ...p, toUser: e.target.value } : p))}
+                >
+                  <option value="">选择用户…</option>
+                  {/* 默认用户（空串）永远可作目标；监听用户去掉当前所属用户 */}
+                  {['', ...wslUsers]
+                    .filter((u) => u !== (migrate.sel.wslUser ?? ''))
+                    .map((u) => (
+                      <option key={u || 'default'} value={u}>
+                        {u || '默认用户'}
+                      </option>
+                    ))}
+                </select>
+                {['', ...wslUsers].filter((u) => u !== (migrate.sel.wslUser ?? '')).length === 0 && (
+                  <div className="form-hint">没有其它监听用户。可在「设置」里添加 WSL 监听用户。</div>
+                )}
+                <div className="actions">
+                  <button className="btn" onClick={() => setMigrate(null)}>
+                    取消
+                  </button>
+                  <button
+                    className="btn primary"
+                    disabled={!migrate.toUser}
+                    onClick={() => {
+                      const { sel, toUser } = migrate
+                      setMigrate(null)
+                      api
+                        .migrateSessionUser(sel.wsDir, sel.wslUser ?? '', toUser, sel.sessionId)
+                        .then((r: { conflicts: string[] }) => {
+                          setToast(`已迁移会话到用户 ${toUser}${r.conflicts.length ? `（${r.conflicts.join('；')}）` : ''}`)
+                          setTimeout(() => setToast(''), 3000)
+                          refreshFull()
+                        })
+                        .catch((e: any) => setErrMsg(`迁移用户失败：${e?.message ?? String(e)}`))
+                    }}
+                  >
+                    迁移
+                  </button>
+                </div>
+              </>
+            )}
           </div>
         </div>
       )}
@@ -941,6 +1303,17 @@ export default function App(): JSX.Element {
             />
             <div className="form-hint">
               自动轮询只重读运行中的会话（死会话吃缓存）；改完立即生效。
+            </div>
+            <label>默认显示模式（会话没单独设模式时，打开 / 新建按它来）</label>
+            <select
+              value={defaultModeInput}
+              onChange={(e) => setDefaultModeInput(e.target.value as 'tui' | 'visual')}
+            >
+              <option value="tui">终端</option>
+              <option value="visual">内置</option>
+            </select>
+            <div className="form-hint">
+              每个会话可在右上角 终端 / 内置 切换里单独设，切换即记住（下次打开沿用）。
             </div>
             <label>WSL 监听用户（会话列表会读这些用户下的会话；留空 = 只默认用户）</label>
             <div className="wsl-users">
@@ -993,9 +1366,14 @@ export default function App(): JSX.Element {
                 onClick={() => {
                   const ms = Math.max(1000, parseInt(refreshMsInput, 10) || 5000)
                   setRefreshMsInput(String(ms))
-                  api.settingsSet({ refreshMs: ms, wslUsers }).then((s: { refreshMs: number }) => {
-                    setRefreshMs(s.refreshMs)
-                  })
+                  api
+                    .settingsSet({ refreshMs: ms, wslUsers, defaultMode: defaultModeInput })
+                    .then((s: { refreshMs: number; defaultMode?: 'tui' | 'visual' }) => {
+                      setRefreshMs(s.refreshMs)
+                      const dm = s.defaultMode === 'visual' ? 'visual' : 'tui'
+                      setDefaultMode(dm)
+                      setDefaultModeInput(dm)
+                    })
                   setShowSettings(false)
                 }}
               >

@@ -464,6 +464,23 @@ export function setForeground(sessionId: string | null): void {
   }
 }
 
+// 内置（SDK）会话的驱动入口：与 HTTP 钩子共用同一状态机核心 applyEvent。
+// ts 用 Date.now()（进程内直调不跨网络，天然无乱序，乱序守卫空转不碍事）。
+// 事件语义与钩子一致（UserPromptSubmit/PreToolUse/Stop/Notification），applyEvent 一行不用改。
+export function applyStreamEvent(sessionId: string, event: string, notificationType?: string): void {
+  applyEvent(sessionId, event, Date.now(), notificationType)
+}
+
+// 退出警告用（G 组）：当前处于 running / needs-confirm 的会话 id 集合（两模式共用状态机）。
+// 只读查询，不改状态机逻辑。调用方再与 live 集合求交，滤掉已关闭会话的陈旧状态。
+export function runningSessionIds(): Set<string> {
+  const out = new Set<string>()
+  for (const [id, st] of state) {
+    if (st === 'running' || st === 'needs-confirm') out.add(id)
+  }
+  return out
+}
+
 // 弹 Windows 系统通知（仅后台会话，前台不弹）。
 //   completed     → 「任务完成」
 //   needs-confirm → 「需要确认」
