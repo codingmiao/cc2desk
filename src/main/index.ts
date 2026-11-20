@@ -27,7 +27,12 @@ import {
   liveSessionIds,
   isLive,
   isRunning,
-  pendingResolver
+  pendingResolver,
+  getSessionSettings,
+  setSessionModel,
+  setSessionPermissionMode,
+  setSessionEffort,
+  getContextUsage
 } from './claude'
 import { startPty, writePty, resizePty, stopPty, stopPtyBySession, stopAllPty, isPtyLive, livePtyIds, ptySessionId, adoptPty, sweepOrphanConhosts, sweepDeadParentConhosts } from './pty'
 import { readFile, statFile, isDir, completeFiles, writeFile, listDir, savePastedImage } from './files'
@@ -192,9 +197,10 @@ function registerIpc(): void {
     }
   })
 
-  // 点开即起：resume 已有会话但不发首条消息（后台待命，幂等）
+  // 点开即起：resume 已有会话或全新会话（priming /model，不落 jsonl）。
+  // 返回 session id：resume 立即回，新会话在 init 回填后回（renderer 拿它回填 selection）。
   ipcMain.handle('session:startIdle', (_e, opts: StartSessionOpts) => {
-    startSessionIdle(opts, (ev) => {
+    return startSessionIdle(opts, (ev) => {
       if (ev.type === 'error') console.log('[cc2desk] idle-error', ev.message)
       sendToWin('session:event', ev)
     })
@@ -234,6 +240,34 @@ function registerIpc(): void {
   // 查询是否 live
   ipcMain.handle('session:isLive', (_e, sessionId: string) => isLive(sessionId))
 
+  // ---- P2：状态栏三切换器 + 上下文用量（仅内置 live 会话，非 live 返回 null / 抛错）----
+  ipcMain.handle('session:getSettings', (_e, sessionId: string) => getSessionSettings(sessionId))
+
+  // 切换失败（SDK reject）→ error 事件上抛（弹现有 error-banner），settings 不更新（UI 回弹）
+  const settingSetters: Record<string, (id: string, v: any) => Promise<void>> = {
+    'session:setModel': setSessionModel,
+    'session:setPermissionMode': setSessionPermissionMode,
+    'session:setEffort': setSessionEffort
+  }
+  for (const [channel, fn] of Object.entries(settingSetters)) {
+    ipcMain.handle(channel, async (_e, sessionId: string, value: string | null) => {
+      try {
+        await fn(sessionId, value as string)
+        return true
+      } catch (e) {
+        sendToWin('session:event', {
+          type: 'error',
+          sessionId,
+          message: `切换设置失败：${e instanceof Error ? e.message : String(e)}`
+        })
+        return false
+      }
+    })
+  }
+
+  // 上下文用量（full → summary 降级 → null）
+  ipcMain.handle('session:getContextUsage', (_e, sessionId: string) => getContextUsage(sessionId))
+
   // 前台切换：renderer 选中会话变化时调（null = 无选中）。驱动状态机"已读"。
   ipcMain.on('session:setForeground', (_e, sessionId: string | null) => setForeground(sessionId))
 
@@ -253,7 +287,14 @@ function registerIpc(): void {
       _e,
       workspaceDir: string,
       sessionId: string,
-      meta: { title?: string; extraArgs?: string[]; settingsPath?: string; fullPermissions?: boolean; mode?: 'tui' | 'visual' },
+      meta: {
+        title?: string
+        extraArgs?: string[]
+        settingsPath?: string
+        fullPermissions?: boolean
+        mode?: 'tui' | 'visual'
+        side?: boolean
+      },
       host: string,
       wslUser?: string
     ) => {

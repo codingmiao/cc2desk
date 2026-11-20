@@ -1,18 +1,24 @@
-import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
+import { lazy, Suspense, useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import type {
   ChatMessage,
+  ContextUsage,
   HostKind,
   LiveEvent,
   PermissionRequest,
+  SessionSettings,
   SessionStatus,
   TaskState,
   Workspace
 } from '../../shared/types'
 import { Sidebar, type SessionAction, type SessionSel } from './Sidebar'
 import { ChatView } from './ChatView'
+import { SideChat, type SideChatMode } from './SideChat'
 import { NewSessionModal } from './NewSessionModal'
 import { Terminal } from './Terminal'
-import { FileViewer, disposeFileModel } from './FileViewer'
+import { disposeFileModel } from './fileModelCache'
+// FileViewer 懒加载：它 import monaco（编辑器核心 ~4MB + 5 个 worker 注册），只在打开文件 tab
+// 时才需要。React.lazy 把它拆成独立 chunk，启动时不加载 → 省首屏内存 + 解析时间。
+const FileViewer = lazy(() => import('./FileViewer').then((m) => ({ default: m.FileViewer })))
 import { FileTree } from './FileTree'
 import { SettingsFilesPanel, SettingsFilePicker } from './SettingsFiles'
 import { mergeMessages } from './merge'
@@ -64,6 +70,20 @@ export default function App(): JSX.Element {
   // 权限卡片（内置模式）：sessionId → 挂起的权限请求。按会话分桶，后台会话也存
   // （切过去卡片还在，E4）；会话被杀（status:stopped）或答复后清掉。
   const [pendingPerms, setPendingPerms] = useState<Record<string, PermissionRequest>>({})
+  // P2 状态栏：每会话 settings（settings 事件驱动，含后台会话）；ctxUsage 只存当前会话
+  const [settingsMap, setSettingsMap] = useState<Record<string, SessionSettings>>({})
+  const [ctxUsage, setCtxUsage] = useState<ContextUsage | null>(null)
+  // P2 Side Chat：同时只一个；{ baseSel, mode, forkPoint } 为打开时快照，sessionId 懒启动回填
+  const [sideChat, setSideChat] = useState<{
+    baseSel: Selection
+    mode: SideChatMode
+    forkPoint: string | null // fork 时的主 sessionId（重新分叉时重新取）
+    sessionId: string | null
+  } | null>(null)
+  const [sideMessages, setSideMessages] = useState<ChatMessage[]>([])
+  const [sideStatus, setSideStatus] = useState<SessionStatus>('idle')
+  const [sideBusy, setSideBusy] = useState(false)
+  const [sideErrMsg, setSideErrMsg] = useState('')
   const [input, setInput] = useState('')
   const [showNew, setShowNew] = useState(false)
   const [busy, setBusy] = useState(false)
@@ -84,9 +104,9 @@ export default function App(): JSX.Element {
   }, [newTok])
   // 新会话「信任目录」瞬时提示（新目录首次起 claude 会问是否信任，提示用户在终端确认）
   const [trustHint, setTrustHint] = useState(false)
-  // 会话「设置」弹窗：名称 + 额外参数 + settings 文件路径（合并写 sidecar，下次开启带上）。
-  // oldSettingsPath / oldExtra 记打开时的旧值，保存时据此判断"settings 是否变了"——
-  // 变了且会话在跑才需要提示重启（settings 只在 spawn 时读，活进程不会自动换）。
+  // 会话「设置」弹窗：名称 + 额外参数 + settings 文件路径 + 完全权限（合并写 sidecar，下次开启带上）。
+  // oldSettingsPath / oldExtra / oldFullPermissions 记打开时的旧值，保存时据此判断"settings 是否变了"——
+  // 变了且会话在跑才需要提示重启（settings / 权限只在 spawn 时读，活进程不会自动换）。
   const [settings, setSettings] = useState<
     | {
         sel: SessionSel
@@ -96,6 +116,7 @@ export default function App(): JSX.Element {
         fullPermissions: boolean
         oldSettingsPath: string
         oldExtra: string
+        oldFullPermissions: boolean
       }
     | null
   >(null)
@@ -136,6 +157,13 @@ export default function App(): JSX.Element {
   }
   const bottomRef = useRef<HTMLDivElement>(null)
   const selectionRef = useRef<Selection | null>(null)
+  // P2.4 新内置会话的 idle 起进程 promise（打开即 priming）：send() 在 id 回填前的竞态守卫
+  const newIdleRef = useRef<Promise<string> | null>(null)
+  // 旁聊引用（事件接线里读，避免闭包旧值）
+  const sideChatRef = useRef<{ baseSel: Selection; mode: SideChatMode; forkPoint: string | null; sessionId: string | null } | null>(null)
+  useEffect(() => {
+    sideChatRef.current = sideChat
+  }, [sideChat])
   const openTerminalRef = useRef<Record<string, Selection>>({})
   const workspacesRef = useRef<Workspace[]>([])
   // 切到内置时 ptyStop 会异步触发 pty:exit → Terminal 的 onExit。onExit 默认会卸载终端，
@@ -228,17 +256,19 @@ export default function App(): JSX.Element {
     // 终端保持挂载（不 delete openTerminal[pid]）—— 只停 pty，xterm 画面留在 renderer。
     setPausedPty((prev) => new Set(prev).add(pid))
     setErrMsg('')
-    // 起内置 idle 进程（同一会话 内置/终端 互斥，pty 已停）
+    // 起内置 idle 进程（同一会话 内置/终端 互斥，pty 已停；P2.4 起带 priming）
     if (sel.sessionId) {
-      api.startSessionIdle({
-        host: sel.host,
-        cwd: sel.cwd,
-        resumeId: sel.sessionId,
-        extraArgs: sel.extraArgs,
-        settingsPath: sel.settingsPath,
-        wslUser: sel.wslUser,
-        fullPermissions: sel.fullPermissions
-      })
+      void api
+        .startSessionIdle({
+          host: sel.host,
+          cwd: sel.cwd,
+          resumeId: sel.sessionId,
+          extraArgs: sel.extraArgs,
+          settingsPath: sel.settingsPath,
+          wslUser: sel.wslUser,
+          fullPermissions: sel.fullPermissions
+        })
+        .catch(() => {})
     }
     if (sel.sessionId) {
       setMessages(await api.readHistory(sel.wsDir, sel.sessionId, sel.host, sel.wslUser))
@@ -341,13 +371,24 @@ export default function App(): JSX.Element {
   }, [currentIsTerminal, switchToBuiltin, switchToTerminal])
 
   // 自动轮询：poll=true，死会话吃缓存（0 IO），只重读 live（jsonl 在写，会变）。
+  // 签名去重：5s 轮询若工作区/会话元数据没变（死会话吃缓存、live 没动），就不 setWorkspaces，
+  // 避免每 5s 无条件重渲 App+Sidebar+ChatView（新数组引用 → 整棵重渲）。数据没变时跳过是安全的：
+  // 任何真实变化（新会话 / live 状态 / 标题 / mtime）都会改签名 → 正常更新。
+  const wsSigRef = useRef<string>('')
   const refresh = useCallback(async () => {
-    setWorkspaces(await api.listWorkspaces(true))
+    const ws = await api.listWorkspaces(true)
+    const sig = JSON.stringify(ws)
+    if (sig === wsSigRef.current) return
+    wsSigRef.current = sig
+    setWorkspaces(ws)
   }, [])
   // 手动刷新 / 变更后：poll=false，全量重读并重建死会话缓存（rename/saveMeta 改了死会话的
-  // sidecar，poll=true 会吃旧缓存，所以变更后的刷新必须走全量）。
+  // sidecar，poll=true 会吃旧缓存，所以变更后的刷新必须走全量）。同步更新签名，让后续轮询
+  // 以它为基线比较（否则轮询会拿旧签名比，多渲一次）。
   const refreshFull = useCallback(async () => {
-    setWorkspaces(await api.listWorkspaces(false))
+    const ws = await api.listWorkspaces(false)
+    wsSigRef.current = JSON.stringify(ws)
+    setWorkspaces(ws)
   }, [])
 
   // 重启某会话的进程（settings 文件 / 额外参数变了才需要——它们只在 spawn 时读，
@@ -357,31 +398,34 @@ export default function App(): JSX.Element {
   //   可视化：kill 旧进程（同步从 sessions 移除）再 startSessionIdle 重起（幂等）。
   // 调用方负责先确认（会中断正在进行的回合）。
   const restartSession = useCallback(
-    async (sel: Selection, settingsPath?: string, extraArgs?: string[]) => {
+    async (sel: Selection, settingsPath?: string, extraArgs?: string[], fullPermissions?: boolean) => {
+      const fullPerm = fullPermissions ?? !!sel.fullPermissions
       const pid = ptyIdOf(sel)
       if (openTerminalRef.current[pid]) {
         // TUI：停 pty + 重起（ptyId 不变，Terminal 不重挂）
         api.ptyStop(pid)
         setOpenTerminal((prev) => (prev[pid] ? { ...prev, [pid]: { ...prev[pid], settingsPath, extraArgs } } : prev))
-        void api.ptyStart(pid, sel.cwd, sel.sessionId || undefined, sel.host, extraArgs, settingsPath, sel.wslUser, sel.fullPermissions)
+        void api.ptyStart(pid, sel.cwd, sel.sessionId || undefined, sel.host, extraArgs, settingsPath, sel.wslUser, fullPerm)
       } else {
         // 可视化：kill（同步移除）+ 重起 idle 进程
         if (sel.sessionId) {
           api.kill(sel.sessionId)
-          api.startSessionIdle({
-            host: sel.host,
-            cwd: sel.cwd,
-            resumeId: sel.sessionId,
-            extraArgs,
-            settingsPath,
-            wslUser: sel.wslUser,
-            fullPermissions: sel.fullPermissions
-          })
+          void api
+            .startSessionIdle({
+              host: sel.host,
+              cwd: sel.cwd,
+              resumeId: sel.sessionId,
+              extraArgs,
+              settingsPath,
+              wslUser: sel.wslUser,
+              fullPermissions: fullPerm
+            })
+            .catch(() => {})
         }
         // 当前选中的会话：同步 selection + 重读历史（进程已换，旧实时流作废）
         const cur = selectionRef.current
         if (cur?.sessionId === sel.sessionId) {
-          const next = { ...cur, settingsPath, extraArgs }
+          const next = { ...cur, settingsPath, extraArgs, fullPermissions: fullPerm }
           setSelection(next)
           selectionRef.current = next
           setMessages(await api.readHistory(sel.wsDir, sel.sessionId, sel.host, sel.wslUser))
@@ -514,6 +558,22 @@ export default function App(): JSX.Element {
       }
       setStatus('idle')
       setMessages(await api.readHistory(sel.wsDir, sel.sessionId, host, sel.wslUser))
+      // P2.4：重开的内置（Windows）会话立即 idle 起进程（priming /model）→ init 回填
+      // settings → 状态栏三切换器/用量环打开即显示（幂等：活着就不重起）。失败静默，
+      // 首条 send 仍可走 startSession 兜底。
+      if (host === 'windows' && sel.sessionId) {
+        void api
+          .startSessionIdle({
+            host,
+            cwd: sel.cwd,
+            resumeId: sel.sessionId,
+            extraArgs: sel.extraArgs,
+            settingsPath: sel.settingsPath,
+            wslUser: sel.wslUser,
+            fullPermissions: sel.fullPermissions
+          })
+          .catch(() => {})
+      }
     },
     []
   )
@@ -543,6 +603,37 @@ export default function App(): JSX.Element {
         })
         return
       }
+      // P2 settings 事件（模型/权限/思考强度变化）：按会话分桶，后台会话也同步。
+      if (ev.type === 'settings') {
+        setSettingsMap((prev) => ({ ...prev, [ev.sessionId]: ev.settings }))
+        // 用量环补拉：settings 事件 = 会话已 live（init 到达、s.q 就绪）。
+        // 打开会话时 useEffect 那次 getContextUsage 早于 startSessionIdle 完成 → null；
+        // 这里补拉一次（仅当前选中会话，ctxUsage 只存当前会话）。
+        const cur = selectionRef.current
+        if (cur && cur.sessionId === ev.sessionId && cur.host === 'windows') {
+          void api
+            .getContextUsage(ev.sessionId)
+            .then((u: ContextUsage | null) => setCtxUsage(u))
+            .catch(() => {})
+        }
+        return
+      }
+      // P2 Side Chat：旁聊会话的事件路由到旁聊自己的状态（不走主视图），前台选中无关。
+      const sc = sideChatRef.current
+      if (sc && sc.sessionId && ev.sessionId === sc.sessionId) {
+        if (ev.type === 'event') {
+          setSideMessages((prev) => [...prev, ev.event])
+        } else if (ev.type === 'status') {
+          setSideStatus(ev.status)
+          if (ev.status === 'idle') setSideBusy(false)
+          else if (ev.status === 'running') setSideBusy(true)
+        } else if (ev.type === 'error') {
+          setSideStatus('error')
+          setSideBusy(false)
+          setSideErrMsg(ev.message)
+        }
+        return
+      }
       // 会话被杀（stopped）→ 清它的权限卡片（兜底 deny 已在 main 侧生效，E5）。
       if (ev.type === 'status' && ev.status === 'stopped') {
         setPendingPerms((prev) => {
@@ -566,7 +657,14 @@ export default function App(): JSX.Element {
         setMessages((prev) => [...prev, ev.event])
       } else if (ev.type === 'status') {
         setStatus(ev.status)
-        if (ev.status === 'idle') setBusy(false)
+        if (ev.status === 'idle') {
+          setBusy(false)
+          // P2 用量环刷新：每轮结束拉一次（克制 count_tokens 流量；失败保持上次值）
+          void api
+            .getContextUsage(curId)
+            .then((u: ContextUsage | null) => setCtxUsage(u))
+            .catch(() => {})
+        }
       } else if (ev.type === 'error') {
         setStatus('error')
         setBusy(false)
@@ -579,6 +677,33 @@ export default function App(): JSX.Element {
   // 前台跟踪：选中会话变化时告诉 main（驱动状态机"已读"：切到某会话 → 清它的未读）
   useEffect(() => {
     api.setForeground(selection?.sessionId ?? null)
+  }, [selection?.sessionId])
+
+  // P2：切会话时拉一次 settings（状态栏三切换器）+ 上下文用量（环）。
+  // 仅 Windows 内置 live 会话有值；其余（WSL/TUI/历史/已关）返回 null → 状态栏/环隐藏。
+  // 用量每轮结束（status→idle）另有刷新，这里只管切换时刻。
+  useEffect(() => {
+    const sel = selection
+    setCtxUsage(null)
+    if (!sel?.sessionId || sel.host !== 'windows') return
+    let cancelled = false
+    api
+      .getSessionSettings(sel.sessionId)
+      .then((s: SessionSettings | null) => {
+        if (cancelled || !s) return
+        setSettingsMap((prev) => ({ ...prev, [sel.sessionId]: s }))
+      })
+      .catch(() => {})
+    api
+      .getContextUsage(sel.sessionId)
+      .then((u: ContextUsage | null) => {
+        if (!cancelled) setCtxUsage(u)
+      })
+      .catch(() => {})
+    return () => {
+      cancelled = true
+    }
+    // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [selection?.sessionId])
 
   // 文件查看器全屏：Esc 退出（宽度不存，退出恢复原宽）
@@ -652,12 +777,33 @@ export default function App(): JSX.Element {
         setErrMsg('')
         return
       }
-      // 默认可视化（且非 WSL）：不起 pty，等首条消息才起进程（send → startSession 回填 id）
+      // 默认可视化（且非 WSL）：不起 pty。P2.4：Windows 立即 idle 起进程（priming /model，
+      // 零 API 成本、不落 jsonl）→ init 回填 id + settings → 状态栏/用量球打开即显示；
+      // SSH 仍懒启动（main 不支持 SSH idle）。
       if (defaultModeRef.current === 'visual' && host !== 'wsl') {
-        setSelection({ wsDir: '', cwd, sessionId: '', title: '新会话', host, extraArgs, settingsPath, wslUser: wslUser || undefined, fullPermissions, mode: 'visual' })
+        const selObj: Selection = { wsDir: '', cwd, sessionId: '', title: '新会话', host, extraArgs, settingsPath, wslUser: wslUser || undefined, fullPermissions, mode: 'visual' }
+        setSelection(selObj)
+        selectionRef.current = selObj
         setMessages([])
         setStatus('idle')
         setErrMsg('')
+        if (host === 'windows') {
+          const p = api.startSessionIdle({ host, cwd, extraArgs, settingsPath, wslUser: wslUser || undefined, fullPermissions }) as Promise<string>
+          newIdleRef.current = p
+          void p
+            .then((id: string) => {
+              newIdleRef.current = null
+              // init 回填真实 id（仅当选中的还是这个新会话时更新）
+              if (selectionRef.current === selObj && !selObj.sessionId) {
+                const upd = { ...selObj, sessionId: id }
+                selectionRef.current = upd
+                setSelection(upd)
+              }
+            })
+            .catch(() => {
+              newIdleRef.current = null
+            })
+        }
         return
       }
       const tok = Math.random().toString(36).slice(2, 10)
@@ -753,7 +899,8 @@ export default function App(): JSX.Element {
           settingsPath: sel.settingsPath ?? '',
           fullPermissions: !!sel.fullPermissions,
           oldSettingsPath: sel.settingsPath ?? '',
-          oldExtra: (sel.extraArgs ?? []).join(' ')
+          oldExtra: (sel.extraArgs ?? []).join(' '),
+          oldFullPermissions: !!sel.fullPermissions
         })
         return
       }
@@ -865,6 +1012,20 @@ export default function App(): JSX.Element {
     try {
       if (sel.sessionId && (await api.isLive(sel.sessionId))) {
         api.send(sel.sessionId, text)
+      } else if (!sel.sessionId && newIdleRef.current) {
+        // P2.4 竞态守卫：新会话 idle 进程还在 priming（id 未回填）时用户就发了首条消息
+        const spawned = await newIdleRef.current
+        newIdleRef.current = null
+        if (spawned) {
+          const upd = { ...sel, sessionId: spawned }
+          selectionRef.current = upd
+          setSelection((prev) => (prev && !prev.sessionId ? { ...prev, sessionId: spawned } : prev))
+          api.send(spawned, text)
+          // jsonl 首条消息后落盘 → 稍等片刻刷新侧栏（新会话进列表）
+          setTimeout(() => void refreshFull(), 2000)
+        } else {
+          throw new Error('会话进程启动失败，请重试')
+        }
       } else {
         // 新建（sessionId 空）或 resume（sessionId 有但不活着）
         const id = await api.startSession(
@@ -903,6 +1064,114 @@ export default function App(): JSX.Element {
       updatedPermissions: always && behavior === 'allow' ? (pendingPerms[sel.sessionId]?.suggestions as unknown[]) : undefined
     })
   }, [pendingPerms])
+
+  // ---- P2：状态栏三切换器回调 ----
+  // 失败（SDK reject）→ main 发 error 事件 → error-banner；settings 未更新 → 下拉自动回弹。
+  const onSetModel = useCallback((model: string) => {
+    const sel = selectionRef.current
+    if (!sel?.sessionId) return
+    void api.setSessionModel(sel.sessionId, model)
+  }, [])
+  const onSetPermissionMode = useCallback((mode: string) => {
+    const sel = selectionRef.current
+    if (!sel?.sessionId) return
+    void api.setSessionPermissionMode(sel.sessionId, mode)
+  }, [])
+  const onSetEffort = useCallback((effort: string | null) => {
+    const sel = selectionRef.current
+    if (!sel?.sessionId) return
+    void api.setSessionEffort(sel.sessionId, effort)
+  }, [])
+
+  // ---- P2：Side Chat ----
+  // 打开（或重开）旁聊：杀旧旁聊进程（若有）、清空抽屉、记快照；懒启动（首条消息才 startSession）。
+  const openSideChat = useCallback((mode: SideChatMode) => {
+    const sel = selectionRef.current
+    if (!sel || sel.host !== 'windows' || !sel.sessionId) return
+    const old = sideChatRef.current
+    if (old?.sessionId) api.kill(old.sessionId)
+    setSideMessages([])
+    setSideErrMsg('')
+    setSideBusy(false)
+    setSideStatus('idle')
+    const sc = { baseSel: { ...sel }, mode, forkPoint: sel.sessionId, sessionId: null }
+    sideChatRef.current = sc
+    setSideChat(sc)
+  }, [])
+
+  // 重新分叉：从主会话【当前最新】重新 fork（丢弃旧旁聊）
+  const reforkSideChat = useCallback(() => {
+    openSideChat('fork')
+  }, [openSideChat])
+
+  // 关闭抽屉 = 杀旁聊进程
+  const closeSideChat = useCallback(() => {
+    const sc = sideChatRef.current
+    if (sc?.sessionId) api.kill(sc.sessionId)
+    sideChatRef.current = null
+    setSideChat(null)
+    setSideMessages([])
+  }, [])
+
+  // 旁聊发消息：懒启动（首条 → startSession：fork 形态带 forkFrom / clean 形态全新），
+  // 起来后写 sidecar side:true（侧栏过滤）；已有 id → 照常 send。
+  const sendSide = useCallback(async (text: string) => {
+    const sc = sideChatRef.current
+    if (!sc || !text.trim()) return
+    setSideBusy(true)
+    setSideStatus('running')
+    setSideErrMsg('')
+    setSideMessages((prev) => [
+      ...prev,
+      { id: `side-local-${Date.now()}`, kind: 'user', text, timestamp: Date.now() }
+    ])
+    try {
+      if (sc.sessionId && (await api.isLive(sc.sessionId))) {
+        api.send(sc.sessionId, text)
+        return
+      }
+      const opts: Record<string, unknown> = {
+        host: sc.baseSel.host,
+        cwd: sc.baseSel.cwd,
+        extraArgs: sc.baseSel.extraArgs,
+        settingsPath: sc.baseSel.settingsPath,
+        wslUser: sc.baseSel.wslUser,
+        fullPermissions: sc.baseSel.fullPermissions
+      }
+      if (!sc.sessionId) {
+        // 首条：fork 形态分叉主会话（forkFrom）；clean 形态全新（不带 resumeId/forkFrom）
+        if (sc.mode === 'fork') opts.forkFrom = sc.baseSel.sessionId
+      } else {
+        // 已有旁聊 id 但进程死了（被杀/崩溃）→ 按普通 resume 续上
+        opts.resumeId = sc.sessionId
+      }
+      const id = (await api.startSession(opts, text)) as string
+      sideChatRef.current = { ...sc, sessionId: id }
+      setSideChat((p) => (p ? { ...p, sessionId: id } : p))
+      // sidecar 标记 side → listWorkspaces 过滤，不出现在侧栏
+      api.saveMeta(sc.baseSel.wsDir, id, { side: true, title: '旁聊' }, sc.baseSel.host, sc.baseSel.wslUser)
+    } catch (e: any) {
+      setSideStatus('error')
+      setSideBusy(false)
+      setSideErrMsg(e?.message ?? String(e))
+    }
+  }, [])
+
+  // 旁聊权限卡片答复（与主会话同构，按旁聊 sessionId）
+  const onPermRespondSide = useCallback(
+    (toolUseID: string, behavior: 'allow' | 'deny', always: boolean) => {
+      const sc = sideChatRef.current
+      if (!sc?.sessionId) return
+      void api.permRespond({
+        sessionId: sc.sessionId,
+        toolUseID,
+        behavior,
+        updatedPermissions:
+          always && behavior === 'allow' ? (pendingPerms[sc.sessionId]?.suggestions as unknown[]) : undefined
+      })
+    },
+    [pendingPerms]
+  )
 
   useEffect(() => {
     bottomRef.current?.scrollIntoView({ behavior: 'smooth' })
@@ -977,8 +1246,37 @@ export default function App(): JSX.Element {
               host={selection?.host ?? 'windows'}
               pendingPerm={selection ? pendingPerms[selection.sessionId] : undefined}
               onPermRespond={onPermRespond}
+              settings={selection?.sessionId ? settingsMap[selection.sessionId] ?? null : null}
+              ctxUsage={ctxUsage}
+              onSetModel={onSetModel}
+              onSetPermissionMode={onSetPermissionMode}
+              onSetEffort={onSetEffort}
+              sideChatEnabled={
+                !!selection?.sessionId &&
+                selection.host === 'windows' &&
+                !currentIsTerminal &&
+                !!settingsMap[selection.sessionId]
+              }
+              onOpenSideChat={openSideChat}
             />
           </div>
+          {/* P2 Side Chat 抽屉：右侧滑入，同时只一个；关闭 = 杀旁聊进程 */}
+          {sideChat && (
+            <SideChat
+              mode={sideChat.mode}
+              baseTitle={sideChat.baseSel.title}
+              forkPoint={sideChat.forkPoint}
+              messages={sideMessages}
+              status={sideStatus}
+              busy={sideBusy}
+              errMsg={sideErrMsg}
+              pendingPerm={sideChat.sessionId ? pendingPerms[sideChat.sessionId] : undefined}
+              onSend={sendSide}
+              onPermRespond={onPermRespondSide}
+              onRefork={reforkSideChat}
+              onClose={closeSideChat}
+            />
+          )}
           {/* 所有打开的终端会话：切走的隐藏（display:none），进程/pty 继续跑，切回即显示。
               切到内置后【保持挂载】（hidden）以保留 xterm scrollback（§3.4 / F8）。 */}
           {Object.entries(openTerminal).map(([key, sel]) => {
@@ -1079,13 +1377,24 @@ export default function App(): JSX.Element {
               </div>
             )}
             {activeTab ? (
-              <FileViewer
-                cwd={selection.cwd}
-                filePath={activeTab}
-                line={tabs.find((t) => t.path === activeTab)?.line}
-                fullscreen={viewerFullscreen}
-                onToggleFullscreen={() => setViewerFullscreen((f) => !f)}
-              />
+              <Suspense
+                fallback={
+                  <div className="viewer viewer-empty">
+                    <div className="viewer-empty-inner">
+                      <div className="viewer-empty-icon">⏳</div>
+                      <div>加载编辑器…</div>
+                    </div>
+                  </div>
+                }
+              >
+                <FileViewer
+                  cwd={selection.cwd}
+                  filePath={activeTab}
+                  line={tabs.find((t) => t.path === activeTab)?.line}
+                  fullscreen={viewerFullscreen}
+                  onToggleFullscreen={() => setViewerFullscreen((f) => !f)}
+                />
+              </Suspense>
             ) : (
               <div className="viewer viewer-empty">
                 <div className="viewer-empty-inner">
@@ -1157,25 +1466,27 @@ export default function App(): JSX.Element {
               <button
                 className="btn primary"
                 onClick={async () => {
-                  const { sel, title, extra, settingsPath, fullPermissions, oldSettingsPath, oldExtra } = settings
+                  const { sel, title, extra, settingsPath, fullPermissions, oldSettingsPath, oldExtra, oldFullPermissions } = settings
                   setSettings(null)
                   const args = extra
                     .split(/\s+/)
                     .map((s) => s.trim())
                     .filter(Boolean)
                   const newSettingsPath = settingsPath.trim()
-                  // settings 文件 / 额外参数变了，且该会话正在跑 → 活进程不会自动换配置
-                  // （--settings 只在 spawn 时读），需重启才生效。先确认再重启。
+                  // settings 文件 / 额外参数 / 完全权限变了，且该会话正在跑 → 活进程不会自动换配置
+                  // （--settings / 权限模式只在 spawn 时读），需重启才生效。先确认再重启。
                   const changed =
-                    newSettingsPath !== oldSettingsPath.trim() || extra.trim() !== oldExtra.trim()
+                    newSettingsPath !== oldSettingsPath.trim() ||
+                    extra.trim() !== oldExtra.trim() ||
+                    fullPermissions !== oldFullPermissions
                   const live = sel.live || (await isSessionLive(sel))
                   if (changed && live) {
                     if (
                       window.confirm(
-                        'settings 文件 / 额外参数已修改，但该会话正在运行。\n\n新配置需重启会话进程才生效（会中断当前回合）。\n\n现在重启吗？'
+                        'settings 文件 / 额外参数 / 完全权限已修改，但该会话正在运行。\n\n新配置需重启会话进程才生效（会中断当前回合）。\n\n现在重启吗？'
                       )
                     ) {
-                      await restartSession(sel, newSettingsPath, args)
+                      await restartSession(sel, newSettingsPath, args, fullPermissions)
                     }
                   }
                   await api.saveMeta(

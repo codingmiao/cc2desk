@@ -16,6 +16,7 @@ export interface SessionMeta {
   settingsPath?: string // 用户为该会话指定的 settings 文件路径（sidecar 持久化，下次开启带上）
   fullPermissions?: boolean // 完全权限（--dangerously-skip-permissions，sidecar 持久化，下次开启带上）
   mode?: 'tui' | 'visual' // 该会话的显示模式（sidecar 持久化）。未设 → 打开时回落应用默认模式。
+  side?: boolean // Side Chat 隐藏会话（sidecar 标记），listWorkspaces 过滤不进侧栏
 }
 
 export interface Workspace {
@@ -53,6 +54,61 @@ export interface ChatMessage {
   usage?: Record<string, unknown>
   subtype?: string
   timestamp?: number
+  // result 事件的每轮性能指标（live 由 claude.ts 算、历史由 readHistory 后处理算）
+  metrics?: TurnMetrics
+}
+
+// 每轮性能指标（相邻两条 result 的 usage 是累计值，做差得本轮）
+export interface TurnMetrics {
+  inTokens: number // input_tokens 差值
+  outTokens: number // output_tokens 差值
+  cacheWrite: number // cache_creation 差值
+  cacheRead: number // cache_read 差值
+  cacheHitRate: number | null // null = 三项全 0，无意义
+  durationMs: number // duration_ms（含本地等待）
+  apiMs: number // duration_api_ms（纯 API 耗时）
+  ttftMs: number | null // ttft_stream_ms ?? ttft_ms ?? null
+  tps: number | null // 生成段吞吐；分母 ≤0 时 null
+  numTurns: number
+  retries: number // 期间 api_retry 次数
+}
+
+// 上下文用量（getContextUsage full detail 的渲染投影，只留 UI 要的；main 做投影）
+export interface ContextUsage {
+  totalTokens: number
+  maxTokens: number
+  percentage: number
+  autoCompactThreshold: number | null
+  overLimitTokens: number | null // >0 = 已超窗，橙色警示
+  // 分类环（id 稳定，renderer 用 id 映射中文标签，未知 id 原样显示 name）
+  categories: { id?: string; name: string; tokens: number; color: string; kind: string }[]
+  // 下钻明细（main 原样透传，空数组/缺省 → UI 隐藏该节）
+  systemPromptSections?: { name: string; tokens: number }[]
+  systemTools?: { name: string; tokens: number }[]
+  mcpTools?: { name: string; serverName: string; tokens: number }[]
+  mcpInstructions?: { serverName: string; tokens: number }[]
+  memoryFiles?: { path: string; type: string; tokens: number }[]
+  skills?: { name: string; tokens: number }[]
+  agents?: { agentType: string; tokens: number }[]
+  messageBreakdown?: {
+    toolCallTokens: number
+    toolResultTokens: number
+    attachmentTokens: number
+    assistantMessageTokens: number
+    userMessageTokens: number
+    toolCallsByType: { name: string; callTokens: number; resultTokens: number }[]
+    // 附件按类型明细：SDK 会把 CLI 内部系统附件（prompt 快照等，不占窗口）算进
+    // attachmentTokens，渲染层靠这份明细把它们拆出去
+    attachmentsByType?: { name: string; tokens: number }[]
+  }
+}
+
+// 会话设置（状态栏数据 + settings 同步事件载荷）
+export interface SessionSettings {
+  model: string // 当前模型 id
+  permissionMode: string // PermissionMode
+  effort: string | null // 'low'…'max' | null（null = 默认）
+  supportedModels?: { value: string; displayName: string; supportedEffortLevels?: string[] }[]
 }
 
 // 会话任务状态（钩子驱动，四态）：
@@ -92,6 +148,7 @@ export type LiveEvent =
   | { type: 'permission'; sessionId: string; request: PermissionRequest } // P1：权限卡片
   | { type: 'permission-resolved'; sessionId: string; toolUseID: string } // P1：卡片收起
   | { type: 'partial'; sessionId: string; text?: string; thinking?: string } // P2：流式增量
+  | { type: 'settings'; sessionId: string; settings: SessionSettings } // P2：状态栏数据同步（init 回填 / 切换后 / status 变更）
 
 export type SessionStatus = 'idle' | 'running' | 'waiting-permission' | 'error' | 'stopped'
 
@@ -107,4 +164,6 @@ export interface StartSessionOpts {
   wslUser?: string
   // 完全权限：起 claude 时附加 --dangerously-skip-permissions（bypass permissions）。
   fullPermissions?: boolean
+  // Side Chat 带上下文分叉：resume = forkFrom 且 forkSession: true → 新 sessionId，原会话不动。
+  forkFrom?: string
 }

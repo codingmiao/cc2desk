@@ -18,13 +18,29 @@ contextBridge.exposeInMainWorld('cc2desk', {
   // 权限卡片答复（内置模式）：renderer 点 允许/拒绝/总是允许 → main 解 canUseTool 的挂起。
   permRespond: (r: unknown) => ipcRenderer.invoke('session:permRespond', r),
   isLive: (sessionId: string) => ipcRenderer.invoke('session:isLive', sessionId),
+  // P2：状态栏三切换器 + 上下文用量（仅内置 live 会话；非 live 返回 null）
+  getSessionSettings: (sessionId: string) => ipcRenderer.invoke('session:getSettings', sessionId),
+  setSessionModel: (sessionId: string, model: string) =>
+    ipcRenderer.invoke('session:setModel', sessionId, model),
+  setSessionPermissionMode: (sessionId: string, mode: string) =>
+    ipcRenderer.invoke('session:setPermissionMode', sessionId, mode),
+  setSessionEffort: (sessionId: string, effort: string | null) =>
+    ipcRenderer.invoke('session:setEffort', sessionId, effort),
+  getContextUsage: (sessionId: string) => ipcRenderer.invoke('session:getContextUsage', sessionId),
   setForeground: (sessionId: string | null) => ipcRenderer.send('session:setForeground', sessionId),
   renameSession: (wsDir: string, sessionId: string, title: string, host: string, wslUser?: string) =>
     ipcRenderer.invoke('session:rename', wsDir, sessionId, title, host, wslUser),
   saveMeta: (
     wsDir: string,
     sessionId: string,
-    meta: { title?: string; extraArgs?: string[]; settingsPath?: string; fullPermissions?: boolean; mode?: 'tui' | 'visual' },
+    meta: {
+      title?: string
+      extraArgs?: string[]
+      settingsPath?: string
+      fullPermissions?: boolean
+      mode?: 'tui' | 'visual'
+      side?: boolean
+    },
     host: string,
     wslUser?: string
   ) => ipcRenderer.invoke('session:saveMeta', wsDir, sessionId, meta, host, wslUser),

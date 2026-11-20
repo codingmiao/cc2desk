@@ -1,0 +1,117 @@
+// P2 Side Chat（旁聊）抽屉：聊天区右侧滑入的独立小会话。
+// 两种形态（App 侧决定）：
+//   - fork  = 带主会话上下文分叉（SDK forkSession + resume，fork 点固定在打开时刻）
+//   - clean = 同 cwd 干净上下文（隐藏新会话）
+// 懒启动：首条消息才 startSession（App 的 sendSide 里做），之后照常 api.send。
+// 同时只开一个；关闭抽屉 = 杀旁聊进程；side 会话写 sidecar side:true 不进侧栏。
+import { useEffect, useRef, useState } from 'react'
+import type { ChatMessage, PermissionRequest, SessionStatus } from '../../shared/types'
+import { mergeMessages } from './merge'
+import { Message, PermCard } from './ChatView'
+
+export type SideChatMode = 'clean' | 'fork'
+
+export function SideChat({
+  mode,
+  baseTitle,
+  forkPoint,
+  messages,
+  status,
+  busy,
+  errMsg,
+  pendingPerm,
+  onSend,
+  onPermRespond,
+  onRefork,
+  onClose
+}: {
+  mode: SideChatMode
+  baseTitle: string
+  forkPoint: string | null
+  messages: ChatMessage[]
+  status: SessionStatus
+  busy: boolean
+  errMsg: string
+  pendingPerm?: PermissionRequest
+  onSend: (text: string) => void
+  onPermRespond: (toolUseID: string, behavior: 'allow' | 'deny', always: boolean) => void
+  onRefork: () => void
+  onClose: () => void
+}): JSX.Element {
+  const [input, setInput] = useState('')
+  const bottomRef = useRef<HTMLDivElement>(null)
+  const taRef = useRef<HTMLTextAreaElement>(null)
+
+  // 新消息到底；打开时聚焦输入框
+  useEffect(() => {
+    bottomRef.current?.scrollIntoView({ behavior: 'smooth' })
+  }, [messages])
+  useEffect(() => {
+    taRef.current?.focus()
+  }, [])
+
+  // tool_use + tool_result 合并成工具卡片（与主视图同构）
+  const merged = mergeMessages(messages)
+
+  const send = (): void => {
+    const t = input.trim()
+    if (!t || busy) return
+    setInput('')
+    onSend(t)
+  }
+
+  return (
+    <div className="side-drawer">
+      <div className="side-drawer-head">
+        <span className="title" title={mode === 'fork' ? `分叉自「${baseTitle}」` : '干净上下文'}>
+          旁聊 · {mode === 'fork' ? '带上下文' : '干净上下文'}
+          {mode === 'fork' && forkPoint && <span className="side-fork-pt"> @{forkPoint.slice(0, 8)}</span>}
+        </span>
+        {mode === 'fork' && (
+          <button className="side-btn" onClick={onRefork} title="丢弃当前旁聊，从主会话最新进展重新分叉">
+            重新分叉
+          </button>
+        )}
+        <button className="side-btn" onClick={onClose} title="关闭并结束旁聊进程">
+          关闭
+        </button>
+      </div>
+      {errMsg && (
+        <div className="side-err" title={errMsg}>
+          ⚠ {errMsg}
+        </div>
+      )}
+      {pendingPerm && <PermCard pendingPerm={pendingPerm} onPermRespond={onPermRespond} />}
+      <div className="side-drawer-body">
+        {merged.length === 0 && (
+          <div className="side-hint">
+            {mode === 'fork'
+              ? '已带主会话上下文（分叉时刻为止），直接提问。'
+              : '干净上下文（同目录新会话），不影响主会话。'}
+          </div>
+        )}
+        {merged.map((m) => (
+          <Message key={m.id} m={m} />
+        ))}
+        <div ref={bottomRef} />
+      </div>
+      <div className="side-drawer-composer">
+        <textarea
+          ref={taRef}
+          value={input}
+          placeholder={busy ? '旁聊生成中…' : '问点什么…（Enter 发送，Shift+Enter 换行）'}
+          onChange={(e) => setInput(e.target.value)}
+          onKeyDown={(e) => {
+            if (e.key === 'Enter' && !e.shiftKey && !e.nativeEvent.isComposing) {
+              e.preventDefault()
+              send()
+            }
+          }}
+        />
+        <button disabled={busy || !input.trim()} onClick={send}>
+          发送
+        </button>
+      </div>
+    </div>
+  )
+}

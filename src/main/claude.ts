@@ -9,10 +9,12 @@
 //   startSession / startSessionIdle / sendUserMessage / stopSession /
 //   killSession / isLive / liveSessionIds / stopAllSessions
 // 新增：pendingResolver（permRespond 用）、isRunning（退出警告用）。
-import { parseEvent } from './storage'
+import { parseEvent, computeTurnMetrics } from './storage'
 import { extractSettingsArg, applyStreamEvent } from './hooks'
 import type {
+  ContextUsage,
   LiveEvent,
+  SessionSettings,
   SessionStatus,
   StartSessionOpts,
   PermissionRequest
@@ -22,7 +24,8 @@ import type {
   Options,
   SDKUserMessage,
   PermissionResult,
-  CanUseTool
+  CanUseTool,
+  ModelInfo
 } from '@anthropic-ai/claude-agent-sdk'
 
 // ---- SDK 动态加载（ESM-only，CJS main 里用 import()）----
@@ -88,10 +91,20 @@ interface LiveSession {
   q?: Query // query() 返回的异步生成器句柄（创建后赋值）
   pump: InputPump // 流式输入泵（多轮的载体）
   pendingPerms: Map<string, (r: PermissionResult) => void> // toolUseID → resolver
-  models?: string[] // P2：supportedModels() 懒加载缓存
+  // ---- P2：状态栏 + 每轮指标 ----
+  supportedModels?: ModelInfo[] // 首次 supportedModels() 后缓存（失败/慢 → 状态栏先显示 init 的 model）
+  settings?: { model: string; permissionMode: string; effort: string | null } // init 回填，切换后更新
+  prevApiMs?: number // 上一条 result 的累计 duration_api_ms（做差得单轮 API 时间）
+  retriesSinceResult: number // 两条 result 之间的 api_retry 次数
+  // P2.4 priming：idle 起进程后推一条本地 /model 命令（零 API 成本、不落 jsonl）触发 init，
+  // 让状态栏三切换器/用量环打开即显示。priming 轮的输出在 runMessageLoop 里整体吞掉。
+  priming?: boolean
+  primingTimer?: ReturnType<typeof setTimeout>
 }
 
 const sessions = new Map<string, LiveSession>()
+// init 还没回填 id、尚未注册进 sessions 的会话（新会话 priming 中）——退出时兜底杀
+const pendingSessions = new Set<LiveSession>()
 
 export function liveSessionIds(): Set<string> {
   return new Set(sessions.keys())
@@ -126,6 +139,150 @@ export function pendingResolver(
   return resolve
 }
 
+// ---- P2：状态栏数据链（settings 事件 + supportedModels 缓存 + 切换 API）----
+
+// ModelInfo → renderer 投影（只留 UI 要的）
+function projectModels(list: ModelInfo[] | undefined): SessionSettings['supportedModels'] {
+  return list?.map((m) => ({
+    value: m.value,
+    displayName: m.displayName,
+    supportedEffortLevels: m.supportedEffortLevels ? [...m.supportedEffortLevels] : undefined
+  }))
+}
+
+// settings 状态 → 下发同步事件（列表没拉到就不带，拉到后再补发）
+function emitSettings(s: LiveSession): void {
+  if (!s.settings) return
+  s.emit({
+    type: 'settings',
+    sessionId: s.id,
+    settings: { ...s.settings, supportedModels: projectModels(s.supportedModels) }
+  })
+}
+
+// 懒加载模型列表（init 后触发一次；失败静默——状态栏先显示 init 的 model 字符串）
+async function fetchSupportedModels(s: LiveSession): Promise<void> {
+  if (s.supportedModels || !s.q) return
+  try {
+    s.supportedModels = await s.q.supportedModels()
+    emitSettings(s)
+  } catch {
+    /* 网关不支持/超时：不影响三切换器，列表空着 */
+  }
+}
+
+// 查询当前设置（含模型列表；还没缓存就现场拉一次）
+export async function getSessionSettings(sessionId: string): Promise<SessionSettings | null> {
+  const s = sessions.get(sessionId)
+  if (!s || !s.settings) return null
+  if (!s.supportedModels) await fetchSupportedModels(s)
+  return { ...s.settings, supportedModels: projectModels(s.supportedModels) }
+}
+
+// 三个切换 API：SDK 调用成功后才更新本地 settings 并下发；
+// reject（如 applyFlagSettings 拒绝非法值）→ 向上抛，settings 不更新（UI 下拉回弹）。
+export async function setSessionModel(sessionId: string, model: string): Promise<void> {
+  const s = sessions.get(sessionId)
+  if (!s?.q || !s.settings) throw new Error('会话不在线')
+  await s.q.setModel(model)
+  s.settings.model = model
+  emitSettings(s)
+}
+
+export async function setSessionPermissionMode(sessionId: string, mode: string): Promise<void> {
+  const s = sessions.get(sessionId)
+  if (!s?.q || !s.settings) throw new Error('会话不在线')
+  await s.q.setPermissionMode(mode as Parameters<Query['setPermissionMode']>[0])
+  s.settings.permissionMode = mode
+  emitSettings(s)
+}
+
+const EFFORT_LEVELS = ['low', 'medium', 'high', 'xhigh', 'max'] as const
+
+export async function setSessionEffort(sessionId: string, effort: string | null): Promise<void> {
+  const s = sessions.get(sessionId)
+  if (!s?.q || !s.settings) throw new Error('会话不在线')
+  if (effort !== null && !(EFFORT_LEVELS as readonly string[]).includes(effort)) {
+    throw new Error(`非法思考强度：${effort}`)
+  }
+  // applyFlagSettings 浅合并；effortLevel: null = 恢复默认
+  await s.q.applyFlagSettings({ effortLevel: effort as (typeof EFFORT_LEVELS)[number] | null })
+  s.settings.effort = effort
+  emitSettings(s)
+}
+
+// getContextUsage full detail 的渲染投影（只留 UI 要的；summary 降级时下钻字段缺省 → UI 隐藏）
+function projectContextUsage(r: any): ContextUsage {
+  const num = (v: unknown): number => (typeof v === 'number' ? v : 0)
+  const arr = <T>(v: unknown, f: (x: any) => T): T[] | undefined =>
+    Array.isArray(v) && v.length ? v.map(f) : undefined
+  return {
+    totalTokens: num(r.totalTokens),
+    maxTokens: num(r.maxTokens),
+    percentage: num(r.percentage),
+    autoCompactThreshold: typeof r.autoCompactThreshold === 'number' ? r.autoCompactThreshold : null,
+    overLimitTokens: num(r?.over_limit?.tokens_over) || null,
+    categories: Array.isArray(r.categories)
+      ? r.categories.map((c: any) => ({
+          id: typeof c.id === 'string' ? c.id : undefined,
+          name: String(c.name ?? ''),
+          tokens: num(c.tokens),
+          color: String(c.color ?? '#888888'),
+          kind: String(c.kind ?? 'used')
+        }))
+      : [],
+    systemPromptSections: arr(r.systemPromptSections, (x) => ({ name: String(x.name ?? ''), tokens: num(x.tokens) })),
+    systemTools: arr(r.systemTools, (x) => ({ name: String(x.name ?? ''), tokens: num(x.tokens) })),
+    mcpTools: arr(r.mcpTools, (x) => ({
+      name: String(x.name ?? ''),
+      serverName: String(x.serverName ?? ''),
+      tokens: num(x.tokens)
+    })),
+    mcpInstructions: arr(r.mcpInstructions, (x) => ({ serverName: String(x.serverName ?? ''), tokens: num(x.tokens) })),
+    memoryFiles: arr(r.memoryFiles, (x) => ({ path: String(x.path ?? ''), type: String(x.type ?? ''), tokens: num(x.tokens) })),
+    skills: arr(r.skills, (x) => ({ name: String(x.name ?? ''), tokens: num(x.tokens) })),
+    agents: arr(r.agents, (x) => ({ agentType: String(x.agentType ?? ''), tokens: num(x.tokens) })),
+    messageBreakdown:
+      r.messageBreakdown && typeof r.messageBreakdown === 'object'
+        ? {
+            toolCallTokens: num(r.messageBreakdown.toolCallTokens),
+            toolResultTokens: num(r.messageBreakdown.toolResultTokens),
+            attachmentTokens: num(r.messageBreakdown.attachmentTokens),
+            assistantMessageTokens: num(r.messageBreakdown.assistantMessageTokens),
+            userMessageTokens: num(r.messageBreakdown.userMessageTokens),
+            toolCallsByType: Array.isArray(r.messageBreakdown.toolCallsByType)
+              ? r.messageBreakdown.toolCallsByType.map((x: any) => ({
+                  name: String(x.name ?? ''),
+                  callTokens: num(x.callTokens),
+                  resultTokens: num(x.resultTokens)
+                }))
+              : [],
+            attachmentsByType: Array.isArray(r.messageBreakdown.attachmentsByType)
+              ? r.messageBreakdown.attachmentsByType.map((x: any) => ({
+                  name: String(x.name ?? ''),
+                  tokens: num(x.tokens)
+                }))
+              : []
+          }
+        : undefined
+  }
+}
+
+// 上下文用量：full 失败 → 降级 summary（总数/百分比仍准，下钻字段空）→ 再失败 null（环显示 —）
+export async function getContextUsage(sessionId: string): Promise<ContextUsage | null> {
+  const s = sessions.get(sessionId)
+  if (!s?.q) return null
+  try {
+    return projectContextUsage(await s.q.getContextUsage({ detail: 'full' }))
+  } catch {
+    try {
+      return projectContextUsage(await s.q.getContextUsage({ detail: 'summary' }))
+    } catch {
+      return null
+    }
+  }
+}
+
 // ---- opts → SDK Options ----
 // 映射（见 DESIGN-DETAIL §2.2）：
 //   cwd → cwd；resumeId → resume；settingsPath → extraArgs['settings']（用户文件原样，
@@ -157,6 +314,11 @@ function buildSdkOptions(opts: StartSessionOpts, canUseTool: CanUseTool): Option
     extraArgs: extra
   }
   if (opts.resumeId) o.resume = opts.resumeId
+  // Side Chat 带上下文分叉：resume = forkFrom 且 forkSession → 新 sessionId，原会话不动
+  if (opts.forkFrom) {
+    o.resume = opts.forkFrom
+    o.forkSession = true
+  }
   if (opts.fullPermissions) {
     o.permissionMode = 'bypassPermissions'
     o.allowDangerouslySkipPermissions = true
@@ -198,16 +360,67 @@ async function runMessageLoop(
           // 新会话：init 带回真实 session_id，回填 + 注册
           s.id = sid
           sessions.set(s.id, s)
+          pendingSessions.delete(s)
         }
         if (!settled) {
           settled = true
           if (timeout) clearTimeout(timeout)
           resolveId(s.id)
         }
+        // P2：init 带 model / permissionMode / effort → 回填 settings 并下发（不带模型列表，
+        // supportedModels 拉到后再补发一次）
+        const im = msg as { model?: unknown; permissionMode?: unknown; effort?: unknown }
+        s.settings = {
+          model: typeof im.model === 'string' ? im.model : '',
+          permissionMode: typeof im.permissionMode === 'string' ? im.permissionMode : 'default',
+          effort: typeof im.effort === 'string' ? im.effort : null
+        }
+        emitSettings(s)
+        void fetchSupportedModels(s)
         continue
+      }
+      // P2.4 priming 轮（/model 本地命令）：init 已在上面处理过，其余消息整体吞掉 ——
+      // 不 emit（/model 的本地回复不进聊天流）、不驱动状态机、不算指标。
+      // 收到 priming 的 result 即结束吞消息；后续真实消息走正常路径。
+      if (s.priming) {
+        if (msg.type === 'result') {
+          s.priming = false
+          if (s.primingTimer) clearTimeout(s.primingTimer)
+          // 累计 duration_api_ms 也要记账，否则下一条真实消息的 apiMs 差值会多算 priming 的时间
+          if (typeof (msg as { duration_api_ms?: unknown }).duration_api_ms === 'number') {
+            s.prevApiMs = (msg as { duration_api_ms: number }).duration_api_ms
+          }
+        }
+        continue
+      }
+      // P2：system/status 带 permissionMode → 跟踪（如模型自己切了 plan 模式）
+      if (msg.type === 'system' && msg.subtype === 'status') {
+        const pm = (msg as { permissionMode?: unknown }).permissionMode
+        if (typeof pm === 'string' && s.settings && s.settings.permissionMode !== pm) {
+          s.settings.permissionMode = pm
+          emitSettings(s)
+        }
       }
       // 其余消息：归一化 + 下发
       const msgs = parseEvent(msg)
+      // P2：result → 每轮指标（usage 单轮直用，duration_api_ms 累计做差）；api_retry 计数
+      if (msg.type === 'result') {
+        const metrics = computeTurnMetrics(msg, s.retriesSinceResult, s.prevApiMs)
+        if (metrics) {
+          for (let i = msgs.length - 1; i >= 0; i--) {
+            if (msgs[i].kind === 'result') {
+              msgs[i].metrics = metrics
+              break
+            }
+          }
+        }
+        if (typeof (msg as { duration_api_ms?: unknown }).duration_api_ms === 'number') {
+          s.prevApiMs = (msg as { duration_api_ms: number }).duration_api_ms
+        }
+        s.retriesSinceResult = 0
+      } else if (msg.type === 'system' && (msg as { subtype?: unknown }).subtype === 'api_retry') {
+        s.retriesSinceResult++
+      }
       for (const m of msgs) s.emit({ type: 'event', sessionId: s.id, event: m })
       // 状态机驱动点（§3.3）
       if (msg.type === 'assistant') {
@@ -232,6 +445,14 @@ async function runMessageLoop(
     }
   } finally {
     if (timeout) clearTimeout(timeout)
+    // 循环自然退出（kill / 进程结束）但 promise 未结算（init 没来过）→ 拒绝，防 renderer 悬等
+    if (!settled) {
+      settled = true
+      rejectId(new Error('会话进程已退出'))
+    }
+    // priming 兜底计时器清理 + 未注册会话出队
+    if (s.primingTimer) clearTimeout(s.primingTimer)
+    pendingSessions.delete(s)
     // 循环退出 = 进程结束。若该句柄仍是当前会话（没被 kill 换掉）→ 移除 + 通知。
     if (sessions.get(s.id) === s) {
       sessions.delete(s.id)
@@ -294,15 +515,18 @@ export function startSession(
       status: 'running',
       emit,
       pump,
-      pendingPerms: new Map()
+      pendingPerms: new Map(),
+      retriesSinceResult: 0
     }
     const canUseTool = makeCanUseTool(s)
     const options = buildSdkOptions(opts, canUseTool)
     // 首条消息先入泵，query() 起进程后 SDK 会读到它 → 触发 init
     pump.push({ type: 'user', message: { role: 'user', content: firstMessage }, parent_tool_use_id: null })
+    pendingSessions.add(s) // id 未回填前不在 sessions 里，退出时由 stopAllSessions 兜底杀
     try {
       s.q = sdkMod.query({ prompt: pump, options })
     } catch (e) {
+      pendingSessions.delete(s)
       emit({ type: 'error', sessionId: 'pending', message: e instanceof Error ? e.message : String(e) })
       reject(e instanceof Error ? e : new Error(String(e)))
       return
@@ -311,45 +535,66 @@ export function startSession(
   })
 }
 
-// ---- 点开即起：resume 已有会话但不发首条消息，让进程在后台待命 ----
-// 与 startSession 的区别：pump 不 push（空泵挂着等首条），按已知 resumeId 预注册。
+// ---- 点开即起：resume 已有会话或起全新会话，不发首条真实消息 ----
+// 与 startSession 的区别：真实消息由 sendUserMessage 后续 push。起进程后立刻推一条
+// 本地斜杠命令 /model 做 priming（CLI 本地处理，零 API 成本、不落 jsonl）触发 init：
+// 回填 session_id + settings（model/permissionMode/effort）+ supportedModels，
+// 状态栏三切换器与上下文用量环因此"打开即显示"（P2.4）。
+// priming 的 assistant/result 输出在 runMessageLoop 里整体吞掉（不 emit、不驱动状态机）。
 // 幂等：该 id 已活着就返回，不重复起。
-export function startSessionIdle(opts: StartSessionOpts, emit: (e: LiveEvent) => void): void {
-  if (!opts.resumeId) return
-  if (sessions.has(opts.resumeId)) return
+// 返回：session id —— resume 立即 resolve（id 已知）；全新会话在 init 回填后 resolve。
+export function startSessionIdle(opts: StartSessionOpts, emit: (e: LiveEvent) => void): Promise<string> {
+  if (opts.resumeId && sessions.has(opts.resumeId)) return Promise.resolve(opts.resumeId)
   if (opts.host !== 'windows') {
-    emit({ type: 'error', sessionId: opts.resumeId, message: 'WSL/SSH 会话只提供终端模式' })
-    return
+    emit({ type: 'error', sessionId: opts.resumeId ?? 'pending', message: 'WSL/SSH 会话只提供终端模式' })
+    return Promise.reject(new Error('WSL/SSH 会话只提供终端模式'))
   }
-  void (async () => {
-    let sdkMod: typeof import('@anthropic-ai/claude-agent-sdk')
-    try {
-      sdkMod = await loadSdk()
-    } catch (e) {
-      emit({ type: 'error', sessionId: opts.resumeId!, message: `SDK 加载失败：${e instanceof Error ? e.message : String(e)}` })
-      return
-    }
-    const pump = new InputPump()
-    const s: LiveSession = {
-      id: opts.resumeId!,
-      status: 'idle',
-      emit,
-      pump,
-      pendingPerms: new Map()
-    }
-    const canUseTool = makeCanUseTool(s)
-    const options = buildSdkOptions(opts, canUseTool)
-    sessions.set(s.id, s)
-    try {
-      s.q = sdkMod.query({ prompt: pump, options })
-    } catch (e) {
-      sessions.delete(s.id)
-      emit({ type: 'error', sessionId: s.id, message: e instanceof Error ? e.message : String(e) })
-      return
-    }
-    // idle 不等 init resolve（没有首条消息）；init 来了 runMessageLoop 会确认 id。
-    void runMessageLoop(s, () => {}, () => {})
-  })()
+  return new Promise<string>((resolve, reject) => {
+    void (async () => {
+      let sdkMod: typeof import('@anthropic-ai/claude-agent-sdk')
+      try {
+        sdkMod = await loadSdk()
+      } catch (e) {
+        emit({ type: 'error', sessionId: opts.resumeId ?? 'pending', message: `SDK 加载失败：${e instanceof Error ? e.message : String(e)}` })
+        reject(e instanceof Error ? e : new Error(String(e)))
+        return
+      }
+      const pump = new InputPump()
+      const s: LiveSession = {
+        id: opts.resumeId ?? '',
+        status: 'idle',
+        emit,
+        pump,
+        pendingPerms: new Map(),
+        retriesSinceResult: 0,
+        priming: true
+      }
+      // 兜底：priming result 10s 内没来（CLI 异常）就解除吞消息状态，后续消息照常下发
+      s.primingTimer = setTimeout(() => {
+        s.priming = false
+      }, 10000)
+      const canUseTool = makeCanUseTool(s)
+      const options = buildSdkOptions(opts, canUseTool)
+      if (opts.resumeId) sessions.set(s.id, s)
+      else pendingSessions.add(s) // 未注册（id 空），退出时由 stopAllSessions 兜底杀
+      try {
+        s.q = sdkMod.query({ prompt: pump, options })
+      } catch (e) {
+        if (s.primingTimer) clearTimeout(s.primingTimer)
+        if (opts.resumeId) sessions.delete(s.id)
+        pendingSessions.delete(s)
+        emit({ type: 'error', sessionId: s.id || 'pending', message: e instanceof Error ? e.message : String(e) })
+        reject(e instanceof Error ? e : new Error(String(e)))
+        return
+      }
+      // priming：本地 /model 命令（CLI 本地回复，不产生 API 调用）→ 触发 init
+      pump.push({ type: 'user', message: { role: 'user', content: '/model' }, parent_tool_use_id: null })
+      // resume：id 已知，立即 resolve（不等 priming；priming init 只是补 settings）
+      if (opts.resumeId) resolve(opts.resumeId)
+      // 新会话：init 回填真实 id 后 resolve（runMessageLoop 的 resolveId）
+      void runMessageLoop(s, resolve, reject)
+    })()
+  })
 }
 
 // ---- 发送一条 user 消息 ----
@@ -400,4 +645,17 @@ export function killSession(sessionId: string): void {
 // ---- 停掉所有活着的内置会话（app 退出前调）----
 export function stopAllSessions(): void {
   for (const id of [...sessions.keys()]) killSession(id)
+  // 还没等到 init、不在 sessions 里的 priming 新会话（startSession/startSessionIdle
+  // id 未回填阶段）——同样杀掉，否则退出时 CLI 子进程漏网
+  for (const s of [...pendingSessions]) {
+    if (s.primingTimer) clearTimeout(s.primingTimer)
+    s.pendingPerms.clear()
+    s.pump.end()
+    try {
+      void s.q?.return().catch(() => {})
+    } catch {
+      /* ignore */
+    }
+    pendingSessions.delete(s)
+  }
 }
