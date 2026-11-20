@@ -74,6 +74,8 @@ contextBridge.exposeInMainWorld('cc2desk', {
   listCommands: (cwd: string) => ipcRenderer.invoke('commands:list', cwd),
   // P3 技能浏览器：列项目级 + 用户级技能（含 SKILL.md 全文）
   listSkills: (cwd: string) => ipcRenderer.invoke('skills:list', cwd),
+  // P3 MCP 面板：列当前会话能用的 MCP server（三处合并，只读）
+  listMcp: (cwd: string) => ipcRenderer.invoke('mcp:list', cwd),
   // 文件查看器 + @ 文件补全
   readFile: (cwd: string, filePath: string) => ipcRenderer.invoke('files:read', cwd, filePath),
   statFile: (cwd: string, filePath: string) => ipcRenderer.invoke('files:stat', cwd, filePath),

@@ -134,6 +134,20 @@ export interface SkillInfo {
   content: string // SKILL.md 全文
 }
 
+// P3 MCP 面板：一个已配置的 MCP server（只读浏览，不管理）。
+// 数据源 = 三处合并：<cwd>/.mcp.json（项目级）+ ~/.claude.json 的 projects[<cwd>].mcpServers
+// （按项目）+ ~/.claude.json 顶层 mcpServers（用户级）。同名 server 项目级优先。
+// 只读：cc2desk 不写 MCP 配置（避免破坏用户配置），只展示"当前会话能用哪些 MCP"。
+export interface McpServerInfo {
+  name: string // server 名（mcpServers 的 key）
+  type: string // 'stdio' | 'sse' | 'http' | 'ws'（缺省 = 空）
+  command?: string // stdio 的可执行命令
+  args?: string[] // stdio 参数
+  url?: string // sse/http/ws 的 URL
+  env?: Record<string, string> // 环境变量（展示用，值可能敏感 → UI 打码）
+  source: 'project' | 'user' // 来自项目级（.mcp.json / 按项目）还是用户级
+}
+
 export interface ChatMessage {
   id: string
   kind: MsgKind

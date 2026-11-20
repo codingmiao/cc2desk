@@ -4,6 +4,7 @@ import type {
   ChatMessage,
   ContextUsage,
   HostKind,
+  McpServerInfo,
   PermissionRequest,
   RoundChange,
   SessionSettings,
@@ -480,6 +481,99 @@ export function SkillsPanel({
                   </>
                 ) : (
                   <div className="sk-detail-hint">← 点左侧技能看正文</div>
+                )}
+              </div>
+            </div>
+          )}
+        </div>
+      )}
+    </div>
+  )
+}
+
+// P3 MCP 面板：只读浏览当前会话能用的 MCP server（名称/类型/来源 + 详情）。
+// 详情区展示 command/args/url/env；env 值可能敏感 → 打码（只显示 key + 掩码）。
+export function McpServersPanel({
+  servers,
+  open,
+  onToggle
+}: {
+  servers: McpServerInfo[]
+  open: boolean
+  onToggle: () => void
+}): JSX.Element {
+  const [sel, setSel] = useState<string | null>(null)
+  const cur = servers.find((s) => s.name === sel) ?? null
+  return (
+    <div className="mcp">
+      <div className="mcp-head" onClick={onToggle}>
+        <span className="mcp-caret">{open ? '▾' : '▸'}</span>
+        <span className="mcp-icon">🔌</span>
+        <span className="mcp-title">MCP</span>
+        <span className="mcp-count">{servers.length} 个已配置</span>
+      </div>
+      {open && (
+        <div className="mcp-body">
+          {servers.length === 0 ? (
+            <div className="mcp-empty">（当前目录与用户配置里都没有 MCP server）</div>
+          ) : (
+            <div className="mcp-cols">
+              <div className="mcp-list">
+                {servers.map((s) => (
+                  <div
+                    key={s.name}
+                    className={`mcp-item${cur?.name === s.name ? ' sel' : ''}`}
+                    onClick={() => setSel(s.name)}
+                  >
+                    <span className="mcp-item-name">{s.name}</span>
+                    {s.type && <span className="mcp-item-type">{s.type}</span>}
+                    <span className={`mcp-src mcp-src-${s.source}`}>{s.source === 'project' ? '项目' : '用户'}</span>
+                  </div>
+                ))}
+              </div>
+              <div className="mcp-detail">
+                {cur ? (
+                  <div className="mcp-detail-body">
+                    <div className="mcp-detail-row">
+                      <span className="mcp-detail-k">类型</span>
+                      <span className="mcp-detail-v">{cur.type || '（未指定）'}</span>
+                    </div>
+                    {cur.command && (
+                      <div className="mcp-detail-row">
+                        <span className="mcp-detail-k">命令</span>
+                        <span className="mcp-detail-v mono">{cur.command}</span>
+                      </div>
+                    )}
+                    {cur.args && cur.args.length > 0 && (
+                      <div className="mcp-detail-row">
+                        <span className="mcp-detail-k">参数</span>
+                        <span className="mcp-detail-v mono">{cur.args.join(' ')}</span>
+                      </div>
+                    )}
+                    {cur.url && (
+                      <div className="mcp-detail-row">
+                        <span className="mcp-detail-k">URL</span>
+                        <span className="mcp-detail-v mono">{cur.url}</span>
+                      </div>
+                    )}
+                    {cur.env && Object.keys(cur.env).length > 0 && (
+                      <div className="mcp-detail-row">
+                        <span className="mcp-detail-k">环境变量</span>
+                        <span className="mcp-detail-v mono">
+                          {Object.entries(cur.env).map(([k]) => k).join(', ')}
+                          <span className="mcp-env-mask">（值已打码）</span>
+                        </span>
+                      </div>
+                    )}
+                    {(!cur.env || Object.keys(cur.env).length === 0) &&
+                      !cur.command &&
+                      !cur.url &&
+                      (!cur.args || cur.args.length === 0) && (
+                        <div className="mcp-detail-hint">（无额外配置）</div>
+                      )}
+                  </div>
+                ) : (
+                  <div className="mcp-detail-hint">← 点左侧 server 看配置</div>
                 )}
               </div>
             </div>
@@ -1240,6 +1334,31 @@ export function ChatView({
       cancelled = true
     }
   }, [cwd])
+  // P3 MCP 面板：当前 cwd 能用的 MCP server（三处合并，只读）。cwd 变时重扫；展开态切会话重置收起。
+  const [mcpServers, setMcpServers] = useState<McpServerInfo[]>([])
+  const [mcpOpen, setMcpOpen] = useState(false)
+  useEffect(() => {
+    setMcpOpen(false)
+  }, [cwd])
+  useEffect(() => {
+    if (!cwd) {
+      setMcpServers([])
+      return
+    }
+    let cancelled = false
+    const api = (window as any).cc2desk
+    api
+      .listMcp(cwd)
+      .then((list: McpServerInfo[]) => {
+        if (!cancelled) setMcpServers(list)
+      })
+      .catch(() => {
+        if (!cancelled) setMcpServers([])
+      })
+    return () => {
+      cancelled = true
+    }
+  }, [cwd])
   // P2C：行评论回传 —— 审阅清单（点 diff 行号加入；回传组装成一条 user 消息走现有发送通道）。
   // 切会话清空（避免上个会话的清单串到新会话）。
   const [reviewItems, setReviewItems] = useState<ReviewItem[]>([])
@@ -1638,6 +1757,14 @@ export function ChatView({
         >
           🧠 技能{skills.length > 0 ? ` ${skills.length}` : ''}
         </button>
+        {/* P3 MCP 面板：当前 cwd 能用的 MCP server（三处合并，只读），点它展开/收起抽屉 */}
+        <button
+          className={`chat-head-btn mcp-entry${mcpOpen ? ' open' : ''}`}
+          onClick={() => setMcpOpen((o) => !o)}
+          title="当前会话能用的 MCP server（项目级 + 用户级，只读）"
+        >
+          🔌 MCP{mcpServers.length > 0 ? ` ${mcpServers.length}` : ''}
+        </button>
         {/* P2B④：plan 模式 → 计划入口（面板在下方，按钮仅作状态提示/锚点） */}
         {settings?.permissionMode === 'plan' && (
           <button className="chat-head-btn plan-entry" title="当前处于计划模式">
@@ -1689,6 +1816,10 @@ export function ChatView({
       {/* P3 技能浏览器（顶部抽屉，受控展开；点"技能"按钮展开，空也显示提示） */}
       {skillsOpen && (
         <SkillsPanel skills={skills} open={skillsOpen} onToggle={() => setSkillsOpen((o) => !o)} />
+      )}
+      {/* P3 MCP 面板（顶部抽屉，受控展开；点"MCP"按钮展开，空也显示提示） */}
+      {mcpOpen && (
+        <McpServersPanel servers={mcpServers} open={mcpOpen} onToggle={() => setMcpOpen((o) => !o)} />
       )}
       {/* P2B④：Plan 面板（plan 模式 / 刚批准执行中 / 已完成 时显示） */}
       {settings && <PlanPanel messages={messages} planMode={settings.permissionMode === 'plan'} planText={planText} />}

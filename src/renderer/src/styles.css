@@ -2163,6 +2163,152 @@ body {
   font-size: 12px;
 }
 
+/* P3 MCP 面板（顶部抽屉，仿技能浏览器） */
+.chat-head-btn.mcp-entry.open {
+  color: var(--c2d-accent);
+  background: var(--c2d-bg-hover);
+}
+.mcp {
+  max-width: 860px;
+  margin: 6px 0 2px;
+  border: 1px solid var(--c2d-border);
+  border-radius: var(--c2d-radius-sm);
+  background: var(--c2d-bg-panel);
+  overflow: hidden;
+}
+.mcp-head {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  padding: 6px 10px;
+  cursor: pointer;
+  font-size: 12px;
+  user-select: none;
+}
+.mcp-head:hover {
+  background: var(--c2d-bg-hover);
+}
+.mcp-caret {
+  color: var(--c2d-text-faint);
+  width: 10px;
+  flex-shrink: 0;
+}
+.mcp-icon {
+  flex-shrink: 0;
+}
+.mcp-title {
+  color: var(--c2d-text);
+  font-weight: 600;
+}
+.mcp-count {
+  color: var(--c2d-text-dim);
+}
+.mcp-body {
+  border-top: 1px solid var(--c2d-border);
+  padding: 4px 0;
+  max-height: 320px;
+  overflow-y: auto;
+}
+.mcp-empty {
+  padding: 8px 12px;
+  font-size: 12px;
+  color: var(--c2d-text-faint);
+}
+.mcp-cols {
+  display: flex;
+  gap: 0;
+  min-height: 60px;
+}
+.mcp-list {
+  flex: 0 0 220px;
+  max-width: 220px;
+  border-right: 1px solid var(--c2d-border);
+  overflow-y: auto;
+  max-height: 300px;
+}
+.mcp-item {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  padding: 5px 10px;
+  font-size: 12px;
+  cursor: pointer;
+}
+.mcp-item:hover {
+  background: var(--c2d-bg-hover);
+}
+.mcp-item.sel {
+  background: var(--c2d-bg-elev);
+}
+.mcp-item-name {
+  color: var(--c2d-text);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  flex: 1;
+  min-width: 0;
+}
+.mcp-item-type {
+  flex-shrink: 0;
+  font-size: 10px;
+  padding: 1px 5px;
+  border-radius: var(--c2d-radius-xs);
+  border: 1px solid var(--c2d-border);
+  color: var(--c2d-text-dim);
+  font-family: var(--c2d-font-mono);
+}
+.mcp-src {
+  flex-shrink: 0;
+  font-size: 10px;
+  padding: 1px 5px;
+  border-radius: var(--c2d-radius-xs);
+  border: 1px solid var(--c2d-border);
+  color: var(--c2d-text-dim);
+}
+.mcp-src-project {
+  color: var(--c2d-accent);
+  border-color: var(--c2d-accent);
+}
+.mcp-detail {
+  flex: 1;
+  min-width: 0;
+  padding: 8px 12px;
+  overflow-y: auto;
+  max-height: 300px;
+}
+.mcp-detail-body {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+.mcp-detail-row {
+  display: flex;
+  gap: 8px;
+  font-size: 12px;
+  line-height: 1.5;
+}
+.mcp-detail-k {
+  flex: 0 0 56px;
+  color: var(--c2d-text-faint);
+}
+.mcp-detail-v {
+  color: var(--c2d-text);
+  word-break: break-all;
+  min-width: 0;
+}
+.mcp-detail-v.mono {
+  font-family: var(--c2d-font-mono);
+}
+.mcp-env-mask {
+  color: var(--c2d-text-faint);
+  font-size: 11px;
+}
+.mcp-detail-hint {
+  font-size: 12px;
+  color: var(--c2d-text-faint);
+  padding: 12px 0;
+}
+
 /* 输入框 */
 .composer {
   border-top: 1px solid var(--c2d-border);

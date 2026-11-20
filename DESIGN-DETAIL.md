@@ -610,7 +610,7 @@ const [pendingPerms, setPendingPerms] = useState<Record<string, PermissionReques
 | 后台任务面板 | ChatView 顶部抽屉（chat-head"⏳ 后台"按钮）：任务列表（图标/类型/描述）+ 停止按钮 | `background_tasks_changed` 事件（REPLACE 语义）+ `stopTask()` | ✅ P3-4 |
 | 定时任务 | 新 main 模块 scheduler.ts + headless query（不占 LiveSession） | 自建（node 调度 + SDK） | ⬜ |
 | 技能浏览器 | ChatView 顶部抽屉（chat-head"🧠 技能"按钮）：项目级 + 用户级技能列表（名称/描述/来源徽标）+ 点开看 SKILL.md 正文 | `.claude/skills` 扫描（`src/main/skills.ts`，纯 node 可单测） | ✅ P3-5 |
-| MCP 面板 | 设置弹窗新页 | `setMcpServers()` | ⬜ |
+| MCP 面板 | ChatView 顶部抽屉（chat-head"🔌 MCP"按钮）：已配置 server 列表（名称/类型/来源徽标）+ 点开看配置（类型/命令/参数/URL/env 打码） | 三处合并只读（`src/main/mcp.ts`，纯 node 可单测）：`<cwd>/.mcp.json` + `~/.claude.json` 的 `projects[<cwd>].mcpServers` + 顶层 `mcpServers`，同名项目级优先 | ✅ P3-6 |
 | 会话摘要面板 | ChatView 顶部抽屉：引用文件清单（Read）+ Edit/Write 产出物 | jsonl 渲染层 | ✅ P3-2 |
 | 变更摘要卡 | result 前聚合本轮 Edit/Write（+n −m，点开 diff） | jsonl 渲染层 | ✅ P3-1 |
 | HTML 预览 | FileViewer 加 iframe 预览分支（`sandbox="allow-scripts" srcDoc`，md/html 可预览） | Electron iframe | ✅ 已实现 |
@@ -742,6 +742,12 @@ const [pendingPerms, setPendingPerms] = useState<Record<string, PermissionReques
 - [x] P3-5a〔静〕`parseSkillFrontmatter`（name/description 提取 / 去引号 / 无 frontmatter / 多余字段忽略）+ `listSkills`（项目级 + 用户级合并 / 同名项目级优先 / 无 SKILL.md 目录跳过 / 按 name 排序 / 空目录 → 空数组）+ `SkillsPanel` 渲染（open 展开头/列表/来源徽标 / 折叠 / 空技能提示 / 选中技能 → 描述 + 正文）（2026-11-21 `phase0/test-p3-skills.tsx` 23/23：frontmatter 4 组 + listSkills 临时目录 7 组 + SkillsPanel SSR 12 组）
 - [x] P3-5b〔运〕新会话（tmp cwd）内置模式 → chat-head 出"🧠 技能 1"按钮，点它展开顶部抽屉：标题"技能" + "1 个可用" + 技能行（tavily-web-search + 用户级徽标）+ 点技能后详情区显示描述 + 正文（2026-11-21 live `_pw/verify-p3-skills.cjs` 8/8）
 - [x] P3-5c〔静〕`npm run typecheck` 绿（2026-11-21）
+
+### P3-6. MCP 面板（§6 MCP 面板）
+
+- [x] P3-6a〔静〕`listMcpServers`（三处合并：`<cwd>/.mcp.json` 项目级 + `~/.claude.json` 的 `projects[<cwd>].mcpServers` 按项目 + 顶层 `mcpServers` 用户级 / 同名项目级优先 / 字段解析 type/command/args/url/env / 缺文件 → 空 / 坏 JSON → 空不抛 / 按 name 排序）+ `McpServersPanel` 渲染（open 展开头/列表/类型/来源徽标 / 折叠 / 空 server 提示 / 选中 → 详情 类型/命令/参数/URL/env 打码）（2026-11-21 `phase0/test-p3-mcp.tsx` 19/19：listMcpServers 临时目录 7 组 + McpServersPanel SSR 12 组）
+- [x] P3-6b〔运〕新会话（tmp cwd 预置 `.mcp.json` 含 1 个 stdio server）内置模式 → chat-head 出"🔌 MCP 1"按钮，点它展开顶部抽屉：标题"MCP" + "1 个已配置" + server 行（demo + stdio + 项目级徽标）+ 点 server 后详情区显示 类型/命令 + env 值打码不泄露（2026-11-21 live `_pw/verify-p3-mcp.cjs` 13/13）
+- [x] P3-6c〔静〕`npm run typecheck` 绿（2026-11-21）
 
 > P2/P3 开工前，按同格式在本文档追加对应组的验收要点，再按本工作流执行。
 

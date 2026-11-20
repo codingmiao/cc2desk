@@ -16,6 +16,7 @@ import {
   migrateSessionUser
 } from './storage'
 import { listSkills } from './skills'
+import { listMcpServers } from './mcp'
 import { wslProjectsRoot, wslHome } from './wsl'
 import { getSettings, loadSettings, updateSettings } from './settings'
 import {
@@ -367,6 +368,9 @@ function registerIpc(): void {
 
   // P3 技能浏览器：列项目级 + 用户级技能（含 SKILL.md 全文）
   ipcMain.handle('skills:list', (_e, cwd: string) => listSkills(cwd))
+
+  // P3 MCP 面板：列当前会话能用的 MCP server（三处合并，只读）
+  ipcMain.handle('mcp:list', (_e, cwd: string) => listMcpServers(cwd))
 
   // 文件查看器：读文件（带大小上限 + 二进制检测）
   ipcMain.handle('files:read', (_e, cwd: string, filePath: string) => readFile(cwd, filePath))
