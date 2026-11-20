@@ -10,11 +10,13 @@ import type {
   SessionSummary,
   TodoItem,
   ToolInfo,
+  Trajectory,
   TurnMetrics
 } from '../../shared/types'
 import { Markdown } from './Markdown'
 import { ToolCard } from './ToolCard'
 import { aggregateRoundChanges, aggregateSessionSummary } from './diff'
+import { buildTrajectory } from './trajectory'
 import { ReviewCtx, ReviewPanel, buildReviewMessage, type ReviewItem } from './review'
 import { CommandMenu, type CommandItem } from './CommandMenu'
 import { FileMenu } from './FileMenu'
@@ -257,6 +259,107 @@ export function SessionSummaryPanel({
       )}
     </div>
   )
+}
+
+// P3 轨迹视图：整个会话的时间线（按轮分组）。受控展开/收起（chat-head"轨迹"按钮切换）。
+// 每轮：用户 prompt + 该轮工具调用（图标 + 名 + 摘要 + 状态 + 结果首行）+ 轮末指标（耗时/token）。
+// 工具行可点展开看完整结果。数据由调用方 useMemo 算好传入（buildTrajectory）。
+export function TrajectoryView({
+  traj,
+  open,
+  onToggle
+}: {
+  traj: Trajectory
+  open: boolean
+  onToggle: () => void
+}): JSX.Element {
+  const [expanded, setExpanded] = useState<Set<string>>(new Set())
+  const toggleTool = (key: string) => {
+    setExpanded((prev) => {
+      const next = new Set(prev)
+      if (next.has(key)) next.delete(key)
+      else next.add(key)
+      return next
+    })
+  }
+  return (
+    <div className="trajectory">
+      <div className="traj-head" onClick={onToggle}>
+        <span className="traj-caret">{open ? '▾' : '▸'}</span>
+        <span className="traj-icon">🧭</span>
+        <span className="traj-title">轨迹</span>
+        <span className="traj-count">
+          {traj.rounds.length} 轮 · {traj.totalTools} 次工具
+        </span>
+        {traj.totalDurationMs > 0 && (
+          <span className="traj-total">⏱ {fmtMs(traj.totalDurationMs)}</span>
+        )}
+      </div>
+      {open && (
+        <div className="traj-body">
+          {traj.rounds.map((r) => (
+            <div className="traj-round" key={r.index}>
+              <div className="traj-round-head">
+                <span className="traj-round-idx">第 {r.index} 轮</span>
+                {r.metrics && (
+                  <span className="traj-round-metrics">
+                    ⏱ {fmtMs(r.metrics.durationMs)} · ↑{fmtTokens(r.metrics.inTokens)} ↓
+                    {fmtTokens(r.metrics.outTokens)}
+                  </span>
+                )}
+              </div>
+              {r.userText && <div className="traj-user">{r.userText}</div>}
+              {r.tools.length === 0 && <div className="traj-empty">（无工具调用）</div>}
+              {r.tools.map((t, i) => {
+                const key = `${r.index}-${i}`
+                const isOpen = expanded.has(key)
+                return (
+                  <div className={`traj-tool ${t.state}`} key={key}>
+                    <div className="traj-tool-head" onClick={() => toggleTool(key)}>
+                      <span className="traj-tool-caret">{isOpen ? '▾' : '▸'}</span>
+                      <span className="traj-tool-icon">{TRAJ_ICON[t.name] ?? '✨'}</span>
+                      <span className="traj-tool-name">{t.name}</span>
+                      <span className="traj-tool-summary" title={t.summary}>
+                        {t.summary}
+                      </span>
+                      <span className={`traj-tool-state ${t.state}`}>
+                        {t.state === 'error' ? '✗' : t.state === 'ok' ? '✓' : t.state === 'running' ? '…' : '⏹'}
+                      </span>
+                    </div>
+                    {isOpen && (
+                      <div className="traj-tool-body">
+                        {t.resultFull ? (
+                          <pre className="traj-tool-result">{t.resultFull}</pre>
+                        ) : (
+                          <div className="traj-tool-nores">（无结果）</div>
+                        )}
+                      </div>
+                    )}
+                  </div>
+                )
+              })}
+            </div>
+          ))}
+        </div>
+      )}
+    </div>
+  )
+}
+
+// 轨迹视图工具图标（与 ToolCard 的 VARIANT_ICON 一致）
+const TRAJ_ICON: Record<string, string> = {
+  Bash: '🔧',
+  Read: '📖',
+  Write: '✏️',
+  Edit: '✏️',
+  MultiEdit: '✏️',
+  Grep: '🔍',
+  Glob: '🔍',
+  WebFetch: '🌐',
+  WebSearch: '🌐',
+  Task: '🧩',
+  Agent: '🧩',
+  TodoWrite: '☑'
 }
 
 // 权限卡片里"input 摘要"：把工具入参压成一行可读文本（Bash→command、Write→file_path…）。
@@ -970,6 +1073,13 @@ export function ChatView({
   useEffect(() => {
     setSummaryOpen(false)
   }, [cwd])
+  // P3 轨迹视图：整个会话的时间线（按轮分组）。有 user 消息时显示入口。
+  const trajectory = useMemo(() => buildTrajectory(messages), [messages])
+  // 轨迹视图展开态（点 chat-head 按钮切换；切会话重置收起）
+  const [trajOpen, setTrajOpen] = useState(false)
+  useEffect(() => {
+    setTrajOpen(false)
+  }, [cwd])
   // P2C：行评论回传 —— 审阅清单（点 diff 行号加入；回传组装成一条 user 消息走现有发送通道）。
   // 切会话清空（避免上个会话的清单串到新会话）。
   const [reviewItems, setReviewItems] = useState<ReviewItem[]>([])
@@ -1340,6 +1450,16 @@ export function ChatView({
             📁 摘要
           </button>
         )}
+        {/* P3 轨迹视图：有对话（user 消息）时显示入口，点它展开/收起时间线抽屉 */}
+        {trajectory.rounds.length > 0 && (
+          <button
+            className={`chat-head-btn traj-entry${trajOpen ? ' open' : ''}`}
+            onClick={() => setTrajOpen((o) => !o)}
+            title="本会话的时间线（每轮的工具调用 + 结果）"
+          >
+            🧭 轨迹
+          </button>
+        )}
         {/* P2B④：plan 模式 → 计划入口（面板在下方，按钮仅作状态提示/锚点） */}
         {settings?.permissionMode === 'plan' && (
           <button className="chat-head-btn plan-entry" title="当前处于计划模式">
@@ -1374,6 +1494,10 @@ export function ChatView({
           onToggle={() => setSummaryOpen((o) => !o)}
           onOpenFile={onOpenFile}
         />
+      )}
+      {/* P3 轨迹视图（顶部抽屉，受控展开；有对话时显示） */}
+      {trajectory.rounds.length > 0 && trajOpen && (
+        <TrajectoryView traj={trajectory} open={trajOpen} onToggle={() => setTrajOpen((o) => !o)} />
       )}
       {/* P2B④：Plan 面板（plan 模式 / 刚批准执行中 / 已完成 时显示） */}
       {settings && <PlanPanel messages={messages} planMode={settings.permissionMode === 'plan'} planText={planText} />}

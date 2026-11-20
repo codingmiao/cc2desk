@@ -90,6 +90,27 @@ export interface SessionSummary {
   totalDel: number
 }
 
+// P3 轨迹视图：整个会话的时间线（按轮分组）。渲染层从 messages 算出（见 trajectory.ts buildTrajectory）。
+export interface TrajTool {
+  name: string
+  summary: string // 单行摘要（command/file_path/pattern…）
+  state: ToolState
+  isError: boolean
+  resultSnippet: string // 结果首行截断（折叠态显示）
+  resultFull: string // 完整结果文本（展开态显示）
+}
+export interface TrajRound {
+  index: number
+  userText: string // 该轮的用户 prompt
+  tools: TrajTool[]
+  metrics?: TurnMetrics // 该轮 result 的指标（耗时/token）
+}
+export interface Trajectory {
+  rounds: TrajRound[]
+  totalTools: number
+  totalDurationMs: number
+}
+
 export interface ChatMessage {
   id: string
   kind: MsgKind
