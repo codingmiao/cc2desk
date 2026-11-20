@@ -729,6 +729,9 @@ export function parseEvent(ev: any): ChatMessage[] {
       }
       if (Array.isArray(c)) {
         const out: ChatMessage[] = []
+        // 结构化输出（TodoWrite/Agent 等）在 user 消息顶层 tool_use_result，
+        // 挂到 tool_result 块上，merge 时并进配对的 tool_use 卡（structuredResult）。
+        const structured = (ev.message as { tool_use_result?: unknown }).tool_use_result
         for (const b of c) {
           if (b?.type === 'tool_result') {
             out.push({
@@ -739,7 +742,8 @@ export function parseEvent(ev: any): ChatMessage[] {
                 input: undefined,
                 result: b.content,
                 isError: b.is_error,
-                toolUseId: b.tool_use_id
+                toolUseId: b.tool_use_id,
+                structuredResult: structured
               },
               timestamp: ts
             })
@@ -758,15 +762,33 @@ export function parseEvent(ev: any): ChatMessage[] {
       for (const b of c) {
         if (b?.type === 'text' && b.text) {
           out.push({ id: `${uid}-t`, kind: 'assistant', text: b.text, timestamp: ts })
+        } else if (b?.type === 'thinking') {
+          // 思考块：redacted_thinking 无明文 → 占位；否则取 thinking 文本（折叠渲染）
+          const t = typeof b.thinking === 'string' ? b.thinking : '[加密思考块]'
+          out.push({ id: `${uid}-think`, kind: 'assistant', thinking: t, timestamp: ts })
         } else if (b?.type === 'tool_use') {
+          // TodoWrite：input.todos 直接挂卡（历史/live 同构，卡渲染用）
+          const todoList =
+            b.name === 'TodoWrite' && Array.isArray((b.input as { todos?: unknown[] })?.todos)
+              ? ((b.input as { todos: { content: string; status: string; activeForm?: string }[] }).todos.map(
+                  (t) => ({
+                    content: String(t.content ?? ''),
+                    status: (t.status === 'in_progress' || t.status === 'completed' ? t.status : 'pending') as
+                      | 'pending'
+                      | 'in_progress'
+                      | 'completed',
+                    activeForm: t.activeForm
+                  })
+                ))
+              : undefined
           out.push({
             id: `${uid}-${b.id}`,
             kind: 'tool',
             tool: { name: b.name, input: b.input, toolUseId: b.id },
+            todoList,
             timestamp: ts
           })
         }
-        // thinking 块：Phase 1 先忽略（Phase 3 做可折叠思考）
       }
       return out
     }

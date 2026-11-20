@@ -73,6 +73,12 @@ export default function App(): JSX.Element {
   // P2 状态栏：每会话 settings（settings 事件驱动，含后台会话）；ctxUsage 只存当前会话
   const [settingsMap, setSettingsMap] = useState<Record<string, SessionSettings>>({})
   const [ctxUsage, setCtxUsage] = useState<ContextUsage | null>(null)
+  // P2B①：流式气泡（主视图 + 旁聊各一份）。partial 事件累积，完整 assistant/result 到达清空。
+  const [stream, setStream] = useState<{ text: string; thinking: string } | null>(null)
+  const [sideStream, setSideStream] = useState<{ text: string; thinking: string } | null>(null)
+  // P2B③：子代理运行日志（toolUseId → 累积文本 tail，最多留尾部 ~4KB）。subagent-delta 累积，
+  // subagent-end / 完整 tool_result 到达后保留（完成态卡展示最终报告用 structuredResult，日志作补充）。
+  const [subagentLog, setSubagentLog] = useState<Record<string, string>>({})
   // P2 Side Chat：同时只一个；{ baseSel, mode, forkPoint } 为打开时快照，sessionId 懒启动回填
   const [sideChat, setSideChat] = useState<{
     baseSel: Selection
@@ -619,19 +625,57 @@ export default function App(): JSX.Element {
         return
       }
       // P2 Side Chat：旁聊会话的事件路由到旁聊自己的状态（不走主视图），前台选中无关。
+      // 必须在主视图 partial/subagent 处理之前 —— 否则旁聊的流式增量会漏进主视图气泡。
       const sc = sideChatRef.current
       if (sc && sc.sessionId && ev.sessionId === sc.sessionId) {
         if (ev.type === 'event') {
           setSideMessages((prev) => [...prev, ev.event])
+          // 完整消息到达 → 清旁聊流式气泡（真实消息替换，无跳变）
+          setSideStream(null)
         } else if (ev.type === 'status') {
           setSideStatus(ev.status)
-          if (ev.status === 'idle') setSideBusy(false)
-          else if (ev.status === 'running') setSideBusy(true)
+          if (ev.status === 'idle') {
+            setSideBusy(false)
+            setSideStream(null)
+          } else if (ev.status === 'running') setSideBusy(true)
         } else if (ev.type === 'error') {
           setSideStatus('error')
           setSideBusy(false)
+          setSideStream(null)
           setSideErrMsg(ev.message)
+        } else if (ev.type === 'partial') {
+          setSideStream((prev) => ({
+            text: ev.text ?? prev?.text ?? '',
+            thinking: ev.thinking ?? prev?.thinking ?? ''
+          }))
         }
+        // subagent-delta / subagent-end：旁聊不显示子代理运行日志，直接吞掉。
+        return
+      }
+      // P2B①：主循环流式增量 → 流式气泡（累积，完整消息到达清空）。
+      if (ev.type === 'partial') {
+        setStream((prev) => ({
+          text: ev.text ?? prev?.text ?? '',
+          thinking: ev.thinking ?? prev?.thinking ?? ''
+        }))
+        return
+      }
+      // P2B③：子代理内流增量 → 运行日志（尾部 ~4KB）。
+      if (ev.type === 'subagent-delta') {
+        setSubagentLog((prev) => {
+          const cur = (prev[ev.toolUseId] ?? '') + (ev.text ?? '')
+          return { ...prev, [ev.toolUseId]: cur.length > 4096 ? cur.slice(-4096) : cur }
+        })
+        return
+      }
+      if (ev.type === 'subagent-end') {
+        // 子代理完成：清运行日志（完成态卡用 structuredResult 的最终报告，日志作补充已足够）
+        setSubagentLog((prev) => {
+          if (!(ev.toolUseId in prev)) return prev
+          const n = { ...prev }
+          delete n[ev.toolUseId]
+          return n
+        })
         return
       }
       // 会话被杀（stopped）→ 清它的权限卡片（兜底 deny 已在 main 侧生效，E5）。
@@ -655,10 +699,13 @@ export default function App(): JSX.Element {
       if (ev.sessionId !== curId) return
       if (ev.type === 'event') {
         setMessages((prev) => [...prev, ev.event])
+        // P2B①：完整 assistant 消息到达 → 清流式气泡（真实消息替换，无跳变）
+        if (ev.event.kind === 'assistant') setStream(null)
       } else if (ev.type === 'status') {
         setStatus(ev.status)
         if (ev.status === 'idle') {
           setBusy(false)
+          setStream(null)
           // P2 用量环刷新：每轮结束拉一次（克制 count_tokens 流量；失败保持上次值）
           void api
             .getContextUsage(curId)
@@ -668,6 +715,7 @@ export default function App(): JSX.Element {
       } else if (ev.type === 'error') {
         setStatus('error')
         setBusy(false)
+        setStream(null)
         setErrMsg(ev.message)
       }
     })
@@ -677,6 +725,11 @@ export default function App(): JSX.Element {
   // 前台跟踪：选中会话变化时告诉 main（驱动状态机"已读"：切到某会话 → 清它的未读）
   useEffect(() => {
     api.setForeground(selection?.sessionId ?? null)
+  }, [selection?.sessionId])
+
+  // P2B①：切会话清流式气泡（避免上个会话的流式文本串到新会话）。
+  useEffect(() => {
+    setStream(null)
   }, [selection?.sessionId])
 
   // P2：切会话时拉一次 settings（状态栏三切换器）+ 上下文用量（环）。
@@ -1054,16 +1107,20 @@ export default function App(): JSX.Element {
 
   // 权限卡片答复（内置模式）：允许 / 拒绝 / 总是允许。
   // 总是允许 = 把 SDK 给的 suggestions 作为 updatedPermissions 回传（同类后续不再弹卡，E3）。
-  const onPermRespond = useCallback((toolUseID: string, behavior: 'allow' | 'deny', always: boolean) => {
-    const sel = selectionRef.current
-    if (!sel?.sessionId) return
-    void api.permRespond({
-      sessionId: sel.sessionId,
-      toolUseID,
-      behavior,
-      updatedPermissions: always && behavior === 'allow' ? (pendingPerms[sel.sessionId]?.suggestions as unknown[]) : undefined
-    })
-  }, [pendingPerms])
+  const onPermRespond = useCallback(
+    (toolUseID: string, behavior: 'allow' | 'deny', always: boolean, message?: string) => {
+      const sel = selectionRef.current
+      if (!sel?.sessionId) return
+      void api.permRespond({
+        sessionId: sel.sessionId,
+        toolUseID,
+        behavior,
+        message,
+        updatedPermissions: always && behavior === 'allow' ? (pendingPerms[sel.sessionId]?.suggestions as unknown[]) : undefined
+      })
+    },
+    [pendingPerms]
+  )
 
   // ---- P2：状态栏三切换器回调 ----
   // 失败（SDK reject）→ main 发 error 事件 → error-banner；settings 未更新 → 下拉自动回弹。
@@ -1159,13 +1216,14 @@ export default function App(): JSX.Element {
 
   // 旁聊权限卡片答复（与主会话同构，按旁聊 sessionId）
   const onPermRespondSide = useCallback(
-    (toolUseID: string, behavior: 'allow' | 'deny', always: boolean) => {
+    (toolUseID: string, behavior: 'allow' | 'deny', always: boolean, message?: string) => {
       const sc = sideChatRef.current
       if (!sc?.sessionId) return
       void api.permRespond({
         sessionId: sc.sessionId,
         toolUseID,
         behavior,
+        message,
         updatedPermissions:
           always && behavior === 'allow' ? (pendingPerms[sc.sessionId]?.suggestions as unknown[]) : undefined
       })
@@ -1251,6 +1309,8 @@ export default function App(): JSX.Element {
               onSetModel={onSetModel}
               onSetPermissionMode={onSetPermissionMode}
               onSetEffort={onSetEffort}
+              stream={stream}
+              subagentLog={subagentLog}
               sideChatEnabled={
                 !!selection?.sessionId &&
                 selection.host === 'windows' &&
@@ -1271,6 +1331,7 @@ export default function App(): JSX.Element {
               busy={sideBusy}
               errMsg={sideErrMsg}
               pendingPerm={sideChat.sessionId ? pendingPerms[sideChat.sessionId] : undefined}
+              stream={sideStream}
               onSend={sendSide}
               onPermRespond={onPermRespondSide}
               onRefork={reforkSideChat}

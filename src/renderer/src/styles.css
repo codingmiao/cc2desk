@@ -253,6 +253,36 @@ body {
   font-weight: 600;
 }
 
+/* P2B⑤：状态过滤条（全部 / 进行中 / 需确认 / 已完成） */
+.status-filter {
+  display: flex;
+  gap: 4px;
+  padding: 4px 8px;
+  border-bottom: 1px solid var(--c2d-border);
+}
+.sf-btn {
+  flex: 1;
+  background: transparent;
+  border: 1px solid var(--c2d-border);
+  color: var(--c2d-text-faint);
+  font-size: 11px;
+  padding: 3px 4px;
+  border-radius: var(--c2d-radius-xs);
+  cursor: pointer;
+  transition: all var(--c2d-dur-fast) var(--c2d-ease);
+  white-space: nowrap;
+}
+.sf-btn:hover {
+  color: var(--c2d-text-dim);
+  background: var(--c2d-bg-hover);
+}
+.sf-btn.active {
+  color: var(--c2d-text);
+  background: var(--c2d-bg-elev);
+  border-color: var(--c2d-accent);
+  font-weight: 600;
+}
+
 /* "所有会话" 搜索框 */
 .search-row {
   padding: 6px 8px 4px;
@@ -588,6 +618,74 @@ body {
 .chat .perm-card .perm-btn.always {
   border-color: rgba(88, 166, 255, 0.5);
   color: #79c0ff;
+}
+
+/* P2B④：Plan 面板（plan 模式 / 执行中 / 已完成） */
+.chat .plan-panel {
+  padding: 10px 16px;
+  background: rgba(187, 128, 255, 0.08);
+  border-bottom: 1px solid rgba(187, 128, 255, 0.3);
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+.chat .plan-panel .plan-head {
+  display: flex;
+  align-items: baseline;
+  gap: 8px;
+}
+.chat .plan-panel .plan-title {
+  font-size: 13px;
+  font-weight: 600;
+  color: #c792ea;
+}
+.chat .plan-panel .plan-status {
+  font-size: 11px;
+  padding: 1px 8px;
+  border-radius: 10px;
+  border: 1px solid transparent;
+}
+.chat .plan-panel .plan-status.draft {
+  color: #c792ea;
+  border-color: rgba(187, 128, 255, 0.4);
+}
+.chat .plan-panel .plan-status.executing {
+  color: #7ee787;
+  border-color: rgba(63, 185, 80, 0.4);
+}
+.chat .plan-panel .plan-status.done {
+  color: var(--c2d-text-faint);
+  border-color: var(--c2d-border);
+}
+.chat .plan-panel .plan-body {
+  font-size: 13px;
+  max-height: 220px;
+  overflow-y: auto;
+}
+.chat .plan-panel .plan-hint {
+  font-size: 12px;
+  color: var(--c2d-text-dim);
+  font-style: italic;
+}
+/* chat-head 计划入口按钮 */
+.chat .chat-head .plan-entry {
+  color: #c792ea;
+}
+/* P2B④：ExitPlanMode 批准卡（计划全文 + 批准/继续讨论） */
+.chat .perm-card.plan-approve {
+  background: rgba(187, 128, 255, 0.1);
+  border-bottom-color: rgba(187, 128, 255, 0.4);
+}
+.chat .perm-card.plan-approve .perm-tool {
+  color: #c792ea;
+}
+.chat .perm-card.plan-approve .perm-plan {
+  font-size: 13px;
+  max-height: 260px;
+  overflow-y: auto;
+  padding: 8px 10px;
+  background: rgba(0, 0, 0, 0.2);
+  border-radius: 6px;
 }
 .chat .messages {
   flex: 1;
@@ -1089,6 +1187,129 @@ body {
   border-left: 2px solid var(--c2d-ok);
   padding: 4px 8px;
   color: #7ee787;
+}
+
+/* ---- P2B②：TodoWrite 任务清单卡 ---- */
+.todo-list {
+  list-style: none;
+  margin: 0;
+  padding: 0;
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+.todo-item {
+  display: flex;
+  align-items: flex-start;
+  gap: 8px;
+  font-size: 13px;
+  line-height: 1.4;
+}
+.todo-dot {
+  width: 16px;
+  height: 16px;
+  flex-shrink: 0;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  font-size: 12px;
+  color: var(--c2d-text-faint);
+}
+.todo-item.in_progress .todo-dot {
+  color: var(--c2d-warn);
+}
+.todo-item.completed .todo-dot {
+  color: var(--c2d-ok);
+}
+.todo-text {
+  color: var(--c2d-text);
+  word-break: break-word;
+}
+.todo-item.completed .todo-text {
+  color: var(--c2d-text-faint);
+  text-decoration: line-through;
+}
+.todo-item.in_progress .todo-text {
+  color: var(--c2d-warn);
+}
+.todo-card.collapsed .tc-summary {
+  color: var(--c2d-text-faint);
+}
+
+/* ---- P2B③：子代理卡 ---- */
+.subagent-card .tc-badge {
+  font-size: 10px;
+  font-family: var(--c2d-font-mono);
+  color: var(--c2d-info);
+  background: rgba(88, 166, 255, 0.15);
+  padding: 1px 6px;
+  border-radius: var(--c2d-radius-xs);
+  flex-shrink: 0;
+}
+.subagent-log {
+  max-height: 200px;
+  overflow-y: auto;
+  color: var(--c2d-text-dim);
+}
+.subagent-metrics {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 12px;
+  font-family: var(--c2d-font-mono);
+  font-size: 11px;
+  color: var(--c2d-text-dim);
+  padding-top: 8px;
+  border-top: 1px solid var(--c2d-border);
+}
+.subagent-metrics .add {
+  color: var(--c2d-ok);
+}
+.subagent-metrics .del {
+  color: var(--c2d-err);
+}
+
+/* ---- P2B①：流式气泡 + 思考块 ---- */
+.stream-bubble {
+  opacity: 0.95;
+}
+.stream-caret {
+  display: inline-block;
+  width: 8px;
+  height: 15px;
+  margin-left: 2px;
+  vertical-align: text-bottom;
+  background: var(--c2d-info);
+  animation: caret-blink 1s step-end infinite;
+}
+@keyframes caret-blink {
+  50% {
+    opacity: 0;
+  }
+}
+.think-block {
+  margin: 0 0 8px;
+  border: 1px solid var(--c2d-border);
+  border-radius: var(--c2d-radius-sm);
+  background: var(--c2d-bg-code);
+  font-size: 12px;
+}
+.think-block summary {
+  cursor: pointer;
+  padding: 6px 10px;
+  color: var(--c2d-text-faint);
+  font-family: var(--c2d-font-mono);
+  user-select: none;
+}
+.think-block summary:hover {
+  background: var(--c2d-bg-hover);
+}
+.think-text {
+  padding: 8px 12px;
+  border-top: 1px solid var(--c2d-border);
+  color: var(--c2d-text-dim);
+  white-space: pre-wrap;
+  word-break: break-word;
+  line-height: 1.5;
 }
 
 /* result 行 */

@@ -8,6 +8,7 @@ import { useEffect, useRef, useState } from 'react'
 import type { ChatMessage, PermissionRequest, SessionStatus } from '../../shared/types'
 import { mergeMessages } from './merge'
 import { Message, PermCard } from './ChatView'
+import { Markdown } from './Markdown'
 
 export type SideChatMode = 'clean' | 'fork'
 
@@ -20,6 +21,7 @@ export function SideChat({
   busy,
   errMsg,
   pendingPerm,
+  stream,
   onSend,
   onPermRespond,
   onRefork,
@@ -33,6 +35,7 @@ export function SideChat({
   busy: boolean
   errMsg: string
   pendingPerm?: PermissionRequest
+  stream?: { text: string; thinking: string } | null
   onSend: (text: string) => void
   onPermRespond: (toolUseID: string, behavior: 'allow' | 'deny', always: boolean) => void
   onRefork: () => void
@@ -93,6 +96,27 @@ export function SideChat({
         {merged.map((m) => (
           <Message key={m.id} m={m} />
         ))}
+        {/* P2B①：流式气泡（与主视图同构；完整消息到达后 App 清空 sideStream → 气泡消失） */}
+        {stream && (stream.text || stream.thinking) && (
+          <div className="msg assistant stream-bubble">
+            <div className="avatar">◆</div>
+            <div className="content">
+              <div className="who">Claude</div>
+              {stream.thinking && (
+                <details className="think-block" open>
+                  <summary>💭 思考中…</summary>
+                  <div className="think-text">{stream.thinking}</div>
+                </details>
+              )}
+              {stream.text && (
+                <div className="md">
+                  <Markdown text={stream.text} />
+                  <span className="stream-caret" />
+                </div>
+              )}
+            </div>
+          </div>
+        )}
         <div ref={bottomRef} />
       </div>
       <div className="side-drawer-composer">

@@ -35,7 +35,10 @@ export function mergeMessages(msgs: ChatMessage[]): ChatMessage[] {
           ...card.tool!,
           result: m.tool!.result,
           isError: m.tool!.isError,
-          state: terminalState(m.tool!.isError)
+          state: terminalState(m.tool!.isError),
+          // P2B③：结构化输出（Agent 的 AgentOutput / TodoWrite 等）在 tool_result 顶层，
+          // 并进配对卡（子代理卡用它渲染完成报告 + 指标行）。
+          structuredResult: m.tool!.structuredResult ?? card.tool!.structuredResult
         }
         continue // 不单独渲染 tool_result
       }

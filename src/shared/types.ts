@@ -42,6 +42,15 @@ export interface ToolInfo {
   // tool_use.id ↔ tool_result.tool_use_id，用来把"发起"和"结果"合并成一张卡片
   toolUseId?: string
   state?: ToolState
+  // 结构化输出（user 消息顶层 tool_use_result 原样透传）：子代理卡 / diff 卡用
+  structuredResult?: unknown
+}
+
+// TodoWrite 卡的一条任务
+export interface TodoItem {
+  content: string
+  status: 'pending' | 'in_progress' | 'completed'
+  activeForm?: string
 }
 
 export interface ChatMessage {
@@ -49,6 +58,10 @@ export interface ChatMessage {
   kind: MsgKind
   text?: string
   tool?: ToolInfo
+  // assistant 消息的思考块（折叠渲染；redacted_thinking 渲染为占位）
+  thinking?: string
+  // TodoWrite 工具调用 → 任务清单快照（卡渲染用，历史/live 同构）
+  todoList?: TodoItem[]
   // result 事件
   cost?: number
   usage?: Record<string, unknown>
@@ -147,7 +160,9 @@ export type LiveEvent =
   | { type: 'state'; sessionId: string; state: TaskState }
   | { type: 'permission'; sessionId: string; request: PermissionRequest } // P1：权限卡片
   | { type: 'permission-resolved'; sessionId: string; toolUseID: string } // P1：卡片收起
-  | { type: 'partial'; sessionId: string; text?: string; thinking?: string } // P2：流式增量
+  | { type: 'partial'; sessionId: string; text?: string; thinking?: string } // P2：主循环流式增量
+  | { type: 'subagent-delta'; sessionId: string; toolUseId: string; text?: string; thinking?: string } // P2B：子代理内流增量
+  | { type: 'subagent-end'; sessionId: string; toolUseId: string } // P2B：子代理 tool_result 到达
   | { type: 'settings'; sessionId: string; settings: SessionSettings } // P2：状态栏数据同步（init 回填 / 切换后 / status 变更）
 
 export type SessionStatus = 'idle' | 'running' | 'waiting-permission' | 'error' | 'stopped'

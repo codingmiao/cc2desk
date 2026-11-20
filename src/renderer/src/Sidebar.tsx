@@ -51,6 +51,37 @@ interface Props {
 type Tab = 'all' | 'open' | 'recent'
 const RECENT_N = 15
 
+// P2B⑤：状态过滤条（会话树上方）。映射 TaskState：
+//   进行中=running / 需确认=needs-confirm / 已完成=completed / 全部=其余（idle+未知）
+type StatusFilter = 'all' | 'running' | 'needs-confirm' | 'completed'
+const STATUS_FILTERS: { key: StatusFilter; label: string }[] = [
+  { key: 'all', label: '全部' },
+  { key: 'running', label: '进行中' },
+  { key: 'needs-confirm', label: '需确认' },
+  { key: 'completed', label: '已完成' }
+]
+const STATUS_FILTER_KEY = 'cc2desk.sidebar.statusFilter'
+function readStatusFilter(): StatusFilter {
+  try {
+    const v = localStorage.getItem(STATUS_FILTER_KEY)
+    if (v === 'running' || v === 'needs-confirm' || v === 'completed' || v === 'all') return v
+  } catch {
+    /* localStorage 不可用（隐私模式等）→ 默认全部 */
+  }
+  return 'all'
+}
+// 按状态过滤会话（纯前端）：非"全部"时只留该状态的会话，空目录剔除
+function filterByStatus(
+  workspaces: Workspace[],
+  f: StatusFilter,
+  sessionState: Record<string, TaskState>
+): Workspace[] {
+  if (f === 'all') return workspaces
+  return workspaces
+    .map((ws) => ({ ...ws, sessions: ws.sessions.filter((s) => sessionState[s.sessionId] === f) }))
+    .filter((ws) => ws.sessions.length > 0)
+}
+
 // "所有会话" 搜索：命中目录（label/cwd）→ 该目录全部会话；命中会话（title）→ 只显示命中的会话
 function filterAll(workspaces: Workspace[], query: string): Workspace[] {
   const q = query.trim().toLowerCase()
@@ -144,6 +175,16 @@ export function Sidebar({
 }: Props): JSX.Element {
   const [tab, setTab] = useState<Tab>('all')
   const [query, setQuery] = useState('')
+  // P2B⑤：状态过滤（持久化到 localStorage，默认"全部"）
+  const [statusFilter, setStatusFilter] = useState<StatusFilter>(readStatusFilter)
+  const setFilter = (f: StatusFilter) => {
+    setStatusFilter(f)
+    try {
+      localStorage.setItem(STATUS_FILTER_KEY, f)
+    } catch {
+      /* localStorage 不可用 → 仅本次会话生效 */
+    }
+  }
   const [open, setOpen] = useState<Set<string>>(() => new Set(workspaces.map((w) => w.id)))
   // 右键菜单：multi = 打开菜单时是否处于多选态（决定菜单操作"这一个"还是"选中的 N 个"）
   const [menu, setMenu] = useState<{ x: number; y: number; sel: SessionSel; multi: boolean } | null>(null)
@@ -153,7 +194,10 @@ export function Sidebar({
   const [multiSel, setMultiSel] = useState<Map<string, SessionSel>>(() => new Map())
   const lastClickedRef = useRef<string | null>(null)
 
-  const shown = useMemo(() => viewWorkspaces(workspaces, tab, query), [workspaces, tab, query])
+  const shown = useMemo(
+    () => filterByStatus(viewWorkspaces(workspaces, tab, query), statusFilter, sessionState),
+    [workspaces, tab, query, statusFilter, sessionState]
+  )
   // "打开的会话" 数量（决定「关闭全部」是否可用）
   const openCount = useMemo(
     () => workspaces.reduce((n, ws) => n + ws.sessions.filter((s) => s.live).length, 0),
@@ -316,6 +360,18 @@ export function Sidebar({
           </button>
         ))}
       </div>
+      {/* P2B⑤：状态过滤条（全部 / 进行中 / 需确认 / 已完成） */}
+      <div className="status-filter">
+        {STATUS_FILTERS.map((f) => (
+          <button
+            key={f.key}
+            className={`sf-btn ${statusFilter === f.key ? 'active' : ''}`}
+            onClick={() => setFilter(f.key)}
+          >
+            {f.label}
+          </button>
+        ))}
+      </div>
       {tab === 'all' && (
         <div className="search-row">
           <input
@@ -368,7 +424,13 @@ export function Sidebar({
       <div className="tree">
         {shown.length === 0 && (
           <div style={{ padding: 16, color: 'var(--text-faint)', fontSize: 13 }}>
-            {tab === 'open' ? '没有打开的会话。' : tab === 'recent' ? '还没有会话。' : '还没有会话。点"+ 新建会话"开始。'}
+            {statusFilter !== 'all'
+              ? `没有「${STATUS_FILTERS.find((f) => f.key === statusFilter)?.label}」的会话。`
+              : tab === 'open'
+                ? '没有打开的会话。'
+                : tab === 'recent'
+                  ? '还没有会话。'
+                  : '还没有会话。点"+ 新建会话"开始。'}
           </div>
         )}
         {shown.map((ws) => {

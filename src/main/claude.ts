@@ -83,6 +83,81 @@ class InputPump implements AsyncIterable<SDKUserMessage> {
   }
 }
 
+// ---- 流组装器（P2B①）：把 stream_event 的裸 Messages API 流事件攒成节流后的 partial ----
+// SDK 开了 includePartialMessages:true，每条 stream_event 带一个 BetaRawMessageStreamEvent：
+//   content_block_start / content_block_delta(text_delta|thinking_delta|input_json_delta) /
+//   content_block_stop / message_start / message_delta / message_stop。
+// 我们只关心 text_delta / thinking_delta（input_json_delta 忽略，工具卡等完整 tool_use 帧）。
+// 节流：距上次 emit ≥ 60ms 或缓冲新增 ≥ 64 字符才 emit 一次（IPC 不逐 delta 发）。
+// parent_tool_use_id === null → 主循环（emit partial）；非空 → 子代理内流（emit subagent-delta）。
+// 完整 assistant 消息到达时 reset()，渲染层用真实消息替换流式气泡。
+interface StreamBlock {
+  type: 'text' | 'thinking'
+  buf: string
+}
+class StreamAssembler {
+  private blocks = new Map<number, StreamBlock>()
+  private lastEmit = 0
+  private lastLen = 0
+  // 处理一条 stream_event 帧；返回要 emit 的增量（null = 本次不 emit）
+  onEvent(ev: any, parentToolUseId: string | null): { text?: string; thinking?: string } | null {
+    const e = ev?.event
+    if (!e) return null
+    if (e.type === 'content_block_start') {
+      const b = e.content_block
+      if (b?.type === 'text' || b?.type === 'thinking') {
+        this.blocks.set(e.index, { type: b.type, buf: '' })
+      }
+      // tool_use 块忽略
+      return null
+    }
+    if (e.type === 'content_block_delta') {
+      const blk = this.blocks.get(e.index)
+      if (!blk) return null
+      if (e.delta?.type === 'text_delta' && typeof e.delta.text === 'string') {
+        blk.buf += e.delta.text
+      } else if (e.delta?.type === 'thinking_delta' && typeof e.delta.thinking === 'string') {
+        blk.buf += e.delta.thinking
+      } else {
+        return null // input_json_delta 等
+      }
+      const total = this.totalLen()
+      const sinceEmit = total - this.lastLen
+      const now = Date.now()
+      if (now - this.lastEmit < 60 && sinceEmit < 64) return null
+      this.lastEmit = now
+      this.lastLen = total
+      const out: { text?: string; thinking?: string } = {}
+      for (const b of this.blocks.values()) {
+        if (b.type === 'text' && b.buf) out.text = b.buf
+        if (b.type === 'thinking' && b.buf) out.thinking = b.buf
+      }
+      return out.text || out.thinking ? out : null
+    }
+    if (e.type === 'message_stop' || e.type === 'message_delta') {
+      // 消息结束：flush 剩余缓冲（避免最后一段被节流吞掉）
+      const out: { text?: string; thinking?: string } = {}
+      for (const b of this.blocks.values()) {
+        if (b.type === 'text' && b.buf) out.text = b.buf
+        if (b.type === 'thinking' && b.buf) out.thinking = b.buf
+      }
+      this.reset()
+      return out.text || out.thinking ? out : null
+    }
+    return null
+  }
+  private totalLen(): number {
+    let n = 0
+    for (const b of this.blocks.values()) n += b.buf.length
+    return n
+  }
+  reset(): void {
+    this.blocks.clear()
+    this.lastEmit = 0
+    this.lastLen = 0
+  }
+}
+
 // ---- 会话句柄 ----
 interface LiveSession {
   id: string // sessionId（system/init 回填后有效；startSessionIdle 用已知 resumeId 预注册）
@@ -100,6 +175,10 @@ interface LiveSession {
   // 让状态栏三切换器/用量环打开即显示。priming 轮的输出在 runMessageLoop 里整体吞掉。
   priming?: boolean
   primingTimer?: ReturnType<typeof setTimeout>
+  // P2B①：流组装器（stream_event → 节流 partial / subagent-delta）
+  stream?: StreamAssembler
+  // P2B③：进行中的子代理（Agent/Task）toolUseId 集合；其 tool_result 到达 → emit subagent-end
+  agentToolUseIds?: Set<string>
 }
 
 const sessions = new Map<string, LiveSession>()
@@ -401,8 +480,55 @@ async function runMessageLoop(
           emitSettings(s)
         }
       }
+      // P2B①：stream_event 帧 → 流组装器 → 节流 emit partial / subagent-delta。
+      // 不进 parseEvent（stream_event 不在其 switch 里，天然返回 []），单独处理。
+      if (msg.type === 'stream_event') {
+        if (!s.stream) s.stream = new StreamAssembler()
+        const parent = (msg as { parent_tool_use_id?: string | null }).parent_tool_use_id ?? null
+        const inc = s.stream.onEvent(msg, parent)
+        if (inc) {
+          if (parent) {
+            s.emit({ type: 'subagent-delta', sessionId: s.id, toolUseId: parent, ...inc })
+          } else {
+            s.emit({ type: 'partial', sessionId: s.id, ...inc })
+          }
+        }
+        continue
+      }
+      // 子代理内流（parent_tool_use_id 非空）不进主消息流（防刷屏）：
+      //   - assistant → 文本 tail 走 subagent-delta（③卡用）
+      //   - user（子代理内部 tool_result）→ 整体跳过
+      // 主循环消息（parent 空）照常走 parseEvent。
+      const parentToolUseId = (msg as { parent_tool_use_id?: string | null }).parent_tool_use_id ?? null
+      if (parentToolUseId) {
+        if (msg.type === 'assistant') {
+          s.stream?.reset()
+          const c = (msg as { message?: { content?: unknown[] } }).message?.content
+          let text = ''
+          if (Array.isArray(c)) {
+            for (const b of c) if ((b as { type?: string })?.type === 'text' && (b as { text?: string }).text) text += (b as { text: string }).text
+          }
+          if (text) s.emit({ type: 'subagent-delta', sessionId: s.id, toolUseId: parentToolUseId, text })
+        }
+        continue
+      }
+      // 主循环完整 assistant 消息 → 清组装器（渲染层用真实消息替换流式气泡，无跳变）
+      if (msg.type === 'assistant') s.stream?.reset()
       // 其余消息：归一化 + 下发
       const msgs = parseEvent(msg)
+      // P2B③：子代理生命周期。Agent/Task 的 tool_use 记下 toolUseId；其 tool_result 到达
+      // → emit subagent-end（③卡切完成态）。
+      if (!s.agentToolUseIds) s.agentToolUseIds = new Set()
+      for (const m of msgs) {
+        if (m.kind !== 'tool' || !m.tool) continue
+        if (m.tool.name === 'Agent' || m.tool.name === 'Task') {
+          if (m.tool.toolUseId) s.agentToolUseIds.add(m.tool.toolUseId)
+        } else if (m.tool.name === 'tool_result' && m.tool.toolUseId) {
+          if (s.agentToolUseIds.delete(m.tool.toolUseId)) {
+            s.emit({ type: 'subagent-end', sessionId: s.id, toolUseId: m.tool.toolUseId })
+          }
+        }
+      }
       // P2：result → 每轮指标（usage 单轮直用，duration_api_ms 累计做差）；api_retry 计数
       if (msg.type === 'result') {
         const metrics = computeTurnMetrics(msg, s.retriesSinceResult, s.prevApiMs)

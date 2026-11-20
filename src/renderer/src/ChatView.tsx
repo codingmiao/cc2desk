@@ -6,6 +6,7 @@ import type {
   PermissionRequest,
   SessionSettings,
   SessionStatus,
+  TodoItem,
   TurnMetrics
 } from '../../shared/types'
 import { Markdown } from './Markdown'
@@ -37,7 +38,8 @@ interface Props {
   host: HostKind
   // 权限卡片（内置模式）：当前会话挂起的权限请求；无 = 不显示。
   pendingPerm?: PermissionRequest
-  onPermRespond?: (toolUseID: string, behavior: 'allow' | 'deny', always: boolean) => void
+  // message：deny 时给 Claude 的拒绝理由（P2B④ 计划卡"继续讨论"用）。
+  onPermRespond?: (toolUseID: string, behavior: 'allow' | 'deny', always: boolean, message?: string) => void
   // P2：状态栏三切换器 + 上下文用量环（settings === null → 整条隐藏，如 WSL / 历史会话）
   settings: SessionSettings | null
   ctxUsage: ContextUsage | null
@@ -47,6 +49,10 @@ interface Props {
   // P2 Side Chat 入口：仅 Windows 内置 live 会话可用（WSL/TUI/历史 → enabled=false 不渲染按钮）
   sideChatEnabled?: boolean
   onOpenSideChat?: (mode: 'clean' | 'fork') => void
+  // P2B①：流式气泡（主循环流式增量累积；完整消息到达清空）。null = 无流式。
+  stream?: { text: string; thinking: string } | null
+  // P2B③：子代理运行日志（toolUseId → 累积文本 tail）。子代理卡展开时显示。
+  subagentLog?: Record<string, string>
 }
 
 const STATUS_TEXT: Record<SessionStatus, string> = {
@@ -163,13 +169,46 @@ const BUILTIN_COMMANDS: CommandItem[] = [
 ]
 
 // ---- P2：权限卡片（从主组件抽出，SideChat 抽屉复用）----
+// P2B④：ExitPlanMode 走"计划批准"升级渲染——标题"Claude 请求批准计划"，正文渲染计划全文
+// （= 紧邻的 assistant 消息，由调用方传入 planText），按钮 [批准并开始执行] / [继续讨论]。
 export function PermCard({
   pendingPerm,
-  onPermRespond
+  onPermRespond,
+  planText
 }: {
   pendingPerm: PermissionRequest
-  onPermRespond?: (toolUseID: string, behavior: 'allow' | 'deny', always: boolean) => void
+  onPermRespond?: (toolUseID: string, behavior: 'allow' | 'deny', always: boolean, message?: string) => void
+  planText?: string
 }): JSX.Element {
+  // 计划批准卡（ExitPlanMode）
+  if (pendingPerm.toolName === 'ExitPlanMode') {
+    return (
+      <div className="perm-card plan-approve">
+        <div className="perm-head">
+          <span className="perm-tool">📋 计划</span>
+          <span className="perm-title">Claude 请求批准计划</span>
+        </div>
+        {planText ? (
+          <div className="md plan-body perm-plan">
+            <Markdown text={planText} />
+          </div>
+        ) : (
+          <div className="perm-desc">批准后将按计划开始执行。</div>
+        )}
+        <div className="perm-actions">
+          <button className="perm-btn allow" onClick={() => onPermRespond?.(pendingPerm.toolUseID, 'allow', false)}>
+            批准并开始执行
+          </button>
+          <button
+            className="perm-btn deny"
+            onClick={() => onPermRespond?.(pendingPerm.toolUseID, 'deny', false, '用户想继续讨论计划')}
+          >
+            继续讨论
+          </button>
+        </div>
+      </div>
+    )
+  }
   return (
     <div className="perm-card">
       <div className="perm-head">
@@ -197,6 +236,63 @@ export function PermCard({
           拒绝
         </button>
       </div>
+    </div>
+  )
+}
+
+// ---- P2B④：Plan 面板（plan 模式下的计划区）----
+// 计划正文 = 最近一条有文本的 assistant 消息（plan 模式里 Claude 把计划写成普通 assistant
+// 消息，随后调 ExitPlanMode 请求批准）。状态纯由 messages + planMode 推导，无额外 state：
+//   制定中（plan 模式）→ 已批准·执行中（ExitPlanMode 成功且其后无 result）→ 已完成（其后有 result）。
+type PlanPhase = 'draft' | 'executing' | 'done'
+function planPhase(messages: ChatMessage[], planMode: boolean): PlanPhase | null {
+  if (planMode) return 'draft'
+  let exitIdx = -1
+  for (let i = messages.length - 1; i >= 0; i--) {
+    const m = messages[i]
+    if (m.kind === 'tool' && m.tool?.name === 'ExitPlanMode') {
+      exitIdx = i
+      break
+    }
+  }
+  if (exitIdx < 0) return null
+  if (messages[exitIdx].tool?.state !== 'ok') return 'draft' // 被拒 → 仍在讨论
+  for (let i = exitIdx + 1; i < messages.length; i++) {
+    if (messages[i].kind === 'result') return 'done'
+  }
+  return 'executing'
+}
+
+const PLAN_PHASE_TEXT: Record<PlanPhase, string> = {
+  draft: '制定中',
+  executing: '已批准 · 执行中',
+  done: '已完成'
+}
+
+export function PlanPanel({
+  messages,
+  planMode,
+  planText
+}: {
+  messages: ChatMessage[]
+  planMode: boolean
+  planText: string
+}): JSX.Element | null {
+  const phase = planPhase(messages, planMode)
+  if (!phase) return null
+  return (
+    <div className="plan-panel">
+      <div className="plan-head">
+        <span className="plan-title">📋 计划</span>
+        <span className={`plan-status ${phase}`}>{PLAN_PHASE_TEXT[phase]}</span>
+      </div>
+      {planText ? (
+        <div className="md plan-body">
+          <Markdown text={planText} />
+        </div>
+      ) : (
+        <div className="plan-hint">Claude 正在制定计划，完成后会请求批准。</div>
+      )}
     </div>
   )
 }
@@ -564,17 +660,28 @@ function StatusBar({
 // markdown 重新解析一遍（那是可视化输入卡顿的根因）。
 export const Message = memo(function Message({
   m,
-  onOpenFile
+  onOpenFile,
+  subagentLog,
+  latestTodoId
 }: {
   m: ChatMessage
   onOpenFile?: (p: string, l?: number) => void
+  subagentLog?: Record<string, string>
+  latestTodoId?: string | null
 }): JSX.Element | null {
   if (m.kind === 'result') {
     // P2：每轮指标角标（无 metrics 的旧消息回落纯"✓ 完成"；$cost 永久丢弃）
     return m.metrics ? <MetricsLine m={m.metrics} /> : <div className="result-line">✓ 完成</div>
   }
   if (m.kind === 'tool') {
-    return <ToolCard m={m} onOpenFile={onOpenFile} />
+    return (
+      <ToolCard
+        m={m}
+        onOpenFile={onOpenFile}
+        subagentLog={subagentLog}
+        latestTodo={m.id === latestTodoId}
+      />
+    )
   }
   const isUser = m.kind === 'user'
   return (
@@ -587,9 +694,18 @@ export const Message = memo(function Message({
           // 空白渲染成空格（"你好\n测试" 显示成 "你好 测试"）。用户输入本就不是 markdown。
           <div className="md user-text">{m.text ?? ''}</div>
         ) : (
-          <div className="md">
-            <Markdown text={m.text ?? ''} onOpenFile={onOpenFile} />
-          </div>
+          <>
+            {/* P2B①：思考块（折叠，默认收起；redacted 显示占位） */}
+            {m.thinking && (
+              <details className="think-block">
+                <summary>💭 思考</summary>
+                <div className="think-text">{m.thinking}</div>
+              </details>
+            )}
+            <div className="md">
+              <Markdown text={m.text ?? ''} onOpenFile={onOpenFile} />
+            </div>
+          </>
         )}
       </div>
     </div>
@@ -621,9 +737,28 @@ export function ChatView({
   onSetPermissionMode,
   onSetEffort,
   sideChatEnabled,
-  onOpenSideChat
+  onOpenSideChat,
+  stream,
+  subagentLog
 }: Props): JSX.Element {
   const taRef = useRef<HTMLTextAreaElement>(null)
+  // P2B②：最新一条 TodoWrite 的消息 id（该卡展开，历史折叠成一行）
+  const latestTodoId = useMemo(() => {
+    for (let i = messages.length - 1; i >= 0; i--) {
+      const m = messages[i]
+      if (m.kind === 'tool' && m.tool?.name === 'TodoWrite' && m.todoList) return m.id
+    }
+    return null
+  }, [messages])
+  // P2B④：计划正文 = 最近一条有文本的 assistant 消息（plan 模式里 Claude 把计划写成普通
+  // assistant 消息）。供 PlanPanel 与 ExitPlanMode 批准卡共用。
+  const planText = useMemo(() => {
+    for (let i = messages.length - 1; i >= 0; i--) {
+      const m = messages[i]
+      if (m.kind === 'assistant' && typeof m.text === 'string' && m.text.trim()) return m.text
+    }
+    return ''
+  }, [messages])
   const [caret, setCaret] = useState(0)
   const [projCmds, setProjCmds] = useState<string[]>([])
   const [dismissed, setDismissed] = useState(false)
@@ -960,6 +1095,12 @@ export function ChatView({
       <div className="chat-head">
         <span className="title">{title || '对话'}</span>
         <span className="status">{STATUS_TEXT[status]}</span>
+        {/* P2B④：plan 模式 → 计划入口（面板在下方，按钮仅作状态提示/锚点） */}
+        {settings?.permissionMode === 'plan' && (
+          <button className="chat-head-btn plan-entry" title="当前处于计划模式">
+            📋 计划
+          </button>
+        )}
         {sideChatEnabled && onOpenSideChat && (
           <>
             <button
@@ -980,7 +1121,9 @@ export function ChatView({
           ⚠ {errMsg}
         </div>
       )}
-      {pendingPerm && <PermCard pendingPerm={pendingPerm} onPermRespond={onPermRespond} />}
+      {/* P2B④：Plan 面板（plan 模式 / 刚批准执行中 / 已完成 时显示） */}
+      {settings && <PlanPanel messages={messages} planMode={settings.permissionMode === 'plan'} planText={planText} />}
+      {pendingPerm && <PermCard pendingPerm={pendingPerm} onPermRespond={onPermRespond} planText={planText} />}
       <div
         className="messages"
         onContextMenu={(e) => {
@@ -1004,8 +1147,35 @@ export function ChatView({
           </div>
         )}
         {messages.map((m) => (
-          <Message key={m.id} m={m} onOpenFile={onOpenFile} />
+          <Message
+            key={m.id}
+            m={m}
+            onOpenFile={onOpenFile}
+            subagentLog={subagentLog}
+            latestTodoId={latestTodoId}
+          />
         ))}
+        {/* P2B①：流式气泡（主循环流式增量；完整消息到达后 App 清空 stream → 此气泡消失） */}
+        {stream && (stream.text || stream.thinking) && (
+          <div className="msg assistant stream-bubble">
+            <div className="avatar">◆</div>
+            <div className="content">
+              <div className="who">Claude</div>
+              {stream.thinking && (
+                <details className="think-block" open>
+                  <summary>💭 思考中…</summary>
+                  <div className="think-text">{stream.thinking}</div>
+                </details>
+              )}
+              {stream.text && (
+                <div className="md">
+                  <Markdown text={stream.text} onOpenFile={onOpenFile} />
+                  <span className="stream-caret" />
+                </div>
+              )}
+            </div>
+          </div>
+        )}
         <div ref={bottomRef} />
       </div>
       {/* P2 状态栏：仅内置 live 会话（settings 非空）渲染；WSL/TUI/历史会话 App 传 null 整条隐藏 */}
