@@ -729,9 +729,16 @@ export function parseEvent(ev: any): ChatMessage[] {
       }
       if (Array.isArray(c)) {
         const out: ChatMessage[] = []
-        // 结构化输出（TodoWrite/Agent 等）在 user 消息顶层 tool_use_result，
-        // 挂到 tool_result 块上，merge 时并进配对的 tool_use 卡（structuredResult）。
-        const structured = (ev.message as { tool_use_result?: unknown }).tool_use_result
+        // 结构化输出（TodoWrite/Agent/Edit/Write 等）在 user 消息**顶层** tool_use_result
+        // （SDKUserMessage 的顶层字段，与 message 平级），挂到 tool_result 块上，merge 时并进
+        // 配对的 tool_use 卡（structuredResult）。三处兜底：
+        //   - live SDK 消息：ev.tool_use_result（顶层，snake_case）
+        //   - 历史 jsonl：ev.toolUseResult（顶层，camelCase —— CLI 落盘时转了驼峰）
+        //   - 个别路径可能塞进 message 内：ev.message.tool_use_result
+        const structured =
+          ev.tool_use_result ??
+          ev.toolUseResult ??
+          (ev.message as { tool_use_result?: unknown } | undefined)?.tool_use_result
         for (const b of c) {
           if (b?.type === 'tool_result') {
             out.push({

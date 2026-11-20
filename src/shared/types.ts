@@ -53,6 +53,25 @@ export interface TodoItem {
   activeForm?: string
 }
 
+// P2C diff 卡：structuredPatch 的渲染投影（renderer 从 tool.structuredResult 投影，
+// 避免依赖 SDK 字段拼写；live/历史同构）。
+export interface DiffHunk {
+  oldStart: number
+  oldLines: number
+  newStart: number
+  newLines: number
+  // 统一 diff 行：' ' 上下文 / '-' 删除 / '+' 新增（首字符是标记，其余是行内容）
+  lines: string[]
+}
+export interface DiffInfo {
+  kind: 'edit' | 'write-create' | 'write-update'
+  filePath: string
+  hunks: DiffHunk[]
+  additions: number // '+' 行数（自算，不依赖 gitDiff）
+  deletions: number // '-' 行数
+  fullNewText?: string // Write 的 content / Edit 的 newString（"查看全文"用，>256KB 丢弃）
+}
+
 export interface ChatMessage {
   id: string
   kind: MsgKind

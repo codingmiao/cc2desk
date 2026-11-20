@@ -1,4 +1,4 @@
-import { memo, useEffect, useMemo, useRef, useState } from 'react'
+import { memo, useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import type {
   ChatMessage,
   ContextUsage,
@@ -11,6 +11,7 @@ import type {
 } from '../../shared/types'
 import { Markdown } from './Markdown'
 import { ToolCard } from './ToolCard'
+import { ReviewCtx, ReviewPanel, buildReviewMessage, type ReviewItem } from './review'
 import { CommandMenu, type CommandItem } from './CommandMenu'
 import { FileMenu } from './FileMenu'
 import { detectTrigger } from './trigger'
@@ -24,7 +25,7 @@ interface Props {
   errMsg: string
   input: string
   setInput: (s: string) => void
-  onSend: () => void
+  onSend: (override?: string) => void
   onStop: () => void
   onOpenFile?: (path: string, line?: number) => void
   bottomRef: React.RefObject<HTMLDivElement>
@@ -180,6 +181,9 @@ export function PermCard({
   onPermRespond?: (toolUseID: string, behavior: 'allow' | 'deny', always: boolean, message?: string) => void
   planText?: string
 }): JSX.Element {
+  // P2C §3.3：拒绝并附言（改动前拦截评论）—— 展开一个意见输入框，deny 时把意见作为 message 回传
+  const [showDenyMsg, setShowDenyMsg] = useState(false)
+  const [denyMsg, setDenyMsg] = useState('')
   // 计划批准卡（ExitPlanMode）
   if (pendingPerm.toolName === 'ExitPlanMode') {
     return (
@@ -235,7 +239,33 @@ export function PermCard({
         <button className="perm-btn deny" onClick={() => onPermRespond?.(pendingPerm.toolUseID, 'deny', false)}>
           拒绝
         </button>
+        <button
+          className="perm-btn deny-msg"
+          onClick={() => setShowDenyMsg((s) => !s)}
+          title="拒绝并把你的意见作为拒绝理由回传给 Claude（改动前拦截评论）"
+        >
+          拒绝并附言
+        </button>
       </div>
+      {showDenyMsg && (
+        <div className="perm-deny-msg">
+          <input
+            className="perm-deny-input"
+            placeholder="告诉 Claude 为什么拒绝 / 希望怎么改…"
+            value={denyMsg}
+            onChange={(e) => setDenyMsg(e.target.value)}
+            onKeyDown={(e) => {
+              if (e.key === 'Enter') onPermRespond?.(pendingPerm.toolUseID, 'deny', false, denyMsg.trim() || undefined)
+            }}
+          />
+          <button
+            className="perm-btn deny"
+            onClick={() => onPermRespond?.(pendingPerm.toolUseID, 'deny', false, denyMsg.trim() || undefined)}
+          >
+            发送拒绝
+          </button>
+        </div>
+      )}
     </div>
   )
 }
@@ -759,6 +789,30 @@ export function ChatView({
     }
     return ''
   }, [messages])
+  // P2C：行评论回传 —— 审阅清单（点 diff 行号加入；回传组装成一条 user 消息走现有发送通道）。
+  // 切会话清空（避免上个会话的清单串到新会话）。
+  const [reviewItems, setReviewItems] = useState<ReviewItem[]>([])
+  useEffect(() => {
+    setReviewItems([])
+  }, [cwd])
+  const reviewAdd = useCallback((file: string, line: number, content: string) => {
+    setReviewItems((prev) => [...prev, { file, line, content, comment: '' }])
+  }, [])
+  const reviewRemove = useCallback((i: number) => {
+    setReviewItems((prev) => prev.filter((_, idx) => idx !== i))
+  }, [])
+  const reviewComment = useCallback((i: number, comment: string) => {
+    setReviewItems((prev) => prev.map((it, idx) => (idx === i ? { ...it, comment } : it)))
+  }, [])
+  const reviewSend = useCallback(() => {
+    if (reviewItems.length === 0) return
+    const text = buildReviewMessage(reviewItems)
+    // 直接带文本发送：不能 setInput 后调无参 onSend()（send 读 input 闭包，setInput 未提交会读到空）。
+    onSend(text)
+    setReviewItems([])
+  }, [reviewItems, onSend])
+  const reviewDiscard = useCallback(() => setReviewItems([]), [])
+  const reviewCtx = useMemo(() => ({ add: reviewAdd }), [reviewAdd])
   const [caret, setCaret] = useState(0)
   const [projCmds, setProjCmds] = useState<string[]>([])
   const [dismissed, setDismissed] = useState(false)
@@ -1124,6 +1178,7 @@ export function ChatView({
       {/* P2B④：Plan 面板（plan 模式 / 刚批准执行中 / 已完成 时显示） */}
       {settings && <PlanPanel messages={messages} planMode={settings.permissionMode === 'plan'} planText={planText} />}
       {pendingPerm && <PermCard pendingPerm={pendingPerm} onPermRespond={onPermRespond} planText={planText} />}
+      <ReviewCtx.Provider value={reviewCtx}>
       <div
         className="messages"
         onContextMenu={(e) => {
@@ -1178,6 +1233,18 @@ export function ChatView({
         )}
         <div ref={bottomRef} />
       </div>
+      </ReviewCtx.Provider>
+      {/* P2C：行评论回传浮层（点 diff 行号加入清单；回传组装成一条 user 消息走现有发送通道） */}
+      {reviewItems.length > 0 && (
+        <ReviewPanel
+          items={reviewItems}
+          onRemove={reviewRemove}
+          onComment={reviewComment}
+          onSend={reviewSend}
+          onDiscard={reviewDiscard}
+          disabled={busy}
+        />
+      )}
       {/* P2 状态栏：仅内置 live 会话（settings 非空）渲染；WSL/TUI/历史会话 App 传 null 整条隐藏 */}
       {settings && (
         <StatusBar

@@ -2,9 +2,11 @@
 // 抄 DESIGN-UI.md §3 / harness 的 ToolRow.tsx + GenericToolCard.tsx。
 // P2B：TodoWrite → 任务清单卡；Agent/Task → 子代理卡（运行日志 + 完成报告）。
 import { useEffect, useState } from 'react'
-import type { ChatMessage, ToolInfo, ToolState, TodoItem } from '../../shared/types'
+import type { ChatMessage, DiffInfo, ToolInfo, ToolState, TodoItem } from '../../shared/types'
 import { resultText } from './merge'
 import { Markdown } from './Markdown'
+import { projectDiff } from './diff'
+import { useReview } from './review'
 
 interface Props {
   m: ChatMessage
@@ -353,6 +355,185 @@ function SubagentCard({ m, subagentLog }: { m: ChatMessage; subagentLog?: Record
   )
 }
 
+// ---- P2C：diff 卡（Edit / Write 升级）----
+// 折叠态：✎ path + +n −n 徽章（Write 新文件 ＋ 新建 · N 行）。
+// 展开态：hunks 自绘（等宽 + 双列行号 + 红绿行）；行号可点 → 加入审阅清单（行评论回传）。
+// 无 patch（原文过大/diff 超时/无变化）→ 退化：Edit 显示 old→new 文本块，Write 显示 content 摘要。
+const HUNK_LINE_CAP = 300 // 单 hunk 超过此行数默认收起，防卡顿
+
+function DiffCard({ m, onOpenFile }: { m: ChatMessage; onOpenFile?: (p: string, l?: number) => void }): JSX.Element {
+  const [open, setOpen] = useState(false)
+  const [expanded, setExpanded] = useState(false) // 大 diff 是否展开全部 hunk
+  const t = m.tool!
+  const state: ToolState = t.state ?? 'running'
+  const diff = projectDiff(t)
+  const review = useReview()
+  const running = state === 'running'
+  const fp = (diff?.filePath ?? (t.input as { file_path?: string })?.file_path ?? '')
+
+  // 退化路径：无 diff（运行中 / 无 patch）
+  if (!diff) {
+    return (
+      <div className={`toolcard diff-card ${state}`}>
+        <div className="tc-head" onClick={() => setOpen((o) => !o)}>
+          <span className="tc-caret">{open ? '▾' : '▸'}</span>
+          <span className="tc-icon">✎</span>
+          <span className="tc-name">{t.name}</span>
+          <span className={`tc-summary ${running ? 'shimmer' : ''}`}>
+            {fp ? (
+              <a
+                className="tc-filelink"
+                title={fp}
+                onClick={(e) => {
+                  e.stopPropagation()
+                  onOpenFile?.(fp)
+                }}
+              >
+                {fp}
+              </a>
+            ) : (
+              '…'
+            )}
+          </span>
+          <StatusBadge state={state} />
+        </div>
+        {open && <ToolBody t={t} onOpenFile={onOpenFile} />}
+      </div>
+    )
+  }
+
+  const isCreate = diff.kind === 'write-create'
+  const totalLines = diff.hunks.reduce((n, h) => n + h.lines.length, 0)
+  const big = totalLines > HUNK_LINE_CAP
+  const shownHunks = big && !expanded ? diff.hunks.slice(0, 1) : diff.hunks
+
+  return (
+    <div className={`toolcard diff-card ${state}`}>
+      <div className="tc-head" onClick={() => setOpen((o) => !o)}>
+        <span className="tc-caret">{open ? '▾' : '▸'}</span>
+        <span className="tc-icon">{isCreate ? '＋' : '✎'}</span>
+        <span className="tc-name">{t.name}</span>
+        <span className={`tc-summary ${running ? 'shimmer' : ''}`}>
+          {fp ? (
+            <a
+              className="tc-filelink"
+              title={fp}
+              onClick={(e) => {
+                e.stopPropagation()
+                onOpenFile?.(fp)
+              }}
+            >
+              {isCreate ? `新建 ${fp}` : fp}
+            </a>
+          ) : (
+            '…'
+          )}
+        </span>
+        {isCreate ? (
+          <span className="tc-diff">
+            <span className="add">＋ {diff.additions} 行</span>
+          </span>
+        ) : (
+          <span className="tc-diff">
+            <span className="add">+{diff.additions}</span>
+            <span className="del">−{diff.deletions}</span>
+          </span>
+        )}
+        <StatusBadge state={state} />
+      </div>
+      {open && (
+        <div className="tc-body">
+          {diff.hunks.length === 0 ? (
+            // 无 patch：退化显示（Edit 的 old→new / Write 的 content 摘要）
+            <div className="tc-section">
+              <div className="tc-label">无差异（原文过大或无变化）</div>
+              {t.name === 'Edit' && (
+                <div className="diff">
+                  <div className="diff-del">
+                    <pre>{(t.input as { old_string?: string })?.old_string ?? ''}</pre>
+                  </div>
+                  <div className="diff-add">
+                    <pre>{(t.input as { new_string?: string })?.new_string ?? ''}</pre>
+                  </div>
+                </div>
+              )}
+              {t.name === 'Write' && diff.fullNewText && <pre className="tc-term">{diff.fullNewText}</pre>}
+            </div>
+          ) : (
+            <>
+              {shownHunks.map((h, hi) => (
+                <DiffHunkView key={hi} h={h} file={fp} review={review} />
+              ))}
+              {big && !expanded && (
+                <button className="diff-expand" onClick={() => setExpanded(true)}>
+                  展开全部 {diff.hunks.length} 个 hunk（共 {totalLines} 行）
+                </button>
+              )}
+            </>
+          )}
+        </div>
+      )}
+    </div>
+  )
+}
+
+// 单个 hunk：双列行号（旧/新）+ 红绿行。行号可点（新侧行号）→ 加入审阅清单。
+function DiffHunkView({
+  h,
+  file,
+  review
+}: {
+  h: DiffInfo['hunks'][number]
+  file: string
+  review: { add: (file: string, line: number, content: string) => void } | null
+}): JSX.Element {
+  let oldNo = h.oldStart
+  let newNo = h.newStart
+  const rows: { old: number | null; nw: number | null; type: ' ' | '+' | '-'; text: string }[] = []
+  for (const ln of h.lines) {
+    const type = ln[0] as ' ' | '+' | '-'
+    const text = ln.slice(1)
+    if (type === '-') {
+      rows.push({ old: oldNo, nw: null, type, text })
+      oldNo++
+    } else if (type === '+') {
+      rows.push({ old: null, nw: newNo, type, text })
+      newNo++
+    } else {
+      rows.push({ old: oldNo, nw: newNo, type, text })
+      oldNo++
+      newNo++
+    }
+  }
+  return (
+    <div className="diff-hunk">
+      <div className="diff-hunk-head">
+        旧 {h.oldStart}–{h.oldStart + h.oldLines - 1} · 新 {h.newStart}–{h.newStart + h.newLines - 1}
+      </div>
+      <div className="diff-rows">
+        {rows.map((r, i) => (
+          <div key={i} className={`diff-row ${r.type === ' ' ? 'ctx' : r.type}`}>
+            <span className="diff-no old">{r.old ?? ''}</span>
+            <span className="diff-no new">{r.nw ?? ''}</span>
+            <span className="diff-sign">{r.type === ' ' ? ' ' : r.type}</span>
+            <span className="diff-text">{r.text}</span>
+            {/* 行评论：新侧行号可点（删除行无新侧行号，不可评论） */}
+            {r.nw != null && review && (
+              <button
+                className="diff-comment"
+                title={`在第 ${r.nw} 行加评论`}
+                onClick={() => review.add(file, r.nw!, r.text.slice(0, 80))}
+              >
+                💬
+              </button>
+            )}
+          </div>
+        ))}
+      </div>
+    </div>
+  )
+}
+
 export function ToolCard({ m, onOpenFile, subagentLog, latestTodo }: Props): JSX.Element {
   const [open, setOpen] = useState(false)
   const t = m.tool!
@@ -367,6 +548,10 @@ export function ToolCard({ m, onOpenFile, subagentLog, latestTodo }: Props): JSX
   }
   if (t.name === 'Agent' || t.name === 'Task') {
     return <SubagentCard m={m} subagentLog={subagentLog} />
+  }
+  // P2C：Edit / Write → diff 卡（自绘红绿 diff + 行评论回传）
+  if (t.name === 'Edit' || t.name === 'Write') {
+    return <DiffCard m={m} onOpenFile={onOpenFile} />
   }
 
   return (

@@ -1045,8 +1045,10 @@ export default function App(): JSX.Element {
   )
 
   // 发送消息：进程活着就 send；不活着就 startSession（带第一条消息，新建或 resume 统一走这条）
-  const send = useCallback(async () => {
-    const text = input.trim()
+  const send = useCallback(async (override?: string) => {
+    // override：行评论回传等"程序化发送"直接带文本。不能 setInput 后再调无参 send()——
+    // send 读的是 input 闭包，setInput 尚未提交，会读到空而发不出去（文本卡在输入框）。
+    const text = (override ?? input).trim()
     const sel = selectionRef.current
     if (!text || !sel) return
     // SSH 暂不支持驱动（WSL 已支持）
