@@ -602,20 +602,20 @@ const [pendingPerms, setPendingPerms] = useState<Record<string, PermissionReques
 
 ## 6. P3 概要表（落点 + 依托，实施时逐个再细化）
 
-| 功能 | 落点 | 依托 |
-|---|---|---|
-| 轨迹视图 | 新 renderer 视图（ChatView 顶部 tab 切换）：时间线 + 每工具调用 payload/结果/耗时 | jsonl 真相源（独家红利，零新增 IPC——历史读回已有） |
-| Side Chat | index.ts +`session:fork`；renderer 侧边小窗 | `Query.forkSession()` |
-| diff 行评论回传 | FileViewer 加 Monaco diff 模式；评论拼成 user 消息 `pump.push` | Monaco + 现有输入泵 |
-| 后台任务面板 | 新 settings 级面板 | `backgroundTasks()` / `stopTask()` |
-| 定时任务 | 新 main 模块 scheduler.ts + headless query（不占 LiveSession） | 自建（node 调度 + SDK） |
-| MCP/skills 面板 | 设置弹窗新页 | `setMcpServers()` + `.claude/skills` 扫描 |
-| 会话摘要面板 | ChatView 顶部抽屉：Plan 消息 + 引用文件清单 + Edit/Write 产出物 | jsonl 渲染层 |
-| 变更摘要卡 | result 前聚合本轮 Edit/Write（+n −m，点开 diff） | jsonl 渲染层 |
-| HTML 预览 | FileViewer 加 webview 分支 | Electron webview |
-| worktree 隔离 | NewSessionModal 选项 + git 封装 | 自建 |
-| agents / budget / effort / supportedCommands | 会话设置弹窗扩展（启动参数类） | SDK options |
-| "总是允许"跨重启持久化 | 写用户 settings 的 permissions.allow（带确认） | 自建（谨慎） |
+| 功能 | 落点 | 依托 | 状态 |
+|---|---|---|---|
+| 轨迹视图 | 新 renderer 视图（ChatView 顶部 tab 切换）：时间线 + 每工具调用 payload/结果/耗时 | jsonl 真相源（独家红利，零新增 IPC——历史读回已有） | ⬜ |
+| Side Chat | index.ts +`session:fork`；renderer 侧边小窗 | `Query.forkSession()` | ✅ P2B |
+| diff 行评论回传 | FileViewer 加 Monaco diff 模式；评论拼成 user 消息 `pump.push` | Monaco + 现有输入泵 | ✅ P2C |
+| 后台任务面板 | 新 settings 级面板 | `backgroundTasks()` / `stopTask()` | ⬜ |
+| 定时任务 | 新 main 模块 scheduler.ts + headless query（不占 LiveSession） | 自建（node 调度 + SDK） | ⬜ |
+| MCP/skills 面板 | 设置弹窗新页 | `setMcpServers()` + `.claude/skills` 扫描 | ⬜ |
+| 会话摘要面板 | ChatView 顶部抽屉：引用文件清单（Read）+ Edit/Write 产出物 | jsonl 渲染层 | ✅ P3-2 |
+| 变更摘要卡 | result 前聚合本轮 Edit/Write（+n −m，点开 diff） | jsonl 渲染层 | ✅ P3-1 |
+| HTML 预览 | FileViewer 加 webview 分支 | Electron webview | ⬜ |
+| worktree 隔离 | NewSessionModal 选项 + git 封装 | 自建 | ⬜ |
+| agents / budget / effort / supportedCommands | 会话设置弹窗扩展（启动参数类） | SDK options | ⬜ |
+| "总是允许"跨重启持久化 | 写用户 settings 的 permissions.allow（带确认） | 自建（谨慎） | ⬜ |
 
 ---
 
@@ -711,6 +711,18 @@ const [pendingPerms, setPendingPerms] = useState<Record<string, PermissionReques
 - [x] H1〔静〕`npm run typecheck` 全绿；grep 无调试残留（2026-11-19：`npm run typecheck` 绿；renderer 无 console.log/debugger/TODO；main 仅 `[cc2desk]` 前缀的常规运行日志（状态机/钩子/错误），非调试残留；探针脚本已删）
 - [ ] H2〔运〕B~G 的〔运〕要点全量复跑一遍（终验）（**待用户 GUI 确认**：引擎层〔运〕要点已用真实 claude.ts 探针验证（B4-B10/E2/E3/E5/D1）；GUI 层〔运〕要点（E4 蓝点+通知、F4/F5、F7/F8/F9、G1/G2）需用户在 `npm run dev` 里逐项确认）
 - [ ] H3〔静〕（用户说编译时才做）`npm run build` + 打包产物验证 SDK bundled CLI 定位；异常接 `pathToClaudeCodeExecutable` 回落（**待用户指示编译**）
+
+### P3-1. 变更摘要卡（§6 变更摘要卡）
+
+- [x] P3-1a〔静〕`aggregateRoundChanges(tools)`：Edit+Write 多文件聚合 / 同文件去重（保留最后一次，非累计）/ 无 Edit/Write → null / Write-create（空 patch）从 content 行数算 +N（2026-11-21 SSR `phase0/test-p3-roundchange.tsx` 13/13：聚合逻辑 4 组 + Message 渲染 result+roundChange 出卡 / 无则不出）
+- [x] P3-1b〔运〕新会话发"建 a.txt(3行)+b.txt(2行)"→ result 消息上方出"📝 本轮变更 · 2 个文件 · +7 −0"卡，展开列出 a.txt/b.txt（2026-11-21 live `_pw/verify-p3-roundchange.cjs` 6/6）
+- [x] P3-1c〔静〕`npm run typecheck` 绿（2026-11-21）
+
+### P3-2. 会话摘要面板（§6 会话摘要面板）
+
+- [x] P3-2a〔静〕`aggregateSessionSummary(tools)`：产出=Edit/Write（按文件去重保留最后一次）/ 引用=Read（按首次出现顺序去重）/ 两者皆空 → null / Write-create 从 content 算 +N（2026-11-21 SSR `phase0/test-p3-sessionsummary.tsx` 21/21：聚合 5 组 + SessionSummaryPanel 渲染 open 展开两节 / 折叠 / 仅引用不显示总数）
+- [x] P3-2b〔运〕新会话预建 src.txt，发"读 src.txt 并建 a.txt(3行)"→ 本轮跑完后 chat-head 出"📁 摘要"按钮，点它展开顶部抽屉：标题"会话摘要" + "产出（Edit / Write）"节含 a.txt + "引用（Read）"节含 src.txt + "1 个产出·1 个引用" + 总 +N −0（2026-11-21 live `_pw/verify-p3-sessionsummary.cjs` 11/11）
+- [x] P3-2c〔静〕`npm run typecheck` 绿（2026-11-21）
 
 > P2/P3 开工前，按同格式在本文档追加对应组的验收要点，再按本工作流执行。
 

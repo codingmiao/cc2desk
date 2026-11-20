@@ -1671,6 +1671,125 @@ body {
   color: var(--c2d-err);
 }
 
+/* P3 会话摘要面板（顶部抽屉，受控展开） */
+.session-summary {
+  max-width: 860px;
+  margin: 6px 0 2px;
+  border: 1px solid var(--c2d-border);
+  border-radius: var(--c2d-radius-sm);
+  background: var(--c2d-bg-panel);
+  overflow: hidden;
+}
+.ss-head {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  padding: 6px 10px;
+  cursor: pointer;
+  font-size: 12px;
+  user-select: none;
+}
+.ss-head:hover {
+  background: var(--c2d-bg-hover);
+}
+.ss-caret {
+  color: var(--c2d-text-faint);
+  width: 10px;
+  flex-shrink: 0;
+}
+.ss-icon {
+  flex-shrink: 0;
+}
+.ss-title {
+  color: var(--c2d-text);
+  font-weight: 600;
+}
+.ss-count {
+  color: var(--c2d-text-dim);
+  display: flex;
+  align-items: center;
+  gap: 6px;
+}
+.ss-sep {
+  color: var(--c2d-text-faint);
+}
+.ss-total {
+  margin-left: auto;
+  display: flex;
+  gap: 8px;
+  font-family: var(--c2d-font-mono);
+  font-size: 11px;
+}
+.ss-total .add {
+  color: var(--c2d-ok);
+}
+.ss-total .del {
+  color: var(--c2d-err);
+}
+.ss-body {
+  border-top: 1px solid var(--c2d-border);
+  padding: 4px 0;
+  max-height: 260px;
+  overflow-y: auto;
+}
+.ss-section {
+  padding: 2px 0;
+}
+.ss-section + .ss-section {
+  border-top: 1px solid var(--c2d-border);
+  margin-top: 4px;
+  padding-top: 6px;
+}
+.ss-sec-title {
+  padding: 2px 10px;
+  font-size: 11px;
+  color: var(--c2d-text-faint);
+  text-transform: uppercase;
+  letter-spacing: 0.04em;
+}
+.ss-file {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  padding: 3px 10px;
+  font-size: 12px;
+}
+.ss-file:hover {
+  background: var(--c2d-bg-hover);
+}
+.ss-filelink {
+  color: var(--c2d-text);
+  font-family: var(--c2d-font-mono);
+  text-decoration: none;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  flex: 1;
+  min-width: 0;
+}
+.ss-filelink:hover {
+  color: var(--c2d-accent);
+  text-decoration: underline;
+}
+.ss-file-diff {
+  display: flex;
+  gap: 6px;
+  font-family: var(--c2d-font-mono);
+  font-size: 11px;
+  flex-shrink: 0;
+}
+.ss-file-diff .add {
+  color: var(--c2d-ok);
+}
+.ss-file-diff .del {
+  color: var(--c2d-err);
+}
+/* chat-head 的"摘要"入口按钮：展开态高亮 */
+.chat-head-btn.summary-entry.open {
+  color: var(--c2d-accent);
+  background: var(--c2d-bg-hover);
+}
+
 /* 输入框 */
 .composer {
   border-top: 1px solid var(--c2d-border);

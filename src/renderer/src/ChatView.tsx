@@ -7,13 +7,14 @@ import type {
   RoundChange,
   SessionSettings,
   SessionStatus,
+  SessionSummary,
   TodoItem,
   ToolInfo,
   TurnMetrics
 } from '../../shared/types'
 import { Markdown } from './Markdown'
 import { ToolCard } from './ToolCard'
-import { aggregateRoundChanges } from './diff'
+import { aggregateRoundChanges, aggregateSessionSummary } from './diff'
 import { ReviewCtx, ReviewPanel, buildReviewMessage, type ReviewItem } from './review'
 import { CommandMenu, type CommandItem } from './CommandMenu'
 import { FileMenu } from './FileMenu'
@@ -167,6 +168,91 @@ function RoundChangeCard({ rc, onOpenFile }: { rc: RoundChange; onOpenFile?: (p:
               </span>
             </div>
           ))}
+        </div>
+      )}
+    </div>
+  )
+}
+
+// P3 会话摘要面板：整个会话的文件操作聚合（顶部抽屉，受控展开/收起）。
+// 产出物 = Edit/Write（按文件去重，保留最后一次）；引用 = Read（按首次出现顺序去重）。
+// 数据由调用方 useMemo 算好传入（aggregateSessionSummary），无 → 不渲染。
+// open/onToggle 受控：chat-head 的"摘要"按钮与面板头都能切换。
+export function SessionSummaryPanel({
+  summary,
+  open,
+  onToggle,
+  onOpenFile
+}: {
+  summary: SessionSummary
+  open: boolean
+  onToggle: () => void
+  onOpenFile?: (p: string, l?: number) => void
+}): JSX.Element {
+  const nOut = summary.outputs.length
+  const nIn = summary.inputs.length
+  return (
+    <div className="session-summary">
+      <div className="ss-head" onClick={onToggle}>
+        <span className="ss-caret">{open ? '▾' : '▸'}</span>
+        <span className="ss-icon">📁</span>
+        <span className="ss-title">会话摘要</span>
+        <span className="ss-count">
+          {nOut > 0 && <span className="ss-out">{nOut} 个产出</span>}
+          {nOut > 0 && nIn > 0 && <span className="ss-sep">·</span>}
+          {nIn > 0 && <span className="ss-in">{nIn} 个引用</span>}
+        </span>
+        {nOut > 0 && (
+          <span className="ss-total">
+            <span className="add">+{summary.totalAdd}</span>
+            <span className="del">−{summary.totalDel}</span>
+          </span>
+        )}
+      </div>
+      {open && (
+        <div className="ss-body">
+          {nOut > 0 && (
+            <div className="ss-section">
+              <div className="ss-sec-title">产出（Edit / Write）</div>
+              {summary.outputs.map((f) => (
+                <div className="ss-file" key={f.filePath}>
+                  <a
+                    className="ss-filelink"
+                    title={f.filePath}
+                    onClick={(e) => {
+                      e.stopPropagation()
+                      onOpenFile?.(f.filePath)
+                    }}
+                  >
+                    {f.filePath}
+                  </a>
+                  <span className="ss-file-diff">
+                    <span className="add">+{f.additions}</span>
+                    <span className="del">−{f.deletions}</span>
+                  </span>
+                </div>
+              ))}
+            </div>
+          )}
+          {nIn > 0 && (
+            <div className="ss-section">
+              <div className="ss-sec-title">引用（Read）</div>
+              {summary.inputs.map((p) => (
+                <div className="ss-file" key={p}>
+                  <a
+                    className="ss-filelink"
+                    title={p}
+                    onClick={(e) => {
+                      e.stopPropagation()
+                      onOpenFile?.(p)
+                    }}
+                  >
+                    {p}
+                  </a>
+                </div>
+              ))}
+            </div>
+          )}
         </div>
       )}
     </div>
@@ -869,6 +955,21 @@ export function ChatView({
     }
     return map
   }, [messages])
+  // P3 会话摘要面板：整个会话的文件操作聚合（会话级，非单轮）。
+  // 产出物 = Edit/Write（按文件去重），引用 = Read（按首次出现顺序去重）。
+  // 无 Edit/Write/Read → null（面板不渲染）。
+  const sessionSummary = useMemo(() => {
+    const tools: ToolInfo[] = []
+    for (const m of messages) {
+      if (m.kind === 'tool' && m.tool) tools.push(m.tool)
+    }
+    return aggregateSessionSummary(tools)
+  }, [messages])
+  // 会话摘要面板展开态（点 chat-head 按钮切换；切会话重置收起）
+  const [summaryOpen, setSummaryOpen] = useState(false)
+  useEffect(() => {
+    setSummaryOpen(false)
+  }, [cwd])
   // P2C：行评论回传 —— 审阅清单（点 diff 行号加入；回传组装成一条 user 消息走现有发送通道）。
   // 切会话清空（避免上个会话的清单串到新会话）。
   const [reviewItems, setReviewItems] = useState<ReviewItem[]>([])
@@ -1229,6 +1330,16 @@ export function ChatView({
       <div className="chat-head">
         <span className="title">{title || '对话'}</span>
         <span className="status">{STATUS_TEXT[status]}</span>
+        {/* P3 会话摘要：有文件操作（Edit/Write/Read）时显示入口，点它展开/收起顶部抽屉 */}
+        {sessionSummary && (
+          <button
+            className={`chat-head-btn summary-entry${summaryOpen ? ' open' : ''}`}
+            onClick={() => setSummaryOpen((o) => !o)}
+            title="本会话的文件操作摘要（产出 + 引用）"
+          >
+            📁 摘要
+          </button>
+        )}
         {/* P2B④：plan 模式 → 计划入口（面板在下方，按钮仅作状态提示/锚点） */}
         {settings?.permissionMode === 'plan' && (
           <button className="chat-head-btn plan-entry" title="当前处于计划模式">
@@ -1254,6 +1365,15 @@ export function ChatView({
         <div className="error-banner" title={errMsg}>
           ⚠ {errMsg}
         </div>
+      )}
+      {/* P3 会话摘要面板（顶部抽屉，受控展开；有文件操作时显示） */}
+      {sessionSummary && summaryOpen && (
+        <SessionSummaryPanel
+          summary={sessionSummary}
+          open={summaryOpen}
+          onToggle={() => setSummaryOpen((o) => !o)}
+          onOpenFile={onOpenFile}
+        />
       )}
       {/* P2B④：Plan 面板（plan 模式 / 刚批准执行中 / 已完成 时显示） */}
       {settings && <PlanPanel messages={messages} planMode={settings.permissionMode === 'plan'} planText={planText} />}

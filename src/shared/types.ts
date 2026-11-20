@@ -80,6 +80,16 @@ export interface RoundChange {
   totalDel: number
 }
 
+// P3 会话摘要面板：整个会话的文件操作聚合（会话级，非单轮）。
+// 产出物 = Edit/Write（按文件去重，保留最后一次），引用 = Read（按首次出现顺序去重）。
+// 渲染层从全部 tool 消息算出（见 diff.ts aggregateSessionSummary）。
+export interface SessionSummary {
+  outputs: { filePath: string; additions: number; deletions: number }[]
+  inputs: string[]
+  totalAdd: number
+  totalDel: number
+}
+
 export interface ChatMessage {
   id: string
   kind: MsgKind

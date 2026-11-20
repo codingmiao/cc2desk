@@ -1,7 +1,7 @@
 // P2C diff 卡：把 tool.structuredResult（Edit/Write 的结构化输出）投影成 DiffInfo。
 // 数据源是 SDK 的 structuredPatch（带新旧行号的统一 diff 行），无需自己 diff 文件。
 // live 与历史同构（structuredResult 由 parseEvent 透传，见 storage.ts）。
-import type { DiffHunk, DiffInfo, RoundChange, ToolInfo } from '../../shared/types'
+import type { DiffHunk, DiffInfo, RoundChange, SessionSummary, ToolInfo } from '../../shared/types'
 
 // "查看全文" 的全文上限：超过就丢弃（防超大文件撑爆视图）
 const MAX_FULL_TEXT = 256 * 1024
@@ -83,6 +83,45 @@ export function aggregateRoundChanges(tools: ToolInfo[]): RoundChange | null {
   if (byFile.size === 0) return null
   return {
     files: [...byFile.entries()].map(([filePath, diff]) => ({ filePath, additions: diff.additions, deletions: diff.deletions, diff })),
+    totalAdd,
+    totalDel
+  }
+}
+
+// P3 会话摘要面板：整个会话的文件操作聚合（会话级，非单轮）。
+// 产出物 = Edit/Write（按文件去重，保留最后一次改动，同 aggregateRoundChanges 的去重语义）；
+// 引用 = Read（按首次出现顺序去重）。两者皆空 → 返回 null（面板不渲染）。
+// 入参是"整个会话"的 tool 消息（live 与历史同构，都从 ChatMessage.tool 取）。
+export function aggregateSessionSummary(tools: ToolInfo[]): SessionSummary | null {
+  const byFile = new Map<string, DiffInfo>()
+  let totalAdd = 0
+  let totalDel = 0
+  const inputs: string[] = []
+  const seenInput = new Set<string>()
+  for (const t of tools) {
+    if (t.name === 'Edit' || t.name === 'Write') {
+      const d = projectDiff(t)
+      if (!d) continue
+      const prev = byFile.get(d.filePath)
+      if (prev) {
+        totalAdd -= prev.additions
+        totalDel -= prev.deletions
+      }
+      byFile.set(d.filePath, d)
+      totalAdd += d.additions
+      totalDel += d.deletions
+    } else if (t.name === 'Read') {
+      const p = (t.input as { file_path?: string } | undefined)?.file_path
+      if (typeof p === 'string' && p && !seenInput.has(p)) {
+        seenInput.add(p)
+        inputs.push(p)
+      }
+    }
+  }
+  if (byFile.size === 0 && inputs.length === 0) return null
+  return {
+    outputs: [...byFile.entries()].map(([filePath, diff]) => ({ filePath, additions: diff.additions, deletions: diff.deletions })),
+    inputs,
     totalAdd,
     totalDel
   }
