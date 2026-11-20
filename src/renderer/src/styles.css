@@ -1580,6 +1580,97 @@ body {
   max-width: 860px;
 }
 
+/* P3 变更摘要卡：一轮 Edit/Write 的聚合（折叠一行，展开列文件） */
+.round-change {
+  max-width: 860px;
+  margin: 6px 0 2px;
+  border: 1px solid var(--c2d-border);
+  border-radius: var(--c2d-radius-sm);
+  background: var(--c2d-bg-panel);
+  overflow: hidden;
+}
+.rc-head {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  padding: 6px 10px;
+  cursor: pointer;
+  font-size: 12px;
+  user-select: none;
+}
+.rc-head:hover {
+  background: var(--c2d-bg-hover);
+}
+.rc-caret {
+  color: var(--c2d-text-faint);
+  width: 10px;
+  flex-shrink: 0;
+}
+.rc-icon {
+  flex-shrink: 0;
+}
+.rc-title {
+  color: var(--c2d-text);
+  font-weight: 600;
+}
+.rc-count {
+  color: var(--c2d-text-dim);
+}
+.rc-total {
+  margin-left: auto;
+  display: flex;
+  gap: 8px;
+  font-family: var(--c2d-font-mono);
+  font-size: 11px;
+}
+.rc-total .add {
+  color: var(--c2d-ok);
+}
+.rc-total .del {
+  color: var(--c2d-err);
+}
+.rc-files {
+  border-top: 1px solid var(--c2d-border);
+  padding: 4px 0;
+}
+.rc-file {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  padding: 3px 10px;
+  font-size: 12px;
+}
+.rc-file:hover {
+  background: var(--c2d-bg-hover);
+}
+.rc-filelink {
+  color: var(--c2d-text);
+  font-family: var(--c2d-font-mono);
+  text-decoration: none;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  flex: 1;
+  min-width: 0;
+}
+.rc-filelink:hover {
+  color: var(--c2d-accent);
+  text-decoration: underline;
+}
+.rc-file-diff {
+  display: flex;
+  gap: 6px;
+  font-family: var(--c2d-font-mono);
+  font-size: 11px;
+  flex-shrink: 0;
+}
+.rc-file-diff .add {
+  color: var(--c2d-ok);
+}
+.rc-file-diff .del {
+  color: var(--c2d-err);
+}
+
 /* 输入框 */
 .composer {
   border-top: 1px solid var(--c2d-border);

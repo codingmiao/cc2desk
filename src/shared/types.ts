@@ -72,6 +72,14 @@ export interface DiffInfo {
   fullNewText?: string // Write 的 content / Edit 的 newString（"查看全文"用，>256KB 丢弃）
 }
 
+// P3 变更摘要卡：一轮（user→…→result）内所有 Edit/Write 的聚合。
+// 渲染层从该轮的 tool 消息算出（见 diff.ts aggregateRoundChanges），挂在 result 消息上。
+export interface RoundChange {
+  files: { filePath: string; additions: number; deletions: number; diff: DiffInfo }[]
+  totalAdd: number
+  totalDel: number
+}
+
 export interface ChatMessage {
   id: string
   kind: MsgKind

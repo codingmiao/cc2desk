@@ -4,13 +4,16 @@ import type {
   ContextUsage,
   HostKind,
   PermissionRequest,
+  RoundChange,
   SessionSettings,
   SessionStatus,
   TodoItem,
+  ToolInfo,
   TurnMetrics
 } from '../../shared/types'
 import { Markdown } from './Markdown'
 import { ToolCard } from './ToolCard'
+import { aggregateRoundChanges } from './diff'
 import { ReviewCtx, ReviewPanel, buildReviewMessage, type ReviewItem } from './review'
 import { CommandMenu, type CommandItem } from './CommandMenu'
 import { FileMenu } from './FileMenu'
@@ -122,6 +125,50 @@ function MetricsLine({ m }: { m: TurnMetrics }): JSX.Element {
     <div className="result-line" title={detail}>
       ✓ 完成 · {parts.join(' · ')}
       {m.retries > 0 && <span className="retry-badge"> ↻ 重试×{m.retries}</span>}
+    </div>
+  )
+}
+
+// P3 变更摘要卡：一轮内所有 Edit/Write 的聚合（+n −m 汇总 + 逐文件清单）。
+// 折叠态一行；展开列出每个文件（path +n −m，点 path 在文件查看器打开）。
+// 不重复渲染 hunk（逐张 diff 卡已在消息流里），这里是"本轮改了哪些文件"的导航/汇总。
+function RoundChangeCard({ rc, onOpenFile }: { rc: RoundChange; onOpenFile?: (p: string, l?: number) => void }): JSX.Element {
+  const [open, setOpen] = useState(false)
+  const n = rc.files.length
+  return (
+    <div className="round-change">
+      <div className="rc-head" onClick={() => setOpen((o) => !o)}>
+        <span className="rc-caret">{open ? '▾' : '▸'}</span>
+        <span className="rc-icon">📝</span>
+        <span className="rc-title">本轮变更</span>
+        <span className="rc-count">{n} 个文件</span>
+        <span className="rc-total">
+          <span className="add">+{rc.totalAdd}</span>
+          <span className="del">−{rc.totalDel}</span>
+        </span>
+      </div>
+      {open && (
+        <div className="rc-files">
+          {rc.files.map((f) => (
+            <div className="rc-file" key={f.filePath}>
+              <a
+                className="rc-filelink"
+                title={f.filePath}
+                onClick={(e) => {
+                  e.stopPropagation()
+                  onOpenFile?.(f.filePath)
+                }}
+              >
+                {f.filePath}
+              </a>
+              <span className="rc-file-diff">
+                <span className="add">+{f.additions}</span>
+                <span className="del">−{f.deletions}</span>
+              </span>
+            </div>
+          ))}
+        </div>
+      )}
     </div>
   )
 }
@@ -692,16 +739,26 @@ export const Message = memo(function Message({
   m,
   onOpenFile,
   subagentLog,
-  latestTodoId
+  latestTodoId,
+  roundChange
 }: {
   m: ChatMessage
   onOpenFile?: (p: string, l?: number) => void
   subagentLog?: Record<string, string>
   latestTodoId?: string | null
+  roundChange?: RoundChange
 }): JSX.Element | null {
   if (m.kind === 'result') {
     // P2：每轮指标角标（无 metrics 的旧消息回落纯"✓ 完成"；$cost 永久丢弃）
-    return m.metrics ? <MetricsLine m={m.metrics} /> : <div className="result-line">✓ 完成</div>
+    const metrics = m.metrics ? <MetricsLine m={m.metrics} /> : <div className="result-line">✓ 完成</div>
+    // P3：本轮有 Edit/Write → 变更摘要卡（在指标行上方）
+    if (roundChange) return (
+      <>
+        <RoundChangeCard rc={roundChange} onOpenFile={onOpenFile} />
+        {metrics}
+      </>
+    )
+    return metrics
   }
   if (m.kind === 'tool') {
     return (
@@ -788,6 +845,29 @@ export function ChatView({
       if (m.kind === 'assistant' && typeof m.text === 'string' && m.text.trim()) return m.text
     }
     return ''
+  }, [messages])
+  // P3 变更摘要卡：每个 result 消息 → 该轮（上一条 user 之后）的 Edit/Write 聚合。
+  // 一轮 = user → [assistant/tool]* → result；result 是轮末，往前数到上一条 user 为止。
+  // 无 Edit/Write 的轮 → 不渲染（map 里没有该 result id）。
+  const roundChanges = useMemo(() => {
+    const map = new Map<string, RoundChange>()
+    for (let i = 0; i < messages.length; i++) {
+      const m = messages[i]
+      if (m.kind !== 'result') continue
+      // 往前找该轮的起点：上一条 user 消息（不含）之后
+      let start = 0
+      for (let j = i - 1; j >= 0; j--) {
+        if (messages[j].kind === 'user') { start = j + 1; break }
+      }
+      const tools: ToolInfo[] = []
+      for (let j = start; j < i; j++) {
+        const t = messages[j]
+        if (t.kind === 'tool' && t.tool) tools.push(t.tool)
+      }
+      const rc = aggregateRoundChanges(tools)
+      if (rc) map.set(m.id, rc)
+    }
+    return map
   }, [messages])
   // P2C：行评论回传 —— 审阅清单（点 diff 行号加入；回传组装成一条 user 消息走现有发送通道）。
   // 切会话清空（避免上个会话的清单串到新会话）。
@@ -1208,6 +1288,7 @@ export function ChatView({
             onOpenFile={onOpenFile}
             subagentLog={subagentLog}
             latestTodoId={latestTodoId}
+            roundChange={m.kind === 'result' ? roundChanges.get(m.id) : undefined}
           />
         ))}
         {/* P2B①：流式气泡（主循环流式增量；完整消息到达后 App 清空 stream → 此气泡消失） */}

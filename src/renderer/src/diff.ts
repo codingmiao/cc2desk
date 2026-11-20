@@ -1,7 +1,7 @@
 // P2C diff 卡：把 tool.structuredResult（Edit/Write 的结构化输出）投影成 DiffInfo。
 // 数据源是 SDK 的 structuredPatch（带新旧行号的统一 diff 行），无需自己 diff 文件。
 // live 与历史同构（structuredResult 由 parseEvent 透传，见 storage.ts）。
-import type { DiffHunk, DiffInfo, ToolInfo } from '../../shared/types'
+import type { DiffHunk, DiffInfo, RoundChange, ToolInfo } from '../../shared/types'
 
 // "查看全文" 的全文上限：超过就丢弃（防超大文件撑爆视图）
 const MAX_FULL_TEXT = 256 * 1024
@@ -57,4 +57,33 @@ export function projectDiff(t: ToolInfo): DiffInfo | null {
     return { kind, filePath, hunks, additions, deletions: del, fullNewText }
   }
   return null
+}
+
+// P3 变更摘要卡：聚合一轮内所有 Edit/Write 的 diff（按文件去重，保留最后一次改动）。
+// 入参是"该轮"的 tool 消息（user→…→result 之间）；无 Edit/Write → 返回 null（不渲染卡）。
+// 同文件多次编辑：以最后一次为准（structuredPatch 反映的是那次编辑，累计 +N −N 会重复计）。
+export function aggregateRoundChanges(tools: ToolInfo[]): RoundChange | null {
+  const byFile = new Map<string, DiffInfo>()
+  let totalAdd = 0
+  let totalDel = 0
+  for (const t of tools) {
+    if (t.name !== 'Edit' && t.name !== 'Write') continue
+    const d = projectDiff(t)
+    if (!d) continue
+    // 同文件覆盖：先扣掉旧计数再加新的（保留最后一次）
+    const prev = byFile.get(d.filePath)
+    if (prev) {
+      totalAdd -= prev.additions
+      totalDel -= prev.deletions
+    }
+    byFile.set(d.filePath, d)
+    totalAdd += d.additions
+    totalDel += d.deletions
+  }
+  if (byFile.size === 0) return null
+  return {
+    files: [...byFile.entries()].map(([filePath, diff]) => ({ filePath, additions: diff.additions, deletions: diff.deletions, diff })),
+    totalAdd,
+    totalDel
+  }
 }
