@@ -6,7 +6,7 @@ import os from 'os'
 import path from 'path'
 import { wslProjectsRoot, effectiveMonitoredUsers, uncToLinux, wslExecAsUser, shQuote } from './wsl'
 import { normalizeSettingsPathValue } from './hooks'
-import type { ChatMessage, HostKind, SessionMeta, Workspace } from '../shared/types'
+import type { ChatMessage, HostKind, SessionMeta, TurnMetrics, Workspace } from '../shared/types'
 
 // Windows 侧存储根：C:\Users\<user>\.claude\projects
 // 支持 CC2DESK_HOME 覆盖（纯 node 测试时绕开 electron）
@@ -91,6 +91,7 @@ async function listSessionsIn(
     let settingsPath: string | undefined
     let fullPermissions: boolean | undefined
     let mode: 'tui' | 'visual' | undefined
+    let side: boolean | undefined
     try {
       const st = await fs.stat(full)
       mtime = st.mtimeMs
@@ -98,13 +99,14 @@ async function listSessionsIn(
       const head = await readHead(full)
       title = head.title
       cwd = head.cwd
-      // sidecar 覆盖：用户自定义标题 + 额外参数 + settings 文件路径 + 完全权限 + 显示模式
+      // sidecar 覆盖：用户自定义标题 + 额外参数 + settings 文件路径 + 完全权限 + 显示模式 + 旁聊隐藏
       const custom = await readSessionMeta(dir, sessionId)
       if (custom.title) title = custom.title
       extraArgs = custom.extraArgs
       settingsPath = custom.settingsPath
       fullPermissions = custom.fullPermissions
       mode = custom.mode
+      side = custom.side
     } catch {
       /* ignore */
     }
@@ -119,7 +121,8 @@ async function listSessionsIn(
       extraArgs,
       settingsPath,
       fullPermissions,
-      mode
+      mode,
+      side
     }
     deadCache.set(full, meta)
     out.push({ ...meta, live })
@@ -134,13 +137,14 @@ function sidecarPath(dir: string, sessionId: string): string {
   return path.join(dir, `${sessionId}.cc2desk.json`)
 }
 
-// sidecar 里我们自己的字段（title + extraArgs + settingsPath + fullPermissions + mode）。
+// sidecar 里我们自己的字段（title + extraArgs + settingsPath + fullPermissions + mode + side）。
 type SidecarMeta = {
   title?: string
   extraArgs?: string[]
   settingsPath?: string
   fullPermissions?: boolean
   mode?: 'tui' | 'visual'
+  side?: boolean
 }
 
 // 读整个 sidecar。sidecar 不存在 / 损坏 → 空对象。
@@ -154,6 +158,7 @@ async function readSessionMeta(dir: string, sessionId: string): Promise<SidecarM
     if (typeof obj.settingsPath === 'string' && obj.settingsPath) out.settingsPath = obj.settingsPath
     if (obj.fullPermissions === true) out.fullPermissions = true
     if (obj.mode === 'tui' || obj.mode === 'visual') out.mode = obj.mode
+    if (obj.side === true) out.side = true
     return out
   } catch {
     return {}
@@ -170,7 +175,14 @@ async function readCustomTitle(dir: string, sessionId: string): Promise<string |
 export async function saveMeta(
   workspaceDir: string,
   sessionId: string,
-  meta: { title?: string; extraArgs?: string[]; settingsPath?: string; fullPermissions?: boolean; mode?: 'tui' | 'visual' }
+  meta: {
+    title?: string
+    extraArgs?: string[]
+    settingsPath?: string
+    fullPermissions?: boolean
+    mode?: 'tui' | 'visual'
+    side?: boolean
+  }
 ): Promise<void> {
   const p = sidecarPath(workspaceDir, sessionId)
   const cur = await readSessionMeta(workspaceDir, sessionId)
@@ -202,8 +214,13 @@ export async function saveMeta(
   } else if (cur.mode) {
     next.mode = cur.mode
   }
+  if (meta.side !== undefined) {
+    if (meta.side) next.side = true
+  } else if (cur.side) {
+    next.side = true
+  }
   // 全空 → 删 sidecar（回落到 jsonl 推导）
-  if (!next.title && !next.extraArgs?.length && !next.settingsPath && !next.fullPermissions && !next.mode) {
+  if (!next.title && !next.extraArgs?.length && !next.settingsPath && !next.fullPermissions && !next.mode && !next.side) {
     try {
       await fs.unlink(p)
     } catch {
@@ -543,6 +560,8 @@ async function listWorkspacesIn(
     if (!d.isDirectory()) continue
     const dirPath = path.join(root, d.name)
     let sessions = await listSessionsIn(dirPath, liveIds, host, poll, wslUser)
+    // Side Chat 隐藏会话（sidecar side:true）不进侧栏（jsonl 留在磁盘但永不显示）
+    sessions = sessions.filter((s) => !s.side)
     // Windows 根里出现 Linux cwd 的会话是"存错根"的孤儿（真正归属 WSL 根，
     // 常见于早期 SSH 实验留下的 ssh-<id> 目录）。从 Windows 列表去掉：
     // 既避免和 WSL 列表重复，也避免被当成 Windows 会话去驱动（Linux cwd 会让 cmd.exe ENOENT）。
@@ -616,6 +635,9 @@ export async function readHistory(sessionId: string, workspaceDir: string): Prom
     return []
   }
   const msgs: ChatMessage[] = []
+  // 每轮指标后处理状态：usage 单轮直用；duration_api_ms 跨轮累计 → 记上次值做差
+  let prevApiMs: number | undefined
+  let retryCount = 0
   for (const line of text.split('\n')) {
     if (!line.trim()) continue
     let ev: any
@@ -624,9 +646,72 @@ export async function readHistory(sessionId: string, workspaceDir: string): Prom
     } catch {
       continue
     }
+    const before = msgs.length
     msgs.push(...parseEvent(ev))
+    if (ev.type === 'system' && ev.subtype === 'api_retry') retryCount++
+    if (ev.type === 'result' && ev.usage) {
+      const m = computeTurnMetrics(ev, retryCount, prevApiMs)
+      // parseEvent 对 result 恒返回 1 条，metrics 挂到它上面
+      if (m && msgs.length > before) msgs[msgs.length - 1].metrics = m
+      if (typeof ev.duration_api_ms === 'number') prevApiMs = ev.duration_api_ms
+      retryCount = 0
+    }
   }
   return msgs
+}
+
+// 每轮指标（live 的 claude.ts 消息循环与这里的 readHistory 后处理共用）。
+// SDK 0.3.328 实测（2026-11-20 网关实测两轮）：result.usage 是**单轮值**（与
+// model_usage_since_last_result 一致），直接用，不做累计差值；
+// duration_api_ms 是**跨轮累计值**（71834→73196），单轮 API 时间须与上次做差；
+// ttft_ms 不可靠（首轮 68.8s），真 TTFT 是 ttft_stream_ms，回落才用 ttft_ms。
+// prevApiMs = 上一条 result 的累计 duration_api_ms（无 = 本会话首条）；
+// retries = 两条 result 之间的 api_retry 次数。
+export function computeTurnMetrics(ev: any, retries: number, prevApiMs?: number): TurnMetrics | undefined {
+  const u = ev.usage
+  if (!u) return undefined
+  const n = (k: string): number => (typeof u[k] === 'number' ? u[k] : 0)
+  const inTokens = n('input_tokens')
+  const outTokens = n('output_tokens')
+  const cacheWrite = n('cache_creation_input_tokens')
+  const cacheRead = n('cache_read_input_tokens')
+  const denom = inTokens + cacheWrite + cacheRead
+  const cacheHitRate = denom > 0 ? cacheRead / denom : null
+  const ttftMs =
+    typeof ev.ttft_stream_ms === 'number' ? ev.ttft_stream_ms : typeof ev.ttft_ms === 'number' ? ev.ttft_ms : null
+  const durationMs = typeof ev.duration_ms === 'number' ? ev.duration_ms : 0
+  // 累计 duration_api_ms 与上次做差得单轮 API 时间（首条无上次值时直接取）
+  const rawApi = typeof ev.duration_api_ms === 'number' ? ev.duration_api_ms : 0
+  const apiMs = prevApiMs != null ? Math.max(0, rawApi - prevApiMs) : rawApi
+  // 生成段吞吐：分母 = 单轮 API 时间（累计 duration_api_ms 做差）− TTFT；
+  // 差值不可用（≤0，如缺字段）时回落到单轮总耗时 − TTFT
+  const genSec = (apiMs - (ttftMs ?? 0)) / 1000
+  const genSecFallback = (durationMs - (ttftMs ?? 0)) / 1000
+  const tps = genSec > 0 ? outTokens / genSec : genSecFallback > 0 ? outTokens / genSecFallback : null
+  return {
+    inTokens,
+    outTokens,
+    cacheWrite,
+    cacheRead,
+    cacheHitRate,
+    durationMs,
+    apiMs,
+    ttftMs,
+    tps,
+    numTurns: typeof ev.num_turns === 'number' ? ev.num_turns : 0,
+    retries
+  }
+}
+
+// 本地命令的 user 包装（/model priming、其它本地斜杠命令）：CLI 把命令展开成
+// <local-command-caveat>…</local-command-caveat> 与 <command-name>…</command-name> 两条
+// user 消息落 jsonl。live 路径在 runMessageLoop 的 priming 分支整体吞掉（不 emit），但
+// 历史回放（readHistory）会把它渲染成"你"气泡——用户没打这些字，纯干扰。这里识别并丢弃。
+// 真实用户消息不会以这两个标记开头，故按前缀匹配安全。
+function isLocalCommandWrapper(c: unknown): boolean {
+  if (typeof c === 'string') return c.startsWith('<local-command-caveat>') || c.startsWith('<command-name>')
+  if (Array.isArray(c)) return c.some((b) => typeof b?.text === 'string' && (b.text.startsWith('<local-command-caveat>') || b.text.startsWith('<command-name>')))
+  return false
 }
 
 // 把一条 jsonl 事件归一化成 0..n 条 ChatMessage（实时事件也复用这个）
@@ -637,6 +722,8 @@ export function parseEvent(ev: any): ChatMessage[] {
   switch (ev.type) {
     case 'user': {
       const c = ev.message?.content
+      // 本地命令包装（/model priming 等）：不渲染成"你"气泡
+      if (isLocalCommandWrapper(c)) return []
       if (typeof c === 'string') {
         return [{ id: uid, kind: 'user', text: c, timestamp: ts }]
       }

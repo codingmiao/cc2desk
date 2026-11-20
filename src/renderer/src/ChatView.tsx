@@ -1,5 +1,13 @@
 import { memo, useEffect, useMemo, useRef, useState } from 'react'
-import type { ChatMessage, HostKind, PermissionRequest, SessionStatus } from '../../shared/types'
+import type {
+  ChatMessage,
+  ContextUsage,
+  HostKind,
+  PermissionRequest,
+  SessionSettings,
+  SessionStatus,
+  TurnMetrics
+} from '../../shared/types'
 import { Markdown } from './Markdown'
 import { ToolCard } from './ToolCard'
 import { CommandMenu, type CommandItem } from './CommandMenu'
@@ -30,6 +38,15 @@ interface Props {
   // 权限卡片（内置模式）：当前会话挂起的权限请求；无 = 不显示。
   pendingPerm?: PermissionRequest
   onPermRespond?: (toolUseID: string, behavior: 'allow' | 'deny', always: boolean) => void
+  // P2：状态栏三切换器 + 上下文用量环（settings === null → 整条隐藏，如 WSL / 历史会话）
+  settings: SessionSettings | null
+  ctxUsage: ContextUsage | null
+  onSetModel?: (model: string) => void
+  onSetPermissionMode?: (mode: string) => void
+  onSetEffort?: (effort: string | null) => void
+  // P2 Side Chat 入口：仅 Windows 内置 live 会话可用（WSL/TUI/历史 → enabled=false 不渲染按钮）
+  sideChatEnabled?: boolean
+  onOpenSideChat?: (mode: 'clean' | 'fork') => void
 }
 
 const STATUS_TEXT: Record<SessionStatus, string> = {
@@ -40,9 +57,71 @@ const STATUS_TEXT: Record<SessionStatus, string> = {
   stopped: '已停止'
 }
 
+// ---- P2：人性化数字 + 标签映射 ----
+function fmtTokens(n: number): string {
+  if (n >= 1_000_000) return (n / 1_000_000).toFixed(n >= 10_000_000 ? 0 : 1) + 'M'
+  if (n >= 1000) return (n / 1000).toFixed(n >= 10_000 ? 0 : 1) + 'k'
+  return String(n)
+}
+
+function fmtMs(ms: number): string {
+  return ms >= 1000 ? (ms / 1000).toFixed(1) + 's' : Math.round(ms) + 'ms'
+}
+
+const PERM_LABELS: Record<string, string> = {
+  default: '默认',
+  acceptEdits: '接受编辑',
+  plan: '计划',
+  bypassPermissions: '完全放行',
+  dontAsk: '不再询问',
+  auto: '自动'
+}
+
+const PERM_ORDER = ['default', 'acceptEdits', 'plan', 'bypassPermissions', 'dontAsk', 'auto']
+
+const EFFORT_LABELS: Record<string, string> = {
+  low: '低',
+  medium: '中',
+  high: '高',
+  xhigh: '特高',
+  max: '最高'
+}
+
+const CTX_LABELS: Record<string, string> = {
+  system_prompt: '系统提示词',
+  system_tools: '系统工具',
+  mcp_tools: 'MCP 工具',
+  mcp_instructions: 'MCP 说明',
+  mcp_tools_deferred: 'MCP 工具（窗口外）',
+  system_tools_deferred: '系统工具（窗口外）',
+  custom_agents: '子代理',
+  memory_files: '记忆文件',
+  skills: '技能',
+  messages: '消息',
+  autocompact_buffer: '自动压缩预留',
+  compact_buffer: '压缩预留',
+  free_space: '剩余空间'
+}
+
+// 每轮指标角标（替换原 $cost）
+function MetricsLine({ m }: { m: TurnMetrics }): JSX.Element {
+  const parts: string[] = [fmtMs(m.durationMs), `↑${fmtTokens(m.inTokens)} ↓${fmtTokens(m.outTokens)}`]
+  if (m.cacheHitRate != null) parts.push(`缓存命中 ${Math.round(m.cacheHitRate * 100)}%`)
+  if (m.tps != null) parts.push(`${Math.round(m.tps)} tok/s`)
+  if (m.ttftMs != null) parts.push(`TTFT ${fmtMs(m.ttftMs)}`)
+  if (m.numTurns) parts.push(`${m.numTurns} 步`)
+  const detail = `输入 ${m.inTokens} · 输出 ${m.outTokens} · 缓存写 ${m.cacheWrite} · 缓存读 ${m.cacheRead} · API ${fmtMs(m.apiMs)}`
+  return (
+    <div className="result-line" title={detail}>
+      ✓ 完成 · {parts.join(' · ')}
+      {m.retries > 0 && <span className="retry-badge"> ↻ 重试×{m.retries}</span>}
+    </div>
+  )
+}
+
 // 权限卡片里"input 摘要"：把工具入参压成一行可读文本（Bash→command、Write→file_path…）。
 // 取最可能有信息量的字段；都没有就 JSON 截断。
-function summarizeInput(toolName: string, input: unknown): string {
+export function summarizeInput(toolName: string, input: unknown): string {
   if (input && typeof input === 'object') {
     const o = input as Record<string, unknown>
     const pick = (k: string): string | undefined => {
@@ -83,10 +162,407 @@ const BUILTIN_COMMANDS: CommandItem[] = [
   { name: 'status', desc: '会话状态' }
 ]
 
+// ---- P2：权限卡片（从主组件抽出，SideChat 抽屉复用）----
+export function PermCard({
+  pendingPerm,
+  onPermRespond
+}: {
+  pendingPerm: PermissionRequest
+  onPermRespond?: (toolUseID: string, behavior: 'allow' | 'deny', always: boolean) => void
+}): JSX.Element {
+  return (
+    <div className="perm-card">
+      <div className="perm-head">
+        <span className="perm-tool">{pendingPerm.toolName}</span>
+        {pendingPerm.title && <span className="perm-title">{pendingPerm.title}</span>}
+      </div>
+      {pendingPerm.description && <div className="perm-desc">{pendingPerm.description}</div>}
+      {(() => {
+        const sum = summarizeInput(pendingPerm.toolName, pendingPerm.input)
+        return sum ? <div className="perm-input" title={sum}>{sum}</div> : null
+      })()}
+      <div className="perm-actions">
+        {pendingPerm.suggestions && pendingPerm.suggestions.length > 0 && (
+          <button
+            className="perm-btn always"
+            onClick={() => onPermRespond?.(pendingPerm.toolUseID, 'allow', true)}
+          >
+            总是允许
+          </button>
+        )}
+        <button className="perm-btn allow" onClick={() => onPermRespond?.(pendingPerm.toolUseID, 'allow', false)}>
+          允许
+        </button>
+        <button className="perm-btn deny" onClick={() => onPermRespond?.(pendingPerm.toolUseID, 'deny', false)}>
+          拒绝
+        </button>
+      </div>
+    </div>
+  )
+}
+
+// ---- P2：上下文用量环 ----
+
+// 环是否该变橙（超自动压缩阈值 / 超窗）
+function ctxWarn(u: ContextUsage): boolean {
+  if (u.overLimitTokens && u.overLimitTokens > 0) return true
+  if (u.autoCompactThreshold != null && u.percentage >= u.autoCompactThreshold) return true
+  return false
+}
+
+// 迷你环（28px，百分比居中；点击展开明细）
+function ContextRingMini({ usage, onClick }: { usage: ContextUsage | null; onClick: () => void }): JSX.Element {
+  if (!usage || usage.maxTokens <= 0) {
+    return (
+      <button className="ctx-mini ctx-none" onClick={onClick} title="上下文用量不可用">
+        ◔ —
+      </button>
+    )
+  }
+  const warn = ctxWarn(usage)
+  const r = 11
+  const C = 2 * Math.PI * r
+  const p = Math.min(1, usage.percentage / 100)
+  return (
+    <button
+      className={`ctx-mini${warn ? ' warn' : ''}`}
+      onClick={onClick}
+      title={`上下文 ${fmtTokens(usage.totalTokens)} / ${fmtTokens(usage.maxTokens)}`}
+    >
+      <svg width="28" height="28" viewBox="0 0 28 28">
+        <circle cx="14" cy="14" r={r} fill="none" stroke="var(--c2d-border)" strokeWidth="3" />
+        <circle
+          cx="14"
+          cy="14"
+          r={r}
+          fill="none"
+          stroke={warn ? '#e8833a' : '#5a9e6d'}
+          strokeWidth="3"
+          strokeDasharray={`${p * C} ${C - p * C}`}
+          strokeLinecap="round"
+          transform="rotate(-90 14 14)"
+        />
+      </svg>
+      <span className="ctx-mini-num">{Math.round(usage.percentage)}%</span>
+    </button>
+  )
+}
+
+// 图例行下钻明细（分类 id → 明细数组）。行数多时只列 Top 8 + "共 N 项"。
+function DrillRows({ rows }: { rows: { label: string; sub?: string; tokens: number }[] }): JSX.Element | null {
+  if (!rows.length) return null
+  const sorted = [...rows].sort((a, b) => b.tokens - a.tokens)
+  const top = sorted.slice(0, 8)
+  return (
+    <div className="ctx-drill">
+      {top.map((r, i) => (
+        <div key={i} className="ctx-drill-row">
+          <span className="ctx-drill-name" title={r.sub ? `${r.sub} · ${r.label}` : r.label}>
+            {r.sub ? `${r.sub}/` : ''}
+            {r.label}
+          </span>
+          <span className="ctx-drill-tokens">{fmtTokens(r.tokens)}</span>
+        </div>
+      ))}
+      {sorted.length > top.length && <div className="ctx-drill-more">共 {sorted.length} 项</div>}
+    </div>
+  )
+}
+
+// 图例 id → 下钻数据（缺省节隐藏）
+function drillRowsFor(u: ContextUsage, id?: string): { label: string; sub?: string; tokens: number }[] {
+  switch (id) {
+    case 'system_prompt':
+      return (u.systemPromptSections ?? []).map((x) => ({ label: x.name, tokens: x.tokens }))
+    case 'system_tools':
+      return (u.systemTools ?? []).map((x) => ({ label: x.name, tokens: x.tokens }))
+    case 'mcp_tools':
+      return (u.mcpTools ?? []).map((x) => ({ label: x.name, sub: x.serverName, tokens: x.tokens }))
+    case 'mcp_instructions':
+      return (u.mcpInstructions ?? []).map((x) => ({ label: x.serverName, tokens: x.tokens }))
+    case 'memory_files':
+      return (u.memoryFiles ?? []).map((x) => ({ label: x.path, sub: x.type, tokens: x.tokens }))
+    case 'skills':
+      return (u.skills ?? []).map((x) => ({ label: x.name, tokens: x.tokens }))
+    case 'custom_agents':
+      return (u.agents ?? []).map((x) => ({ label: x.agentType, tokens: x.tokens }))
+    default:
+      return []
+  }
+}
+
+// 明细浮层：分段大环 + 可展开图例 + 消息构成（含按工具名聚合）
+function ContextUsagePopup({ usage, onClose }: { usage: ContextUsage | null; onClose: () => void }): JSX.Element {
+  const [openRows, setOpenRows] = useState<Set<string>>(new Set())
+  const toggle = (key: string) => {
+    setOpenRows((s) => {
+      const n = new Set(s)
+      if (n.has(key)) n.delete(key)
+      else n.add(key)
+      return n
+    })
+  }
+  const [detail, setDetail] = useState(false)
+  if (!usage || usage.maxTokens <= 0) {
+    return (
+      <div className="ctx-popup">
+        <div className="ctx-popup-head">
+          <span>上下文用量不可用</span>
+          <button className="ctx-close" onClick={onClose}>✕</button>
+        </div>
+        <div className="ctx-popup-body">当前网关不支持 count_tokens，或会话运行中暂不可查。</div>
+      </div>
+    )
+  }
+  const ringCats = usage.categories.filter((c) => c.kind !== 'deferred')
+  const r = 44
+  const C = 2 * Math.PI * r
+  let acc = 0
+  const segs = ringCats.map((c) => {
+    const frac = Math.min(1, c.tokens / Math.max(1, usage.maxTokens))
+    const seg = { c, dash: `${frac * C} ${C - frac * C}`, offset: -acc * C }
+    acc += frac
+    return seg
+  })
+  const mb = usage.messageBreakdown
+  // SDK 的 attachmentTokens 混入了 CLI 内部系统附件（prompt 快照 / 技能列表等，不占
+  // 上下文窗口，动辄几十万 tok）—— 按 attachmentsByType 把它们拆出去，只留真附件
+  const SYS_ATTACH = new Set([
+    'prompt_snapshot',
+    'skill_listing',
+    'agent_listing_delta',
+    'total_tokens_reminder',
+    'environment',
+    'remote_session_change',
+    'model',
+    'hook_cancelled',
+    'date',
+    'auto_mode',
+    'session_context'
+  ])
+  const sysAttachTokens = (mb?.attachmentsByType ?? [])
+    .filter((a) => SYS_ATTACH.has(a.name))
+    .reduce((s, a) => s + a.tokens, 0)
+  const realAttachTokens = Math.max(0, (mb?.attachmentTokens ?? 0) - sysAttachTokens)
+  const mbTotal = mb
+    ? mb.toolCallTokens + mb.toolResultTokens + realAttachTokens + mb.assistantMessageTokens + mb.userMessageTokens
+    : 0
+  const mbSegs = mb
+    ? [
+        { label: '工具调用', tokens: mb.toolCallTokens, color: '#4a8fd4' },
+        { label: '工具结果', tokens: mb.toolResultTokens, color: '#8ab4f8' },
+        { label: '附件', tokens: realAttachTokens, color: '#b48ead' },
+        { label: '助手消息', tokens: mb.assistantMessageTokens, color: '#5a9e6d' },
+        { label: '用户消息', tokens: mb.userMessageTokens, color: '#d4a94a' }
+      ].filter((s) => s.tokens > 0)
+    : []
+  const toolRows = mb?.toolCallsByType ?? []
+  return (
+    <div className="ctx-popup">
+      <div className="ctx-popup-head">
+        <span>
+          上下文 {fmtTokens(usage.totalTokens)} / {fmtTokens(usage.maxTokens)}（{Math.round(usage.percentage)}%）
+          {usage.autoCompactThreshold != null && ` · 自动压缩 ${fmtTokens(usage.autoCompactThreshold)}`}
+          {usage.overLimitTokens && usage.overLimitTokens > 0 && (
+            <span className="retry-badge"> 超窗 {fmtTokens(usage.overLimitTokens)}</span>
+          )}
+        </span>
+        <button className="ctx-close" onClick={onClose}>✕</button>
+      </div>
+      <div className="ctx-popup-body">
+        <div className="ctx-ring-row">
+          <svg width="110" height="110" viewBox="0 0 110 110">
+            <circle cx="55" cy="55" r={r} fill="none" stroke="var(--c2d-border)" strokeWidth="12" />
+            {segs.map((s, i) => (
+              <circle
+                key={i}
+                cx="55"
+                cy="55"
+                r={r}
+                fill="none"
+                stroke={s.c.color}
+                strokeWidth="12"
+                strokeDasharray={s.dash}
+                strokeDashoffset={s.offset}
+                transform="rotate(-90 55 55)"
+              />
+            ))}
+            <text x="55" y="52" textAnchor="middle" className="ctx-ring-pct">
+              {Math.round(usage.percentage)}%
+            </text>
+            <text x="55" y="68" textAnchor="middle" className="ctx-ring-sub">
+              {fmtTokens(usage.totalTokens)}
+            </text>
+          </svg>
+        </div>
+        <div className="ctx-legend">
+          {usage.categories.map((c, i) => {
+            const label = (c.id && CTX_LABELS[c.id]) || c.name || c.id || '其它'
+            const key = `${c.id ?? c.name}-${i}`
+            const drill = c.id ? drillRowsFor(usage, c.id) : []
+            const deferred = c.kind === 'deferred'
+            return (
+              <div key={key} className={`ctx-row${deferred ? ' deferred' : ''}`}>
+                <div
+                  className={`ctx-row-main${drill.length ? ' clickable' : ''}`}
+                  onClick={() => drill.length && toggle(key)}
+                >
+                  <span className="ctx-dot" style={{ background: c.color }} />
+                  <span className="ctx-name">
+                    {label}
+                    {deferred && '（窗口外）'}
+                  </span>
+                  <span className="ctx-tokens">{fmtTokens(c.tokens)}</span>
+                  <span className="ctx-pct">
+                    {usage.maxTokens > 0 ? Math.round((c.tokens / usage.maxTokens) * 100) : 0}%
+                  </span>
+                  {drill.length > 0 && <span className="ctx-caret">{openRows.has(key) ? '▾' : '▸'}</span>}
+                </div>
+                {openRows.has(key) && <DrillRows rows={drill} />}
+              </div>
+            )
+          })}
+        </div>
+        {mb && mbTotal > 0 && (
+          <div className="ctx-msg-breakdown">
+            <div className="ctx-section-title">消息构成</div>
+            <div className="ctx-mb-bar">
+              {mbSegs.map((s, i) => (
+                <div
+                  key={i}
+                  className="ctx-mb-seg"
+                  style={{ width: `${(s.tokens / mbTotal) * 100}%`, background: s.color }}
+                  title={`${s.label} ${fmtTokens(s.tokens)}`}
+                />
+              ))}
+            </div>
+            <div className="ctx-mb-legend">
+              {mbSegs.map((s, i) => (
+                <span key={i}>
+                  <span className="ctx-dot" style={{ background: s.color }} /> {s.label} {fmtTokens(s.tokens)}
+                </span>
+              ))}
+            </div>
+            {sysAttachTokens > 0 && (
+              <div className="ctx-mb-note">
+                另有系统附件 {fmtTokens(sysAttachTokens)}（提示词快照等，不占上下文窗口，未计入上方占比）
+              </div>
+            )}
+            {toolRows.length > 0 && (
+              <>
+                <div
+                  className="ctx-section-title clickable"
+                  onClick={() => setDetail((v) => !v)}
+                >
+                  按工具名聚合 {detail ? '▾' : '▸'}
+                </div>
+                {detail && (
+                  <div className="ctx-drill">
+                    {[...toolRows]
+                      .sort((a, b) => b.callTokens + b.resultTokens - (a.callTokens + a.resultTokens))
+                      .slice(0, 8)
+                      .map((t, i) => (
+                        <div key={i} className="ctx-drill-row">
+                          <span className="ctx-drill-name">{t.name}</span>
+                          <span className="ctx-drill-tokens">
+                            调用 {fmtTokens(t.callTokens)} · 结果 {fmtTokens(t.resultTokens)}
+                          </span>
+                        </div>
+                      ))}
+                  </div>
+                )}
+              </>
+            )}
+          </div>
+        )}
+      </div>
+    </div>
+  )
+}
+
+// ---- P2：会话状态栏（模型 / 权限模式 / 思考强度 + 用量环迷你版）----
+// settings === null（WSL / 历史会话）→ 整条隐藏（App 不渲染）。
+function StatusBar({
+  settings,
+  ctxUsage,
+  onSetModel,
+  onSetPermissionMode,
+  onSetEffort
+}: {
+  settings: SessionSettings
+  ctxUsage: ContextUsage | null
+  onSetModel?: (model: string) => void
+  onSetPermissionMode?: (mode: string) => void
+  onSetEffort?: (effort: string | null) => void
+}): JSX.Element {
+  const [popup, setPopup] = useState(false)
+  // 模型列表没拉到 / 当前模型不在列表 → 用 init 的 model 字符串兜底显示
+  const models = settings.supportedModels ?? []
+  const inList = models.some((m) => m.value === settings.model)
+  const modelOptions = inList ? models : [{ value: settings.model, displayName: settings.model }, ...models]
+  // effort 选项随模型：supportedEffortLevels 缺省 → 全档；空数组 → 模型不支持，下拉禁用
+  const cur = models.find((m) => m.value === settings.model)
+  // supportedEffortLevels 缺省（模型未声明）→ 全档可选；空数组 → 模型不支持，禁用
+  const effortLevels = cur?.supportedEffortLevels
+  const effortOpts = effortLevels && effortLevels.length > 0 ? effortLevels : ['low', 'medium', 'high', 'xhigh', 'max']
+  const effortDisabled = cur != null && effortLevels != null && effortLevels.length === 0
+  return (
+    <div className="session-statusbar">
+      <select
+        className="sb-select"
+        value={settings.model}
+        onChange={(e) => onSetModel?.(e.target.value)}
+        title={`模型：${settings.model}`}
+      >
+        {modelOptions.map((m) => (
+          <option key={m.value} value={m.value}>
+            {m.displayName || m.value}
+          </option>
+        ))}
+      </select>
+      <select
+        className="sb-select"
+        value={settings.permissionMode}
+        onChange={(e) => onSetPermissionMode?.(e.target.value)}
+        title={`权限模式：${PERM_LABELS[settings.permissionMode] ?? settings.permissionMode}`}
+      >
+        {PERM_ORDER.map((p) => (
+          <option key={p} value={p}>
+            权限：{PERM_LABELS[p] ?? p}
+          </option>
+        ))}
+      </select>
+      <select
+        className="sb-select"
+        value={settings.effort ?? ''}
+        disabled={effortDisabled}
+        onChange={(e) => onSetEffort?.(e.target.value || null)}
+        title={
+          effortDisabled
+            ? '当前模型不支持思考强度'
+            : `思考强度：${settings.effort ? EFFORT_LABELS[settings.effort] ?? settings.effort : '默认'}`
+        }
+      >
+        <option value="">思考：默认</option>
+        {effortOpts.map((e) => (
+          <option key={e} value={e}>
+            思考：{EFFORT_LABELS[e] ?? e}
+          </option>
+        ))}
+      </select>
+      <div className="sb-right">
+        <ContextRingMini usage={ctxUsage} onClick={() => setPopup((v) => !v)} />
+        {popup && <ContextUsagePopup usage={ctxUsage} onClose={() => setPopup(false)} />}
+      </div>
+    </div>
+  )
+}
+
+
 // memo：打字时 input 变 → App 重渲染 → 这里所有历史消息的 m 引用不变（merge 对非工具消息
 // 保持原引用，merged 是 useMemo([messages])）→ 跳过重渲染，不再每次按键把全部消息的
 // markdown 重新解析一遍（那是可视化输入卡顿的根因）。
-const Message = memo(function Message({
+export const Message = memo(function Message({
   m,
   onOpenFile
 }: {
@@ -94,8 +570,8 @@ const Message = memo(function Message({
   onOpenFile?: (p: string, l?: number) => void
 }): JSX.Element | null {
   if (m.kind === 'result') {
-    const cost = m.cost != null ? `$${m.cost.toFixed(4)}` : ''
-    return <div className="result-line">✓ 完成 {cost && <span>· {cost}</span>}</div>
+    // P2：每轮指标角标（无 metrics 的旧消息回落纯"✓ 完成"；$cost 永久丢弃）
+    return m.metrics ? <MetricsLine m={m.metrics} /> : <div className="result-line">✓ 完成</div>
   }
   if (m.kind === 'tool') {
     return <ToolCard m={m} onOpenFile={onOpenFile} />
@@ -138,7 +614,14 @@ export function ChatView({
   cwd,
   host,
   pendingPerm,
-  onPermRespond
+  onPermRespond,
+  settings,
+  ctxUsage,
+  onSetModel,
+  onSetPermissionMode,
+  onSetEffort,
+  sideChatEnabled,
+  onOpenSideChat
 }: Props): JSX.Element {
   const taRef = useRef<HTMLTextAreaElement>(null)
   const [caret, setCaret] = useState(0)
@@ -181,6 +664,26 @@ export function ChatView({
     const raf = requestAnimationFrame(() => taRef.current?.focus())
     return () => cancelAnimationFrame(raf)
   }, [visible, readOnly])
+
+  // 窗口重新获得焦点时（alt-tab 回来 / 点回窗口），若焦点漂到了 body（点空白/工具卡后），
+  // 把焦点拉回输入框。否则"偶尔敲字没反应"——焦点不在 textarea 上，按键全丢。
+  // 只在焦点确实不在可编辑元素上时才拉回，避免抢下拉框/文件树/弹窗的焦点。
+  useEffect(() => {
+    if (!visible || readOnly || !hasSelection) return
+    const onWinFocus = () => {
+      const a = document.activeElement
+      const editable =
+        !!a &&
+        (a.tagName === 'TEXTAREA' ||
+          a.tagName === 'INPUT' ||
+          a.tagName === 'SELECT' ||
+          (a as HTMLElement).isContentEditable)
+      if (editable) return
+      requestAnimationFrame(() => taRef.current?.focus())
+    }
+    window.addEventListener('focus', onWinFocus)
+    return () => window.removeEventListener('focus', onWinFocus)
+  }, [visible, readOnly, hasSelection])
 
   // 拉项目自定义命令（cwd 变时）
   useEffect(() => {
@@ -320,6 +823,9 @@ export function ChatView({
     const t = input.trim()
     if (t) setHistory((h) => [t, ...h])
     onSend()
+    // 点"发送"按钮发送时焦点在按钮上；input 清空后按钮变 disabled → 焦点掉到 body，
+    // 接着敲字没反应。这里把焦点拉回输入框（Enter 发送时焦点本就在 textarea，重复 focus 无害）。
+    requestAnimationFrame(() => taRef.current?.focus())
   }
 
   const onKey = (e: React.KeyboardEvent) => {
@@ -454,41 +960,27 @@ export function ChatView({
       <div className="chat-head">
         <span className="title">{title || '对话'}</span>
         <span className="status">{STATUS_TEXT[status]}</span>
+        {sideChatEnabled && onOpenSideChat && (
+          <>
+            <button
+              className="chat-head-btn"
+              onClick={() => onOpenSideChat('fork')}
+              title="带主会话上下文分叉一个旁聊（主会话不动）"
+            >
+              ⑂ 旁聊
+            </button>
+            <button className="chat-head-btn" onClick={() => onOpenSideChat('clean')} title="同目录干净上下文旁聊">
+              ＋ 干净旁聊
+            </button>
+          </>
+        )}
       </div>
       {errMsg && (
         <div className="error-banner" title={errMsg}>
           ⚠ {errMsg}
         </div>
       )}
-      {pendingPerm && (
-        <div className="perm-card">
-          <div className="perm-head">
-            <span className="perm-tool">{pendingPerm.toolName}</span>
-            {pendingPerm.title && <span className="perm-title">{pendingPerm.title}</span>}
-          </div>
-          {pendingPerm.description && <div className="perm-desc">{pendingPerm.description}</div>}
-          {(() => {
-            const sum = summarizeInput(pendingPerm.toolName, pendingPerm.input)
-            return sum ? <div className="perm-input" title={sum}>{sum}</div> : null
-          })()}
-          <div className="perm-actions">
-            {pendingPerm.suggestions && pendingPerm.suggestions.length > 0 && (
-              <button
-                className="perm-btn always"
-                onClick={() => onPermRespond?.(pendingPerm.toolUseID, 'allow', true)}
-              >
-                总是允许
-              </button>
-            )}
-            <button className="perm-btn allow" onClick={() => onPermRespond?.(pendingPerm.toolUseID, 'allow', false)}>
-              允许
-            </button>
-            <button className="perm-btn deny" onClick={() => onPermRespond?.(pendingPerm.toolUseID, 'deny', false)}>
-              拒绝
-            </button>
-          </div>
-        </div>
-      )}
+      {pendingPerm && <PermCard pendingPerm={pendingPerm} onPermRespond={onPermRespond} />}
       <div
         className="messages"
         onContextMenu={(e) => {
@@ -516,6 +1008,16 @@ export function ChatView({
         ))}
         <div ref={bottomRef} />
       </div>
+      {/* P2 状态栏：仅内置 live 会话（settings 非空）渲染；WSL/TUI/历史会话 App 传 null 整条隐藏 */}
+      {settings && (
+        <StatusBar
+          settings={settings}
+          ctxUsage={ctxUsage}
+          onSetModel={onSetModel}
+          onSetPermissionMode={onSetPermissionMode}
+          onSetEffort={onSetEffort}
+        />
+      )}
       {menu && (
         <ContextMenu
           x={menu.x}
