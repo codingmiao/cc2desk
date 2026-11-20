@@ -76,6 +76,8 @@ contextBridge.exposeInMainWorld('cc2desk', {
   listSkills: (cwd: string) => ipcRenderer.invoke('skills:list', cwd),
   // P3 MCP 面板：列当前会话能用的 MCP server（三处合并，只读）
   listMcp: (cwd: string) => ipcRenderer.invoke('mcp:list', cwd),
+  // P3 子代理浏览器：列项目级 + 用户级自定义子代理（含 .md 全文）
+  listAgents: (cwd: string) => ipcRenderer.invoke('agents:list', cwd),
   // 文件查看器 + @ 文件补全
   readFile: (cwd: string, filePath: string) => ipcRenderer.invoke('files:read', cwd, filePath),
   statFile: (cwd: string, filePath: string) => ipcRenderer.invoke('files:stat', cwd, filePath),

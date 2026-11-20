@@ -1,5 +1,6 @@
 import { memo, useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import type {
+  AgentInfo,
   BgTask,
   ChatMessage,
   ContextUsage,
@@ -574,6 +575,66 @@ export function McpServersPanel({
                   </div>
                 ) : (
                   <div className="mcp-detail-hint">← 点左侧 server 看配置</div>
+                )}
+              </div>
+            </div>
+          )}
+        </div>
+      )}
+    </div>
+  )
+}
+
+// P3 子代理浏览器：只读浏览当前会话能用的自定义子代理（名称/描述/来源 + 点开看正文）。
+// 仿技能浏览器（SkillsPanel）：左列表 + 右详情（描述 + .md 正文）。
+export function AgentsPanel({
+  agents,
+  open,
+  onToggle
+}: {
+  agents: AgentInfo[]
+  open: boolean
+  onToggle: () => void
+}): JSX.Element {
+  const [sel, setSel] = useState<string | null>(null)
+  const cur = agents.find((a) => a.name === sel) ?? null
+  return (
+    <div className="agents">
+      <div className="ag-head" onClick={onToggle}>
+        <span className="ag-caret">{open ? '▾' : '▸'}</span>
+        <span className="ag-icon">🤖</span>
+        <span className="ag-title">子代理</span>
+        <span className="ag-count">{agents.length} 个可用</span>
+      </div>
+      {open && (
+        <div className="ag-body">
+          {agents.length === 0 ? (
+            <div className="ag-empty">（当前目录与用户目录都没有自定义子代理）</div>
+          ) : (
+            <div className="ag-cols">
+              <div className="ag-list">
+                {agents.map((a) => (
+                  <div
+                    key={a.name}
+                    className={`ag-item${cur?.name === a.name ? ' sel' : ''}`}
+                    onClick={() => setSel(a.name)}
+                  >
+                    <span className="ag-item-name">{a.name}</span>
+                    <span className={`ag-src ag-src-${a.source}`}>{a.source === 'project' ? '项目' : '用户'}</span>
+                  </div>
+                ))}
+              </div>
+              <div className="ag-detail">
+                {cur ? (
+                  <>
+                    <div className="ag-detail-desc">{cur.description || '（无描述）'}</div>
+                    {cur.tools && <div className="ag-detail-tools">工具：{cur.tools}</div>}
+                    <div className="ag-detail-md">
+                      <Markdown text={cur.content} />
+                    </div>
+                  </>
+                ) : (
+                  <div className="ag-detail-hint">← 点左侧子代理看正文</div>
                 )}
               </div>
             </div>
@@ -1359,6 +1420,31 @@ export function ChatView({
       cancelled = true
     }
   }, [cwd])
+  // P3 子代理浏览器：当前 cwd 能用的自定义子代理（项目级 + 用户级）。cwd 变时重扫；展开态切会话重置收起。
+  const [agents, setAgents] = useState<AgentInfo[]>([])
+  const [agentsOpen, setAgentsOpen] = useState(false)
+  useEffect(() => {
+    setAgentsOpen(false)
+  }, [cwd])
+  useEffect(() => {
+    if (!cwd) {
+      setAgents([])
+      return
+    }
+    let cancelled = false
+    const api = (window as any).cc2desk
+    api
+      .listAgents(cwd)
+      .then((list: AgentInfo[]) => {
+        if (!cancelled) setAgents(list)
+      })
+      .catch(() => {
+        if (!cancelled) setAgents([])
+      })
+    return () => {
+      cancelled = true
+    }
+  }, [cwd])
   // P2C：行评论回传 —— 审阅清单（点 diff 行号加入；回传组装成一条 user 消息走现有发送通道）。
   // 切会话清空（避免上个会话的清单串到新会话）。
   const [reviewItems, setReviewItems] = useState<ReviewItem[]>([])
@@ -1765,6 +1851,14 @@ export function ChatView({
         >
           🔌 MCP{mcpServers.length > 0 ? ` ${mcpServers.length}` : ''}
         </button>
+        {/* P3 子代理浏览器：当前 cwd 能用的自定义子代理（项目级 + 用户级），点它展开/收起抽屉 */}
+        <button
+          className={`chat-head-btn agents-entry${agentsOpen ? ' open' : ''}`}
+          onClick={() => setAgentsOpen((o) => !o)}
+          title="当前目录可用的自定义子代理（项目级 + 用户级）"
+        >
+          🤖 子代理{agents.length > 0 ? ` ${agents.length}` : ''}
+        </button>
         {/* P2B④：plan 模式 → 计划入口（面板在下方，按钮仅作状态提示/锚点） */}
         {settings?.permissionMode === 'plan' && (
           <button className="chat-head-btn plan-entry" title="当前处于计划模式">
@@ -1820,6 +1914,10 @@ export function ChatView({
       {/* P3 MCP 面板（顶部抽屉，受控展开；点"MCP"按钮展开，空也显示提示） */}
       {mcpOpen && (
         <McpServersPanel servers={mcpServers} open={mcpOpen} onToggle={() => setMcpOpen((o) => !o)} />
+      )}
+      {/* P3 子代理浏览器（顶部抽屉，受控展开；点"子代理"按钮展开，空也显示提示） */}
+      {agentsOpen && (
+        <AgentsPanel agents={agents} open={agentsOpen} onToggle={() => setAgentsOpen((o) => !o)} />
       )}
       {/* P2B④：Plan 面板（plan 模式 / 刚批准执行中 / 已完成 时显示） */}
       {settings && <PlanPanel messages={messages} planMode={settings.permissionMode === 'plan'} planText={planText} />}

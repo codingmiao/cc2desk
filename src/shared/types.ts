@@ -148,6 +148,18 @@ export interface McpServerInfo {
   source: 'project' | 'user' // 来自项目级（.mcp.json / 按项目）还是用户级
 }
 
+// P3 子代理浏览器：一个自定义子代理（来自 <cwd>/.claude/agents 或 ~/.claude/agents 下的 *.md）。
+// 数据源 = 扫描目录 + 解析 .md 的 YAML frontmatter（name/description/tools）。
+// 同名子代理项目级优先（覆盖用户级）。content = .md 全文（点开看正文）。
+export interface AgentInfo {
+  name: string // frontmatter name（缺省 = 文件名去 .md）
+  description: string // frontmatter description（缺省 = 空）
+  tools?: string // frontmatter tools（逗号分隔的工具白名单，缺省 = 空）
+  source: 'project' | 'user' // 来自项目级还是用户级
+  path: string // .md 绝对路径（点开看正文用）
+  content: string // .md 全文
+}
+
 export interface ChatMessage {
   id: string
   kind: MsgKind

@@ -2309,6 +2309,132 @@ body {
   padding: 12px 0;
 }
 
+/* P3 子代理浏览器（顶部抽屉，仿技能浏览器） */
+.chat-head-btn.agents-entry.open {
+  color: var(--c2d-accent);
+  background: var(--c2d-bg-hover);
+}
+.agents {
+  max-width: 860px;
+  margin: 6px 0 2px;
+  border: 1px solid var(--c2d-border);
+  border-radius: var(--c2d-radius-sm);
+  background: var(--c2d-bg-panel);
+  overflow: hidden;
+}
+.ag-head {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  padding: 6px 10px;
+  cursor: pointer;
+  font-size: 12px;
+  user-select: none;
+}
+.ag-head:hover {
+  background: var(--c2d-bg-hover);
+}
+.ag-caret {
+  color: var(--c2d-text-faint);
+  width: 10px;
+  flex-shrink: 0;
+}
+.ag-icon {
+  flex-shrink: 0;
+}
+.ag-title {
+  color: var(--c2d-text);
+  font-weight: 600;
+}
+.ag-count {
+  color: var(--c2d-text-dim);
+}
+.ag-body {
+  border-top: 1px solid var(--c2d-border);
+  padding: 4px 0;
+  max-height: 320px;
+  overflow-y: auto;
+}
+.ag-empty {
+  padding: 8px 12px;
+  font-size: 12px;
+  color: var(--c2d-text-faint);
+}
+.ag-cols {
+  display: flex;
+  gap: 0;
+  min-height: 60px;
+}
+.ag-list {
+  flex: 0 0 220px;
+  max-width: 220px;
+  border-right: 1px solid var(--c2d-border);
+  overflow-y: auto;
+  max-height: 300px;
+}
+.ag-item {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 6px;
+  padding: 5px 10px;
+  font-size: 12px;
+  cursor: pointer;
+}
+.ag-item:hover {
+  background: var(--c2d-bg-hover);
+}
+.ag-item.sel {
+  background: var(--c2d-bg-elev);
+}
+.ag-item-name {
+  color: var(--c2d-text);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  flex: 1;
+  min-width: 0;
+}
+.ag-src {
+  flex-shrink: 0;
+  font-size: 10px;
+  padding: 1px 5px;
+  border-radius: var(--c2d-radius-xs);
+  border: 1px solid var(--c2d-border);
+  color: var(--c2d-text-dim);
+}
+.ag-src-project {
+  color: var(--c2d-accent);
+  border-color: var(--c2d-accent);
+}
+.ag-detail {
+  flex: 1;
+  min-width: 0;
+  padding: 8px 12px;
+  overflow-y: auto;
+  max-height: 300px;
+}
+.ag-detail-desc {
+  font-size: 12px;
+  color: var(--c2d-text-dim);
+  margin-bottom: 6px;
+  line-height: 1.5;
+}
+.ag-detail-tools {
+  font-size: 11px;
+  color: var(--c2d-text-faint);
+  margin-bottom: 8px;
+  font-family: var(--c2d-font-mono);
+}
+.ag-detail-hint {
+  font-size: 12px;
+  color: var(--c2d-text-faint);
+  padding: 12px 0;
+}
+.ag-detail-md {
+  font-size: 12px;
+}
+
 /* 输入框 */
 .composer {
   border-top: 1px solid var(--c2d-border);

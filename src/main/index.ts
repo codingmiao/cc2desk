@@ -17,6 +17,7 @@ import {
 } from './storage'
 import { listSkills } from './skills'
 import { listMcpServers } from './mcp'
+import { listAgents } from './agents'
 import { wslProjectsRoot, wslHome } from './wsl'
 import { getSettings, loadSettings, updateSettings } from './settings'
 import {
@@ -371,6 +372,9 @@ function registerIpc(): void {
 
   // P3 MCP 面板：列当前会话能用的 MCP server（三处合并，只读）
   ipcMain.handle('mcp:list', (_e, cwd: string) => listMcpServers(cwd))
+
+  // P3 子代理浏览器：列项目级 + 用户级自定义子代理（含 .md 全文）
+  ipcMain.handle('agents:list', (_e, cwd: string) => listAgents(cwd))
 
   // 文件查看器：读文件（带大小上限 + 二进制检测）
   ipcMain.handle('files:read', (_e, cwd: string, filePath: string) => readFile(cwd, filePath))

@@ -84,7 +84,7 @@
 ### P3（概要见 §6）
 
 轨迹视图、Side Chat（forkSession）、diff 行评论回传、后台任务面板（backgroundTasks）、
-定时任务、MCP/skills 面板、会话摘要面板、变更摘要卡、HTML 预览、worktree、agents、预算、
+定时任务、MCP/skills/子代理 面板、会话摘要面板、变更摘要卡、HTML 预览、worktree、预算、
 supportedCommands 斜杠菜单。
 
 ---
@@ -615,7 +615,8 @@ const [pendingPerms, setPendingPerms] = useState<Record<string, PermissionReques
 | 变更摘要卡 | result 前聚合本轮 Edit/Write（+n −m，点开 diff） | jsonl 渲染层 | ✅ P3-1 |
 | HTML 预览 | FileViewer 加 iframe 预览分支（`sandbox="allow-scripts" srcDoc`，md/html 可预览） | Electron iframe | ✅ 已实现 |
 | worktree 隔离 | NewSessionModal 选项 + git 封装 | 自建 | ⬜ |
-| agents / budget / effort / supportedCommands | 会话设置弹窗扩展（启动参数类） | SDK options | ⬜ |
+| 子代理浏览器 | ChatView 顶部抽屉（chat-head"🤖 子代理"按钮）：项目级 + 用户级自定义子代理列表（名称/描述/来源徽标）+ 点开看 .md 正文（描述/工具/系统提示词） | `.claude/agents` 扫描（`src/main/agents.ts`，纯 node 可单测） | ✅ P3-7 |
+| budget / supportedCommands 会话设置扩展 | 会话设置弹窗扩展（启动参数类） | SDK options | ⬜（effort 已在 P2 状态栏实现） |
 | "总是允许"跨重启持久化 | 写用户 settings 的 permissions.allow（带确认） | 自建（谨慎） | ⬜ |
 
 ---
@@ -748,6 +749,12 @@ const [pendingPerms, setPendingPerms] = useState<Record<string, PermissionReques
 - [x] P3-6a〔静〕`listMcpServers`（三处合并：`<cwd>/.mcp.json` 项目级 + `~/.claude.json` 的 `projects[<cwd>].mcpServers` 按项目 + 顶层 `mcpServers` 用户级 / 同名项目级优先 / 字段解析 type/command/args/url/env / 缺文件 → 空 / 坏 JSON → 空不抛 / 按 name 排序）+ `McpServersPanel` 渲染（open 展开头/列表/类型/来源徽标 / 折叠 / 空 server 提示 / 选中 → 详情 类型/命令/参数/URL/env 打码）（2026-11-21 `phase0/test-p3-mcp.tsx` 19/19：listMcpServers 临时目录 7 组 + McpServersPanel SSR 12 组）
 - [x] P3-6b〔运〕新会话（tmp cwd 预置 `.mcp.json` 含 1 个 stdio server）内置模式 → chat-head 出"🔌 MCP 1"按钮，点它展开顶部抽屉：标题"MCP" + "1 个已配置" + server 行（demo + stdio + 项目级徽标）+ 点 server 后详情区显示 类型/命令 + env 值打码不泄露（2026-11-21 live `_pw/verify-p3-mcp.cjs` 13/13）
 - [x] P3-6c〔静〕`npm run typecheck` 绿（2026-11-21）
+
+### P3-7. 子代理浏览器（§6 子代理浏览器）
+
+- [x] P3-7a〔静〕`parseAgentFrontmatter`（name/description/tools 提取 / 去引号 / 无 frontmatter / 多余字段忽略）+ `listAgents`（项目级 + 用户级合并 / 同名项目级优先 / 非 .md 跳过 / 无 frontmatter 用文件名 / 按 name 排序 / 空目录 → 空数组）+ `AgentsPanel` 渲染（open 展开头/列表/来源徽标 / 折叠 / 空提示 / 选中 → 描述 + 工具 + 正文）（2026-11-21 `phase0/test-p3-agents.tsx` 26/26：frontmatter 4 组 + listAgents 临时目录 8 组 + AgentsPanel SSR 12 组）
+- [x] P3-7b〔运〕新会话（tmp cwd 预置 `.claude/agents/demo.md`）内置模式 → chat-head 出"🤖 子代理 1"按钮，点它展开顶部抽屉：标题"子代理" + "1 个可用" + 子代理行（demo + 项目级徽标）+ 点子代理后详情区显示 描述 + 工具 + 正文（2026-11-21 live `_pw/verify-p3-agents.cjs` 12/12）
+- [x] P3-7c〔静〕`npm run typecheck` 绿（2026-11-21）
 
 > P2/P3 开工前，按同格式在本文档追加对应组的验收要点，再按本工作流执行。
 
