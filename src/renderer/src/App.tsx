@@ -971,6 +971,7 @@ export default function App(): JSX.Element {
               bottomRef={bottomRef}
               hasSelection={!!selection}
               readOnly={selection ? selection.host === 'ssh' : false}
+              visible={!currentIsTerminal}
               title={selection?.title ?? ''}
               cwd={selection?.cwd ?? ''}
               host={selection?.host ?? 'windows'}

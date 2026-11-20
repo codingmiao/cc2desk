@@ -21,6 +21,9 @@ interface Props {
   bottomRef: React.RefObject<HTMLDivElement>
   hasSelection: boolean
   readOnly: boolean
+  // 当前是否显示（内置模式可见）。变可见时自动聚焦输入框——从终端切过来焦点还留在
+  // 被隐藏的 xterm 上，不聚焦就得先点一下才能敲字（对齐 Terminal 的 term.focus()）。
+  visible: boolean
   title: string
   cwd: string
   host: HostKind
@@ -130,6 +133,7 @@ export function ChatView({
   bottomRef,
   hasSelection,
   readOnly,
+  visible,
   title,
   cwd,
   host,
@@ -169,6 +173,14 @@ export function ChatView({
     ta.style.height = 'auto'
     ta.style.height = Math.min(ta.scrollHeight, 160) + 'px'
   }, [input])
+
+  // 变可见时聚焦输入框（从终端切到内置：焦点还留在被隐藏的 xterm 上，不聚焦敲字没反应）。
+  // 只在"变为可见"那一帧聚焦，不抢用户正在编辑时的焦点（visible 持续为 true 时不重复触发）。
+  useEffect(() => {
+    if (!visible || readOnly) return
+    const raf = requestAnimationFrame(() => taRef.current?.focus())
+    return () => cancelAnimationFrame(raf)
+  }, [visible, readOnly])
 
   // 拉项目自定义命令（cwd 变时）
   useEffect(() => {
