@@ -607,12 +607,12 @@ const [pendingPerms, setPendingPerms] = useState<Record<string, PermissionReques
 | 轨迹视图 | ChatView 顶部抽屉（chat-head"🧭 轨迹"按钮）：按轮分组时间线 + 每工具调用 摘要/状态/结果 + 轮末指标 | jsonl 真相源（独家红利，零新增 IPC——历史读回已有） | ✅ P3-3 |
 | Side Chat | index.ts +`session:fork`；renderer 侧边小窗 | `Query.forkSession()` | ✅ P2B |
 | diff 行评论回传 | FileViewer 加 Monaco diff 模式；评论拼成 user 消息 `pump.push` | Monaco + 现有输入泵 | ✅ P2C |
-| 后台任务面板 | 新 settings 级面板 | `backgroundTasks()` / `stopTask()` | ⬜ |
+| 后台任务面板 | ChatView 顶部抽屉（chat-head"⏳ 后台"按钮）：任务列表（图标/类型/描述）+ 停止按钮 | `background_tasks_changed` 事件（REPLACE 语义）+ `stopTask()` | ✅ P3-4 |
 | 定时任务 | 新 main 模块 scheduler.ts + headless query（不占 LiveSession） | 自建（node 调度 + SDK） | ⬜ |
 | MCP/skills 面板 | 设置弹窗新页 | `setMcpServers()` + `.claude/skills` 扫描 | ⬜ |
 | 会话摘要面板 | ChatView 顶部抽屉：引用文件清单（Read）+ Edit/Write 产出物 | jsonl 渲染层 | ✅ P3-2 |
 | 变更摘要卡 | result 前聚合本轮 Edit/Write（+n −m，点开 diff） | jsonl 渲染层 | ✅ P3-1 |
-| HTML 预览 | FileViewer 加 webview 分支 | Electron webview | ⬜ |
+| HTML 预览 | FileViewer 加 iframe 预览分支（`sandbox="allow-scripts" srcDoc`，md/html 可预览） | Electron iframe | ✅ 已实现 |
 | worktree 隔离 | NewSessionModal 选项 + git 封装 | 自建 | ⬜ |
 | agents / budget / effort / supportedCommands | 会话设置弹窗扩展（启动参数类） | SDK options | ⬜ |
 | "总是允许"跨重启持久化 | 写用户 settings 的 permissions.allow（带确认） | 自建（谨慎） | ⬜ |
@@ -729,6 +729,12 @@ const [pendingPerms, setPendingPerms] = useState<Record<string, PermissionReques
 - [x] P3-3a〔静〕`buildTrajectory(messages)`：按 user 消息分轮 / 工具挂当前轮 / result 指标挂当前轮 / 总工具数与总耗时累加 / 空会话 → 空 rounds / 摘要字段提取（Bash→command、Read→file_path、Grep→pattern、无字段→JSON 截断）/ 错误工具 state=error（2026-11-21 SSR `phase0/test-p3-trajectory.tsx` 27/27：投影 5 组 + TrajectoryView 渲染 open 展开轮头/用户文本/工具行/总耗时 / 折叠 / 无工具轮"（无工具调用）" / 错误标 ✗）
 - [x] P3-3b〔运〕新会话预建 src.txt，发"读 src.txt 并建 a.txt(3行)"→ 本轮跑完后 chat-head 出"🧭 轨迹"按钮，点它展开顶部抽屉：标题"轨迹" + "1 轮 · 2 次工具" + "第 1 轮" + 工具行 Read/Write + 用户 prompt + 总耗时 ⏱（2026-11-21 live `_pw/verify-p3-trajectory.cjs` 11/11）
 - [x] P3-3c〔静〕`npm run typecheck` 绿（2026-11-21）
+
+### P3-4. 后台任务面板（§6 后台任务面板）
+
+- [x] P3-4a〔静〕`BackgroundTasksPanel` 渲染：open=true 展开（头 + 任务行：图标/类型/描述/停止按钮）/ open=false 折叠（只有头）/ ambient 任务加 ambient class / 空任务 → "0 个在跑" / subagentType 拼接 / 无描述 → "（无描述）" / 未知类型图标回落 ⏳ / 无 onStop → 无停止按钮（2026-11-21 SSR `phase0/test-p3-bgtasks.tsx` 20/20）
+- [x] P3-4b〔运〕新会话发"用 PowerShell 后台跑 Start-Sleep 60（run_in_background: true）"→ SDK 发 `background_tasks_changed`（REPLACE）→ chat-head 出"⏳ 后台 1"按钮，点它展开顶部抽屉：标题"后台任务" + "1 个在跑" + 任务行（类型 local_bash + 停止按钮）（2026-11-21 live `_pw/verify-p3-bgtasks.cjs` 7/7）
+- [x] P3-4c〔静〕`npm run typecheck` 绿（2026-11-21）
 
 > P2/P3 开工前，按同格式在本文档追加对应组的验收要点，再按本工作流执行。
 

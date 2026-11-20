@@ -1,5 +1,6 @@
 import { memo, useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import type {
+  BgTask,
   ChatMessage,
   ContextUsage,
   HostKind,
@@ -60,6 +61,10 @@ interface Props {
   stream?: { text: string; thinking: string } | null
   // P2B③：子代理运行日志（toolUseId → 累积文本 tail）。子代理卡展开时显示。
   subagentLog?: Record<string, string>
+  // P3 后台任务面板：当前会话的后台任务（REPLACE 语义，空 = 无后台任务）。
+  bgTasks?: BgTask[]
+  // 停掉某个后台任务（进程内控制，不杀会话）。
+  onStopBackgroundTask?: (taskId: string) => void
 }
 
 const STATUS_TEXT: Record<SessionStatus, string> = {
@@ -360,6 +365,68 @@ const TRAJ_ICON: Record<string, string> = {
   Task: '🧩',
   Agent: '🧩',
   TodoWrite: '☑'
+}
+
+// P3 后台任务面板：当前会话正在后台跑的任务（shell / subagent / monitor / workflow）。
+// 数据源 = SDK background_tasks_changed（REPLACE 语义，只含"活着"的任务；完成即移除）。
+// 受控展开/收起（chat-head"后台"按钮切换）。每任务一行：图标 + 类型 + 描述 + 停止按钮。
+const BG_TASK_ICON: Record<string, string> = {
+  shell: '🔧',
+  subagent: '🧩',
+  monitor: '📡',
+  workflow: '🔁'
+}
+
+export function BackgroundTasksPanel({
+  tasks,
+  open,
+  onToggle,
+  onStop
+}: {
+  tasks: BgTask[]
+  open: boolean
+  onToggle: () => void
+  onStop?: (taskId: string) => void
+}): JSX.Element {
+  const n = tasks.length
+  return (
+    <div className="bg-tasks">
+      <div className="bt-head" onClick={onToggle}>
+        <span className="bt-caret">{open ? '▾' : '▸'}</span>
+        <span className="bt-icon">⏳</span>
+        <span className="bt-title">后台任务</span>
+        <span className="bt-count">{n} 个在跑</span>
+      </div>
+      {open && (
+        <div className="bt-body">
+          {tasks.map((t) => (
+            <div className={`bt-task${t.ambient ? ' ambient' : ''}`} key={t.id}>
+              <span className="bt-task-icon">{BG_TASK_ICON[t.type] ?? '⏳'}</span>
+              <span className="bt-task-type" title={t.type}>
+                {t.type}
+                {t.subagentType ? ` · ${t.subagentType}` : ''}
+              </span>
+              <span className="bt-task-desc" title={t.description}>
+                {t.description || '（无描述）'}
+              </span>
+              {onStop && (
+                <button
+                  className="bt-task-stop"
+                  title="停止该后台任务"
+                  onClick={(e) => {
+                    e.stopPropagation()
+                    onStop(t.id)
+                  }}
+                >
+                  停止
+                </button>
+              )}
+            </div>
+          ))}
+        </div>
+      )}
+    </div>
+  )
 }
 
 // 权限卡片里"input 摘要"：把工具入参压成一行可读文本（Bash→command、Write→file_path…）。
@@ -1015,7 +1082,9 @@ export function ChatView({
   sideChatEnabled,
   onOpenSideChat,
   stream,
-  subagentLog
+  subagentLog,
+  bgTasks,
+  onStopBackgroundTask
 }: Props): JSX.Element {
   const taRef = useRef<HTMLTextAreaElement>(null)
   // P2B②：最新一条 TodoWrite 的消息 id（该卡展开，历史折叠成一行）
@@ -1079,6 +1148,11 @@ export function ChatView({
   const [trajOpen, setTrajOpen] = useState(false)
   useEffect(() => {
     setTrajOpen(false)
+  }, [cwd])
+  // P3 后台任务面板：有后台任务时显示入口（chat-head"后台"按钮）。展开态切会话重置收起。
+  const [bgOpen, setBgOpen] = useState(false)
+  useEffect(() => {
+    setBgOpen(false)
   }, [cwd])
   // P2C：行评论回传 —— 审阅清单（点 diff 行号加入；回传组装成一条 user 消息走现有发送通道）。
   // 切会话清空（避免上个会话的清单串到新会话）。
@@ -1460,6 +1534,16 @@ export function ChatView({
             🧭 轨迹
           </button>
         )}
+        {/* P3 后台任务面板：有后台任务时显示入口，点它展开/收起任务抽屉 */}
+        {(bgTasks?.length ?? 0) > 0 && (
+          <button
+            className={`chat-head-btn bg-entry${bgOpen ? ' open' : ''}`}
+            onClick={() => setBgOpen((o) => !o)}
+            title="本会话正在后台跑的任务"
+          >
+            ⏳ 后台 {bgTasks!.length}
+          </button>
+        )}
         {/* P2B④：plan 模式 → 计划入口（面板在下方，按钮仅作状态提示/锚点） */}
         {settings?.permissionMode === 'plan' && (
           <button className="chat-head-btn plan-entry" title="当前处于计划模式">
@@ -1498,6 +1582,15 @@ export function ChatView({
       {/* P3 轨迹视图（顶部抽屉，受控展开；有对话时显示） */}
       {trajectory.rounds.length > 0 && trajOpen && (
         <TrajectoryView traj={trajectory} open={trajOpen} onToggle={() => setTrajOpen((o) => !o)} />
+      )}
+      {/* P3 后台任务面板（顶部抽屉，受控展开；有后台任务时显示） */}
+      {(bgTasks?.length ?? 0) > 0 && bgOpen && (
+        <BackgroundTasksPanel
+          tasks={bgTasks!}
+          open={bgOpen}
+          onToggle={() => setBgOpen((o) => !o)}
+          onStop={onStopBackgroundTask}
+        />
       )}
       {/* P2B④：Plan 面板（plan 模式 / 刚批准执行中 / 已完成 时显示） */}
       {settings && <PlanPanel messages={messages} planMode={settings.permissionMode === 'plan'} planText={planText} />}

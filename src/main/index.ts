@@ -32,6 +32,7 @@ import {
   setSessionModel,
   setSessionPermissionMode,
   setSessionEffort,
+  stopBackgroundTask,
   getContextUsage
 } from './claude'
 import { startPty, writePty, resizePty, stopPty, stopPtyBySession, stopAllPty, isPtyLive, livePtyIds, ptySessionId, adoptPty, sweepOrphanConhosts, sweepDeadParentConhosts } from './pty'
@@ -264,6 +265,17 @@ function registerIpc(): void {
       }
     })
   }
+
+  // P3 后台任务面板：停掉某个后台任务。失败（会话不在线 / 任务已不在）→ 返回 false，
+  // 不弹 error-banner（停一个已消失的任务不算错误，面板会随 background_tasks_changed 自动收敛）。
+  ipcMain.handle('session:stopBackgroundTask', async (_e, sessionId: string, taskId: string) => {
+    try {
+      await stopBackgroundTask(sessionId, taskId)
+      return true
+    } catch {
+      return false
+    }
+  })
 
   // 上下文用量（full → summary 降级 → null）
   ipcMain.handle('session:getContextUsage', (_e, sessionId: string) => getContextUsage(sessionId))

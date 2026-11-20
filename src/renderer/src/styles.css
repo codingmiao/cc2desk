@@ -1951,6 +1951,98 @@ body {
   color: var(--c2d-text-faint);
 }
 
+/* P3 后台任务面板（顶部抽屉，受控展开） */
+.chat-head-btn.bg-entry.open {
+  color: var(--c2d-accent);
+  background: var(--c2d-bg-hover);
+}
+.bg-tasks {
+  max-width: 860px;
+  margin: 6px 0 2px;
+  border: 1px solid var(--c2d-border);
+  border-radius: var(--c2d-radius-sm);
+  background: var(--c2d-bg-panel);
+  overflow: hidden;
+}
+.bt-head {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  padding: 6px 10px;
+  cursor: pointer;
+  font-size: 12px;
+  user-select: none;
+}
+.bt-head:hover {
+  background: var(--c2d-bg-hover);
+}
+.bt-caret {
+  color: var(--c2d-text-faint);
+  width: 10px;
+  flex-shrink: 0;
+}
+.bt-icon {
+  flex-shrink: 0;
+}
+.bt-title {
+  color: var(--c2d-text);
+  font-weight: 600;
+}
+.bt-count {
+  color: var(--c2d-text-dim);
+}
+.bt-body {
+  border-top: 1px solid var(--c2d-border);
+  padding: 4px 0;
+  max-height: 260px;
+  overflow-y: auto;
+}
+.bt-task {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  padding: 4px 10px;
+  font-size: 12px;
+}
+.bt-task + .bt-task {
+  border-top: 1px solid var(--c2d-border);
+}
+.bt-task.ambient {
+  opacity: 0.6;
+}
+.bt-task-icon {
+  flex-shrink: 0;
+}
+.bt-task-type {
+  color: var(--c2d-text);
+  font-weight: 600;
+  flex-shrink: 0;
+  font-family: var(--c2d-font-mono);
+  font-size: 11px;
+}
+.bt-task-desc {
+  color: var(--c2d-text-dim);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  flex: 1;
+  min-width: 0;
+}
+.bt-task-stop {
+  flex-shrink: 0;
+  font-size: 11px;
+  color: var(--c2d-text-dim);
+  background: var(--c2d-bg-elev);
+  border: 1px solid var(--c2d-border);
+  border-radius: var(--c2d-radius-xs);
+  padding: 2px 8px;
+  cursor: pointer;
+}
+.bt-task-stop:hover {
+  color: var(--c2d-err);
+  border-color: var(--c2d-err);
+}
+
 /* 输入框 */
 .composer {
   border-top: 1px solid var(--c2d-border);

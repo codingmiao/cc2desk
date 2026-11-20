@@ -111,6 +111,18 @@ export interface Trajectory {
   totalDurationMs: number
 }
 
+// P3 后台任务面板：一个后台任务（shell / subagent / monitor / workflow）。
+// 数据源 = SDK 的 background_tasks_changed 事件（REPLACE 语义：整组替换，只含"活着"的任务）。
+// 任务完成即从列表移除（另有 task_notification 单独通知），故面板只展示"正在后台跑"的任务。
+export interface BgTask {
+  id: string // task_id
+  type: string // task_type：'shell' | 'subagent' | 'monitor' | 'workflow' | ...
+  subagentType?: string // subagent 任务的 agent 类型（如 general-purpose）
+  description: string // 人话描述（SDK 截断到 1000 字符）
+  parentTaskId?: string // 发起该任务的父 subagent（无 = 主线程发起）
+  ambient?: boolean // 非活动任务（watcher 等），UI 降权显示
+}
+
 export interface ChatMessage {
   id: string
   kind: MsgKind
@@ -222,6 +234,7 @@ export type LiveEvent =
   | { type: 'subagent-delta'; sessionId: string; toolUseId: string; text?: string; thinking?: string } // P2B：子代理内流增量
   | { type: 'subagent-end'; sessionId: string; toolUseId: string } // P2B：子代理 tool_result 到达
   | { type: 'settings'; sessionId: string; settings: SessionSettings } // P2：状态栏数据同步（init 回填 / 切换后 / status 变更）
+  | { type: 'background-tasks'; sessionId: string; tasks: BgTask[] } // P3：后台任务面板（REPLACE 语义，空 = 无后台任务）
 
 export type SessionStatus = 'idle' | 'running' | 'waiting-permission' | 'error' | 'stopped'
 

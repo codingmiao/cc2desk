@@ -1,5 +1,6 @@
 import { lazy, Suspense, useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import type {
+  BgTask,
   ChatMessage,
   ContextUsage,
   HostKind,
@@ -73,6 +74,9 @@ export default function App(): JSX.Element {
   // P2 状态栏：每会话 settings（settings 事件驱动，含后台会话）；ctxUsage 只存当前会话
   const [settingsMap, setSettingsMap] = useState<Record<string, SessionSettings>>({})
   const [ctxUsage, setCtxUsage] = useState<ContextUsage | null>(null)
+  // P3 后台任务面板：sessionId → 当前后台任务列表（REPLACE 语义，空 = 无后台任务）。
+  // 按会话分桶，后台会话也存（切过去面板还在）。
+  const [bgTasksMap, setBgTasksMap] = useState<Record<string, BgTask[]>>({})
   // P2B①：流式气泡（主视图 + 旁聊各一份）。partial 事件累积，完整 assistant/result 到达清空。
   const [stream, setStream] = useState<{ text: string; thinking: string } | null>(null)
   const [sideStream, setSideStream] = useState<{ text: string; thinking: string } | null>(null)
@@ -609,6 +613,12 @@ export default function App(): JSX.Element {
         })
         return
       }
+      // P3 后台任务面板：REPLACE 语义，按会话分桶（后台会话也存，切过去面板还在）。
+      // 空数组 = 无后台任务（面板收起）。
+      if (ev.type === 'background-tasks') {
+        setBgTasksMap((prev) => ({ ...prev, [ev.sessionId]: ev.tasks }))
+        return
+      }
       // P2 settings 事件（模型/权限/思考强度变化）：按会话分桶，后台会话也同步。
       if (ev.type === 'settings') {
         setSettingsMap((prev) => ({ ...prev, [ev.sessionId]: ev.settings }))
@@ -1141,6 +1151,13 @@ export default function App(): JSX.Element {
     if (!sel?.sessionId) return
     void api.setSessionEffort(sel.sessionId, effort)
   }, [])
+  // P3 后台任务面板：停掉某个后台任务。任务被停后 SDK 发 background_tasks_changed
+  // （REPLACE）把它从列表移除 → 面板自动收敛，这里不本地改 bgTasksMap。
+  const onStopBackgroundTask = useCallback((taskId: string) => {
+    const sel = selectionRef.current
+    if (!sel?.sessionId) return
+    void api.stopBackgroundTask(sel.sessionId, taskId)
+  }, [])
 
   // ---- P2：Side Chat ----
   // 打开（或重开）旁聊：杀旧旁聊进程（若有）、清空抽屉、记快照；懒启动（首条消息才 startSession）。
@@ -1311,6 +1328,8 @@ export default function App(): JSX.Element {
               onSetModel={onSetModel}
               onSetPermissionMode={onSetPermissionMode}
               onSetEffort={onSetEffort}
+              bgTasks={selection?.sessionId ? bgTasksMap[selection.sessionId] ?? [] : []}
+              onStopBackgroundTask={onStopBackgroundTask}
               stream={stream}
               subagentLog={subagentLog}
               sideChatEnabled={

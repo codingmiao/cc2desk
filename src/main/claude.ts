@@ -12,6 +12,7 @@
 import { parseEvent, computeTurnMetrics } from './storage'
 import { extractSettingsArg, applyStreamEvent } from './hooks'
 import type {
+  BgTask,
   ContextUsage,
   LiveEvent,
   SessionSettings,
@@ -290,6 +291,15 @@ export async function setSessionEffort(sessionId: string, effort: string | null)
   emitSettings(s)
 }
 
+// P3 后台任务面板：停掉某个后台任务。SDK 的 stopTask(taskId) 是进程内控制，
+// 不杀会话进程（绿点不闪）。任务被停后 SDK 会发 background_tasks_changed（REPLACE）
+// 把它从列表移除 → 面板自动更新，无需本地维护任务态。
+export async function stopBackgroundTask(sessionId: string, taskId: string): Promise<void> {
+  const s = sessions.get(sessionId)
+  if (!s?.q) throw new Error('会话不在线')
+  await s.q.stopTask(taskId)
+}
+
 // getContextUsage full detail 的渲染投影（只留 UI 要的；summary 降级时下钻字段缺省 → UI 隐藏）
 function projectContextUsage(r: any): ContextUsage {
   const num = (v: unknown): number => (typeof v === 'number' ? v : 0)
@@ -479,6 +489,23 @@ async function runMessageLoop(
           s.settings.permissionMode = pm
           emitSettings(s)
         }
+      }
+      // P3：后台任务变更（REPLACE 语义）→ 投影成 BgTask[] 下发。任务完成即从列表移除，
+      // 故空数组 = 无后台任务（面板收起）。ambient（watcher 等非活动任务）保留但 UI 降权。
+      if (msg.type === 'system' && msg.subtype === 'background_tasks_changed') {
+        const raw = (msg as { tasks?: unknown[] }).tasks ?? []
+        const tasks: BgTask[] = raw.map((t) => {
+          const x = t as Record<string, unknown>
+          return {
+            id: String(x.task_id ?? ''),
+            type: String(x.task_type ?? ''),
+            subagentType: typeof x.subagent_type === 'string' ? x.subagent_type : undefined,
+            description: String(x.description ?? ''),
+            parentTaskId: typeof x.parent_task_id === 'string' ? x.parent_task_id : undefined,
+            ambient: typeof x.ambient === 'boolean' ? x.ambient : undefined
+          }
+        })
+        s.emit({ type: 'background-tasks', sessionId: s.id, tasks })
       }
       // P2B①：stream_event 帧 → 流组装器 → 节流 emit partial / subagent-delta。
       // 不进 parseEvent（stream_event 不在其 switch 里，天然返回 []），单独处理。
