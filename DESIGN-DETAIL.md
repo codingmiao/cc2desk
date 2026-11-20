@@ -609,7 +609,8 @@ const [pendingPerms, setPendingPerms] = useState<Record<string, PermissionReques
 | diff 行评论回传 | FileViewer 加 Monaco diff 模式；评论拼成 user 消息 `pump.push` | Monaco + 现有输入泵 | ✅ P2C |
 | 后台任务面板 | ChatView 顶部抽屉（chat-head"⏳ 后台"按钮）：任务列表（图标/类型/描述）+ 停止按钮 | `background_tasks_changed` 事件（REPLACE 语义）+ `stopTask()` | ✅ P3-4 |
 | 定时任务 | 新 main 模块 scheduler.ts + headless query（不占 LiveSession） | 自建（node 调度 + SDK） | ⬜ |
-| MCP/skills 面板 | 设置弹窗新页 | `setMcpServers()` + `.claude/skills` 扫描 | ⬜ |
+| 技能浏览器 | ChatView 顶部抽屉（chat-head"🧠 技能"按钮）：项目级 + 用户级技能列表（名称/描述/来源徽标）+ 点开看 SKILL.md 正文 | `.claude/skills` 扫描（`src/main/skills.ts`，纯 node 可单测） | ✅ P3-5 |
+| MCP 面板 | 设置弹窗新页 | `setMcpServers()` | ⬜ |
 | 会话摘要面板 | ChatView 顶部抽屉：引用文件清单（Read）+ Edit/Write 产出物 | jsonl 渲染层 | ✅ P3-2 |
 | 变更摘要卡 | result 前聚合本轮 Edit/Write（+n −m，点开 diff） | jsonl 渲染层 | ✅ P3-1 |
 | HTML 预览 | FileViewer 加 iframe 预览分支（`sandbox="allow-scripts" srcDoc`，md/html 可预览） | Electron iframe | ✅ 已实现 |
@@ -735,6 +736,12 @@ const [pendingPerms, setPendingPerms] = useState<Record<string, PermissionReques
 - [x] P3-4a〔静〕`BackgroundTasksPanel` 渲染：open=true 展开（头 + 任务行：图标/类型/描述/停止按钮）/ open=false 折叠（只有头）/ ambient 任务加 ambient class / 空任务 → "0 个在跑" / subagentType 拼接 / 无描述 → "（无描述）" / 未知类型图标回落 ⏳ / 无 onStop → 无停止按钮（2026-11-21 SSR `phase0/test-p3-bgtasks.tsx` 20/20）
 - [x] P3-4b〔运〕新会话发"用 PowerShell 后台跑 Start-Sleep 60（run_in_background: true）"→ SDK 发 `background_tasks_changed`（REPLACE）→ chat-head 出"⏳ 后台 1"按钮，点它展开顶部抽屉：标题"后台任务" + "1 个在跑" + 任务行（类型 local_bash + 停止按钮）（2026-11-21 live `_pw/verify-p3-bgtasks.cjs` 7/7）
 - [x] P3-4c〔静〕`npm run typecheck` 绿（2026-11-21）
+
+### P3-5. 技能浏览器（§6 技能浏览器）
+
+- [x] P3-5a〔静〕`parseSkillFrontmatter`（name/description 提取 / 去引号 / 无 frontmatter / 多余字段忽略）+ `listSkills`（项目级 + 用户级合并 / 同名项目级优先 / 无 SKILL.md 目录跳过 / 按 name 排序 / 空目录 → 空数组）+ `SkillsPanel` 渲染（open 展开头/列表/来源徽标 / 折叠 / 空技能提示 / 选中技能 → 描述 + 正文）（2026-11-21 `phase0/test-p3-skills.tsx` 23/23：frontmatter 4 组 + listSkills 临时目录 7 组 + SkillsPanel SSR 12 组）
+- [x] P3-5b〔运〕新会话（tmp cwd）内置模式 → chat-head 出"🧠 技能 1"按钮，点它展开顶部抽屉：标题"技能" + "1 个可用" + 技能行（tavily-web-search + 用户级徽标）+ 点技能后详情区显示描述 + 正文（2026-11-21 live `_pw/verify-p3-skills.cjs` 8/8）
+- [x] P3-5c〔静〕`npm run typecheck` 绿（2026-11-21）
 
 > P2/P3 开工前，按同格式在本文档追加对应组的验收要点，再按本工作流执行。
 

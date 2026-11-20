@@ -9,6 +9,7 @@ import type {
   SessionSettings,
   SessionStatus,
   SessionSummary,
+  SkillInfo,
   TodoItem,
   ToolInfo,
   Trajectory,
@@ -423,6 +424,66 @@ export function BackgroundTasksPanel({
               )}
             </div>
           ))}
+        </div>
+      )}
+    </div>
+  )
+}
+
+// P3 技能浏览器：当前 cwd 可用的技能（项目级 + 用户级，同名项目级优先）。
+// 数据源 = main 侧扫描 <cwd>/.claude/skills + ~/.claude/skills 的 SKILL.md。
+// 列表（名称 + 描述 + 来源徽标）；点某技能 → 右侧/下方展开 SKILL.md 正文（Markdown 渲染）。
+export function SkillsPanel({
+  skills,
+  open,
+  onToggle
+}: {
+  skills: SkillInfo[]
+  open: boolean
+  onToggle: () => void
+}): JSX.Element {
+  const [sel, setSel] = useState<string | null>(null)
+  const cur = skills.find((s) => s.name === sel) ?? null
+  return (
+    <div className="skills">
+      <div className="sk-head" onClick={onToggle}>
+        <span className="sk-caret">{open ? '▾' : '▸'}</span>
+        <span className="sk-icon">🧠</span>
+        <span className="sk-title">技能</span>
+        <span className="sk-count">{skills.length} 个可用</span>
+      </div>
+      {open && (
+        <div className="sk-body">
+          {skills.length === 0 ? (
+            <div className="sk-empty">（当前目录与用户目录都没有技能）</div>
+          ) : (
+            <div className="sk-cols">
+              <div className="sk-list">
+                {skills.map((s) => (
+                  <div
+                    key={s.name}
+                    className={`sk-item${cur?.name === s.name ? ' sel' : ''}`}
+                    onClick={() => setSel(s.name)}
+                  >
+                    <span className="sk-item-name">{s.name}</span>
+                    <span className={`sk-src sk-src-${s.source}`}>{s.source === 'project' ? '项目' : '用户'}</span>
+                  </div>
+                ))}
+              </div>
+              <div className="sk-detail">
+                {cur ? (
+                  <>
+                    <div className="sk-detail-desc">{cur.description || '（无描述）'}</div>
+                    <div className="sk-detail-md">
+                      <Markdown text={cur.content} />
+                    </div>
+                  </>
+                ) : (
+                  <div className="sk-detail-hint">← 点左侧技能看正文</div>
+                )}
+              </div>
+            </div>
+          )}
         </div>
       )}
     </div>
@@ -1154,6 +1215,31 @@ export function ChatView({
   useEffect(() => {
     setBgOpen(false)
   }, [cwd])
+  // P3 技能浏览器：当前 cwd 可用的技能（项目级 + 用户级）。cwd 变时重扫；展开态切会话重置收起。
+  const [skills, setSkills] = useState<SkillInfo[]>([])
+  const [skillsOpen, setSkillsOpen] = useState(false)
+  useEffect(() => {
+    setSkillsOpen(false)
+  }, [cwd])
+  useEffect(() => {
+    if (!cwd) {
+      setSkills([])
+      return
+    }
+    let cancelled = false
+    const api = (window as any).cc2desk
+    api
+      .listSkills(cwd)
+      .then((list: SkillInfo[]) => {
+        if (!cancelled) setSkills(list)
+      })
+      .catch(() => {
+        if (!cancelled) setSkills([])
+      })
+    return () => {
+      cancelled = true
+    }
+  }, [cwd])
   // P2C：行评论回传 —— 审阅清单（点 diff 行号加入；回传组装成一条 user 消息走现有发送通道）。
   // 切会话清空（避免上个会话的清单串到新会话）。
   const [reviewItems, setReviewItems] = useState<ReviewItem[]>([])
@@ -1544,6 +1630,14 @@ export function ChatView({
             ⏳ 后台 {bgTasks!.length}
           </button>
         )}
+        {/* P3 技能浏览器：当前 cwd 可用的技能（项目级 + 用户级），点它展开/收起抽屉 */}
+        <button
+          className={`chat-head-btn skills-entry${skillsOpen ? ' open' : ''}`}
+          onClick={() => setSkillsOpen((o) => !o)}
+          title="当前目录可用的技能（项目级 + 用户级）"
+        >
+          🧠 技能{skills.length > 0 ? ` ${skills.length}` : ''}
+        </button>
         {/* P2B④：plan 模式 → 计划入口（面板在下方，按钮仅作状态提示/锚点） */}
         {settings?.permissionMode === 'plan' && (
           <button className="chat-head-btn plan-entry" title="当前处于计划模式">
@@ -1591,6 +1685,10 @@ export function ChatView({
           onToggle={() => setBgOpen((o) => !o)}
           onStop={onStopBackgroundTask}
         />
+      )}
+      {/* P3 技能浏览器（顶部抽屉，受控展开；点"技能"按钮展开，空也显示提示） */}
+      {skillsOpen && (
+        <SkillsPanel skills={skills} open={skillsOpen} onToggle={() => setSkillsOpen((o) => !o)} />
       )}
       {/* P2B④：Plan 面板（plan 模式 / 刚批准执行中 / 已完成 时显示） */}
       {settings && <PlanPanel messages={messages} planMode={settings.permissionMode === 'plan'} planText={planText} />}

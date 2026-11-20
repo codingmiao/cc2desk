@@ -72,6 +72,8 @@ contextBridge.exposeInMainWorld('cc2desk', {
     ipcRenderer.invoke('settingsFiles:write', name, content),
   settingsFilesDelete: (name: string) => ipcRenderer.invoke('settingsFiles:delete', name),
   listCommands: (cwd: string) => ipcRenderer.invoke('commands:list', cwd),
+  // P3 技能浏览器：列项目级 + 用户级技能（含 SKILL.md 全文）
+  listSkills: (cwd: string) => ipcRenderer.invoke('skills:list', cwd),
   // 文件查看器 + @ 文件补全
   readFile: (cwd: string, filePath: string) => ipcRenderer.invoke('files:read', cwd, filePath),
   statFile: (cwd: string, filePath: string) => ipcRenderer.invoke('files:stat', cwd, filePath),

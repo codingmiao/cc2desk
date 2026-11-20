@@ -123,6 +123,17 @@ export interface BgTask {
   ambient?: boolean // 非活动任务（watcher 等），UI 降权显示
 }
 
+// P3 技能浏览器：一个可用技能（来自 <cwd>/.claude/skills 或 ~/.claude/skills 下的 SKILL.md）。
+// 数据源 = 扫描目录 + 解析 SKILL.md 的 YAML frontmatter（name/description）。
+// 同名技能项目级优先（覆盖用户级）。content = SKILL.md 全文（点开看正文）。
+export interface SkillInfo {
+  name: string // frontmatter name（缺省 = 目录名）
+  description: string // frontmatter description（缺省 = 空）
+  source: 'project' | 'user' // 来自项目级还是用户级
+  path: string // SKILL.md 绝对路径（点开看正文用）
+  content: string // SKILL.md 全文
+}
+
 export interface ChatMessage {
   id: string
   kind: MsgKind
