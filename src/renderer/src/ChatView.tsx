@@ -50,7 +50,8 @@ interface Props {
   // 权限卡片（内置模式）：当前会话挂起的权限请求；无 = 不显示。
   pendingPerm?: PermissionRequest
   // message：deny 时给 Claude 的拒绝理由（P2B④ 计划卡"继续讨论"用）。
-  onPermRespond?: (toolUseID: string, behavior: 'allow' | 'deny', always: boolean, message?: string) => void
+  // persist：true = "记住（跨重启）"，把允许规则写进 settings.local.json。
+  onPermRespond?: (toolUseID: string, behavior: 'allow' | 'deny', always: boolean, message?: string, persist?: boolean) => void
   // P2：状态栏三切换器 + 上下文用量环（settings === null → 整条隐藏，如 WSL / 历史会话）
   settings: SessionSettings | null
   ctxUsage: ContextUsage | null
@@ -697,7 +698,7 @@ export function PermCard({
   planText
 }: {
   pendingPerm: PermissionRequest
-  onPermRespond?: (toolUseID: string, behavior: 'allow' | 'deny', always: boolean, message?: string) => void
+  onPermRespond?: (toolUseID: string, behavior: 'allow' | 'deny', always: boolean, message?: string, persist?: boolean) => void
   planText?: string
 }): JSX.Element {
   // P2C §3.3：拒绝并附言（改动前拦截评论）—— 展开一个意见输入框，deny 时把意见作为 message 回传
@@ -745,12 +746,21 @@ export function PermCard({
       })()}
       <div className="perm-actions">
         {pendingPerm.suggestions && pendingPerm.suggestions.length > 0 && (
-          <button
-            className="perm-btn always"
-            onClick={() => onPermRespond?.(pendingPerm.toolUseID, 'allow', true)}
-          >
-            总是允许
-          </button>
+          <>
+            <button
+              className="perm-btn always"
+              onClick={() => onPermRespond?.(pendingPerm.toolUseID, 'allow', true)}
+            >
+              总是允许
+            </button>
+            <button
+              className="perm-btn always persist"
+              title="把这条允许规则写进 .claude/settings.local.json，下次起会话同类调用不再弹卡"
+              onClick={() => onPermRespond?.(pendingPerm.toolUseID, 'allow', true, undefined, true)}
+            >
+              记住（跨重启）
+            </button>
+          </>
         )}
         <button className="perm-btn allow" onClick={() => onPermRespond?.(pendingPerm.toolUseID, 'allow', false)}>
           允许

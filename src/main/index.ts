@@ -52,6 +52,7 @@ import {
 import type { HostKind, StartSessionOpts, PermissionRespond } from '../shared/types'
 import type { PermissionUpdate } from '@anthropic-ai/claude-agent-sdk'
 import { listSettingsFiles, readSettingsFile, writeSettingsFile, deleteSettingsFile } from './settingsFiles'
+import { persistSuggestions } from './permRules'
 
 // 数据目录便携化：所有运行数据（应用设置 / 钩子脚本 / 托管配置文件 / Chromium 缓存
 // GPU 缓存 / Local Storage / crash dumps…）都放软件目录下，不写 C 盘 AppData。
@@ -237,6 +238,14 @@ function registerIpc(): void {
         ? { behavior: 'allow', updatedPermissions: r.updatedPermissions as PermissionUpdate[] | undefined }
         : { behavior: 'deny', message: r.message ?? '用户在 cc2desk 中拒绝了此操作' }
     )
+    // "记住（跨重启）"：把 suggestions 写进 <cwd>/.claude/settings.local.json。
+    // 进程内 updatedPermissions 只活到本进程；这里落盘让下次起 claude 时已生效。
+    //   - addRules/replaceRules → permissions.allow（细粒度工具规则）
+    //   - setMode（如 acceptEdits，文件编辑类工具的"总是允许"）→ permissions.defaultMode
+    // 尽力而为（fire-and-forget）：写失败不影响本次允许，只少一条持久化规则。
+    if (r.persist && r.behavior === 'allow' && r.cwd && r.updatedPermissions?.length) {
+      void persistSuggestions(r.cwd, r.updatedPermissions).catch(() => {})
+    }
     sendToWin('session:event', { type: 'permission-resolved', sessionId: r.sessionId, toolUseID: r.toolUseID })
     return true
   })

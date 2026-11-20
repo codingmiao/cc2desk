@@ -1120,7 +1120,7 @@ export default function App(): JSX.Element {
   // 权限卡片答复（内置模式）：允许 / 拒绝 / 总是允许。
   // 总是允许 = 把 SDK 给的 suggestions 作为 updatedPermissions 回传（同类后续不再弹卡，E3）。
   const onPermRespond = useCallback(
-    (toolUseID: string, behavior: 'allow' | 'deny', always: boolean, message?: string) => {
+    (toolUseID: string, behavior: 'allow' | 'deny', always: boolean, message?: string, persist?: boolean) => {
       const sel = selectionRef.current
       if (!sel?.sessionId) return
       void api.permRespond({
@@ -1128,6 +1128,8 @@ export default function App(): JSX.Element {
         toolUseID,
         behavior,
         message,
+        cwd: sel.cwd,
+        persist,
         updatedPermissions: always && behavior === 'allow' ? (pendingPerms[sel.sessionId]?.suggestions as unknown[]) : undefined
       })
     },
@@ -1235,7 +1237,7 @@ export default function App(): JSX.Element {
 
   // 旁聊权限卡片答复（与主会话同构，按旁聊 sessionId）
   const onPermRespondSide = useCallback(
-    (toolUseID: string, behavior: 'allow' | 'deny', always: boolean, message?: string) => {
+    (toolUseID: string, behavior: 'allow' | 'deny', always: boolean, message?: string, persist?: boolean) => {
       const sc = sideChatRef.current
       if (!sc?.sessionId) return
       void api.permRespond({
@@ -1243,6 +1245,8 @@ export default function App(): JSX.Element {
         toolUseID,
         behavior,
         message,
+        cwd: sc.baseSel.cwd,
+        persist,
         updatedPermissions:
           always && behavior === 'allow' ? (pendingPerms[sc.sessionId]?.suggestions as unknown[]) : undefined
       })

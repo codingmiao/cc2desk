@@ -257,6 +257,8 @@ export interface PermissionRespond {
   behavior: 'allow' | 'deny'
   updatedPermissions?: unknown[] // behavior='allow' 且点了"总是允许"时带 suggestions
   message?: string // behavior='deny' 时给 Claude 看的拒绝理由（可选）
+  cwd?: string // 会话工作目录（"记住"持久化时定位 <cwd>/.claude/settings.local.json）
+  persist?: boolean // true = 把 suggestions 的允许规则写进 settings.local.json（跨重启）
 }
 
 // 实时事件（main → renderer）

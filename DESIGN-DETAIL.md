@@ -617,7 +617,7 @@ const [pendingPerms, setPendingPerms] = useState<Record<string, PermissionReques
 | worktree 隔离 | NewSessionModal 选项 + git 封装 | 自建 | ⬜ |
 | 子代理浏览器 | ChatView 顶部抽屉（chat-head"🤖 子代理"按钮）：项目级 + 用户级自定义子代理列表（名称/描述/来源徽标）+ 点开看 .md 正文（描述/工具/系统提示词） | `.claude/agents` 扫描（`src/main/agents.ts`，纯 node 可单测） | ✅ P3-7 |
 | budget / supportedCommands 会话设置扩展 | 会话设置弹窗扩展（启动参数类） | SDK options | ⬜（effort 已在 P2 状态栏实现） |
-| "总是允许"跨重启持久化 | 写用户 settings 的 permissions.allow（带确认） | 自建（谨慎） | ⬜ |
+| "总是允许"跨重启持久化 | 权限卡"记住（跨重启）"按钮 → 写 `<cwd>/.claude/settings.local.json`：addRules/replaceRules → `permissions.allow`，setMode（如 acceptEdits，文件编辑类工具的"总是允许"）→ `permissions.defaultMode`（`src/main/permRules.ts`，纯 node 可单测） | 自建（谨慎） | ✅ P3-8 |
 
 ---
 
@@ -755,6 +755,12 @@ const [pendingPerms, setPendingPerms] = useState<Record<string, PermissionReques
 - [x] P3-7a〔静〕`parseAgentFrontmatter`（name/description/tools 提取 / 去引号 / 无 frontmatter / 多余字段忽略）+ `listAgents`（项目级 + 用户级合并 / 同名项目级优先 / 非 .md 跳过 / 无 frontmatter 用文件名 / 按 name 排序 / 空目录 → 空数组）+ `AgentsPanel` 渲染（open 展开头/列表/来源徽标 / 折叠 / 空提示 / 选中 → 描述 + 工具 + 正文）（2026-11-21 `phase0/test-p3-agents.tsx` 26/26：frontmatter 4 组 + listAgents 临时目录 8 组 + AgentsPanel SSR 12 组）
 - [x] P3-7b〔运〕新会话（tmp cwd 预置 `.claude/agents/demo.md`）内置模式 → chat-head 出"🤖 子代理 1"按钮，点它展开顶部抽屉：标题"子代理" + "1 个可用" + 子代理行（demo + 项目级徽标）+ 点子代理后详情区显示 描述 + 工具 + 正文（2026-11-21 live `_pw/verify-p3-agents.cjs` 12/12）
 - [x] P3-7c〔静〕`npm run typecheck` 绿（2026-11-21）
+
+### P3-8. "总是允许"跨重启持久化（§6 "总是允许"跨重启持久化）
+
+- [x] P3-8a〔静〕`extractAllowRules`（addRules/replaceRules 抽允许规则 / deny、ask 跳过 / 非数组 → [] / 无 toolName 跳过 / ruleContent 有则带、空则省 / 混合 suggestions）+ `extractMode`（setMode 抽 mode / 非法 mode 跳过 / 无 setMode → undefined / 非数组 → undefined）+ `formatRule`（有 ruleContent → "Bash(git status)" / 无 → "Bash"）+ `mergeAllowRules`（去重 / 保序 / 空 existing）+ `readAllowRules`/`readDefaultMode`/`persistAllowRules`/`persistSuggestions`（临时目录：建文件 / 合并去重 / 保留其它字段 / 缺文件 → [] / 坏 JSON → [] / 写读回环 / setMode → defaultMode / 规则+setMode 混合）（2026-11-21 `phase0/test-p3-permrules.tsx` 42/42）
+- [x] P3-8b〔运〕新会话（tmp cwd）内置模式 → 发一条触发 Write 的消息 → 权限卡出现 → 点"记住（跨重启）"（`.perm-btn.persist`）→ 权限卡消失（已回传 allow）且 `<tmp>/.claude/settings.local.json` 建出、`permissions.defaultMode=acceptEdits`（Write 的"总是允许"建议是 setMode:acceptEdits，非细粒度规则）（2026-11-21 live `_pw/verify-p3-permrules.cjs`）
+- [x] P3-8c〔静〕`npm run typecheck` 绿（2026-11-21）
 
 > P2/P3 开工前，按同格式在本文档追加对应组的验收要点，再按本工作流执行。
 
