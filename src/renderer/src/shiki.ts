@@ -1,14 +1,6 @@
 // shiki 高亮器（懒加载 + 单例）。主题色对齐 DESIGN-UI.md §2.2 的 --c2d-code-* token。
 import { createHighlighter, type Highlighter } from 'shiki'
 
-// 常用语言；没列到的语言 codeToHtml 会抛错，CodeBlock 里降级成 plaintext。
-const LANGS = [
-  'js', 'ts', 'tsx', 'jsx', 'json', 'bash', 'sh', 'shell', 'python', 'py',
-  'css', 'scss', 'html', 'xml', 'md', 'markdown', 'yaml', 'toml', 'sql',
-  'go', 'rust', 'rs', 'java', 'c', 'cpp', 'ruby', 'rb', 'php',
-  'diff', 'text', 'plaintext'
-]
-
 // 自定义主题：GitHub dark 底 + 我们的 token 配色
 const c2dTheme = {
   name: 'c2d-dark',
@@ -34,9 +26,34 @@ const c2dTheme = {
 
 let highlighterPromise: Promise<Highlighter> | null = null
 
+// 高亮器单例：只带主题，**不预载任何语言语法**。
+// 之前一次性 createHighlighter({langs: 25 种}) 会把 25 套文法全解析进内存（~50-100MB 常驻），
+// 而实际一个会话只用到其中几种。改成按需 loadLanguage（见 ensureLang），首次高亮某语言时
+// 才加载它，之后缓存复用。
 export function getHighlighter(): Promise<Highlighter> {
   if (!highlighterPromise) {
-    highlighterPromise = createHighlighter({ themes: [c2dTheme], langs: LANGS })
+    // langs: [] = 不预载任何语法（bundled createHighlighter 要求该键，空数组即"全按需"）。
+    // 运行时 loadLanguage 仍可按 key 加载任意内置语言。
+    highlighterPromise = createHighlighter({ themes: [c2dTheme], langs: [] })
   }
   return highlighterPromise
+}
+
+// 已加载语言集合（shiki 1.29 没有 hasLoadedLanguage，自己记）。
+const loadedLangs = new Set<string>()
+
+// 确保某语言已加载（幂等）。返回是否可用：false = 该语言 shiki 不认识（CodeBlock 降级 plaintext）。
+// 已加载的语言直接返回 true，避免重复 loadLanguage 的开销。
+export async function ensureLang(lang: string): Promise<boolean> {
+  if (loadedLangs.has(lang)) return true
+  const h = await getHighlighter()
+  try {
+    // lang 是运行时字符串（markdown 里 language-xxx 抓出来的），shiki 类型把它收窄成
+    // bundled 字面量联合；运行时按 key 加载任意内置语言都合法，这里放宽类型。
+    await h.loadLanguage(lang as never)
+    loadedLangs.add(lang)
+    return true
+  } catch {
+    return false
+  }
 }

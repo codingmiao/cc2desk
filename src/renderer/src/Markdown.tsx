@@ -3,7 +3,7 @@
 import { useEffect, useState } from 'react'
 import ReactMarkdown from 'react-markdown'
 import remarkGfm from 'remark-gfm'
-import { getHighlighter } from './shiki'
+import { ensureLang, getHighlighter } from './shiki'
 
 interface Props {
   text: string
@@ -57,23 +57,23 @@ function CodeBlock({ lang, code }: { lang: string; code: string }): JSX.Element 
   useEffect(() => {
     let cancelled = false
     setHtml(null)
-    getHighlighter()
-      .then((h) => {
-        if (cancelled) return
-        try {
-          setHtml(h.codeToHtml(code, { lang, theme: 'c2d-dark' }))
-        } catch {
-          // 语言没加载 → 降级 plaintext
-          try {
-            setHtml(h.codeToHtml(code, { lang: 'text', theme: 'c2d-dark' }))
-          } catch {
-            setHtml(null)
-          }
-        }
-      })
-      .catch(() => {
-        if (!cancelled) setHtml(null)
-      })
+    ;(async () => {
+      const h = await getHighlighter()
+      // 按需加载该语言（shiki 不再预载 25 种语法，省 ~50-100MB 常驻内存）。
+      // 不认识的语言 → 降级 plaintext（'text' 同样按需加载）。
+      const ok = await ensureLang(lang)
+      if (cancelled) return
+      const useLang = ok ? lang : 'text'
+      if (!ok) await ensureLang('text')
+      if (cancelled) return
+      try {
+        setHtml(h.codeToHtml(code, { lang: useLang, theme: 'c2d-dark' }))
+      } catch {
+        setHtml(null)
+      }
+    })().catch(() => {
+      if (!cancelled) setHtml(null)
+    })
     return () => {
       cancelled = true
     }

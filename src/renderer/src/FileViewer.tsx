@@ -3,6 +3,7 @@
 // 从文件树 / 对话文件链接 / 工具卡片打开（统一走 App 的 openFile）。
 import { useEffect, useRef, useState } from 'react'
 import { monaco, initMonaco } from './monaco'
+import { modelCache, dirtySet } from './fileModelCache'
 import { Markdown } from './Markdown'
 
 const api = (window as any).cc2desk
@@ -41,19 +42,8 @@ function friendlyErr(e: any, filePath: string): string {
   return raw
 }
 
-// 每文件一个 model（按 filePath 缓存）。切 tab 不丢编辑。
-const modelCache = new Map<string, monaco.editor.ITextModel>()
-const dirtySet = new Set<string>()
-
-// 关闭 tab 时释放 model（App 调）
-export function disposeFileModel(path: string): void {
-  const m = modelCache.get(path)
-  if (m) {
-    m.dispose()
-    modelCache.delete(path)
-  }
-  dirtySet.delete(path)
-}
+// model 缓存 / 脏标记 / disposeFileModel 都在 ./fileModelCache（monaco-free，App 直接 import，
+// 不拖 monaco 进启动 chunk）。
 
 interface Props {
   cwd: string

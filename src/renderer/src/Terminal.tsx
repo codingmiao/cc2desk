@@ -187,7 +187,10 @@ export function Terminal({
         cursor: '#d29922',
         selectionBackground: 'rgba(210, 153, 34, 0.3)'
       },
-      scrollback: 5000
+      // 5000 → 1000：每个挂载终端的 scrollback 缓冲常驻内存（canvas + 行缓冲），
+      // 多开终端时是内存大头。claude 全屏 TUI 本无 scrollback（滚轮已特判发 PageUp/Down），
+      // 1000 行对"回看"足够，且切走保留 scrollback 的语义不变。
+      scrollback: 1000
     })
     const fit = new FitAddon()
     term.loadAddon(fit)
