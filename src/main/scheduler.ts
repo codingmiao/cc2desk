@@ -266,7 +266,18 @@ async function execute(t: ScheduledTask): Promise<void> {
   }
 }
 
-// 应用退出：清所有 timer（不杀正在跑的 query，让它自然结束）。
+// 应用退出：清所有 timer + 关掉正在跑的 headless query。
+// 不能"让它自然结束"——进程退出后 SDK 起的 claude CLI 子进程会变孤儿（Windows 不自动杀），
+// 继续烧钱。与 stopAllSessions 一致：退出即杀，防 CLI 子进程漏网。
 export function stopScheduler(): void {
   for (const id of [...timers.keys()]) clearTimer(id)
+  for (const id of [...running.keys()]) {
+    cancelled.add(id) // 退出导致的关闭记 cancelled（execute 的 catch 据此，不记 error）
+    try {
+      void running.get(id)?.close()
+    } catch {
+      /* ignore */
+    }
+  }
+  running.clear()
 }

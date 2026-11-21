@@ -787,6 +787,7 @@ const [pendingPerms, setPendingPerms] = useState<Record<string, PermissionReques
 - [x] P3-11f〔运〕live `_pw/verify-p3-scheduler-restart.cjs` 4/4：首次启动建任务（enabled，间隔 60 分钟）→ 关 → 二次启动 `loadScheduler` 读盘 + 重排 → 任务仍在、`runCount` 保留、`nextRunAt` 已重排（2026-11-21）
 - [x] P3-11g〔静〕`npm run typecheck` 绿 + `npm run build` 成功（2026-11-21）
 - [x] P3-11h〔静〕错误路径修复：`execute` 的 catch 原用 `running.has(t.id)` 判"是否取消"，但**真出错的 query 也还在 running 里**（只有 `removeTask` 才删）→ 坏 cwd 等真错误被误标成"已取消"。改用一个显式 `cancelled` Set：`cancelRun`/`removeTask` 关 query 时 `cancelled.add(id)`，catch 据此区分"用户取消"（cancelled）vs"真出错"（error），`finally` 里 `cancelled.delete`。另修：任务运行中被删时 `finally` 不再 `scheduleNext`（`store.tasks.some(id)` 守卫），否则删了还继续排 timer 烧钱（2026-11-21 live `_pw/verify-p3-scheduler-error.cjs` 4/4：坏 cwd → 记"失败"非"已取消"；主路径 `_pw/verify-p3-scheduler.cjs` 复跑 8/8 不回归）
+- [x] P3-11i〔静〕退出清理修复：`stopScheduler` 原只清 timer、不杀正在跑的 headless query（注释写"让它自然结束"）。但进程退出后 SDK 起的 claude CLI 子进程会变孤儿（Windows 不自动杀）→ 继续烧钱。改为退出即 `q.close()` 所有在跑 query（与 `stopAllSessions` 的"防 CLI 子进程漏网"一致），并置 `cancelled` 让 catch 记 cancelled 而非 error（2026-11-21 主路径复跑 8/8 不回归）
 
 > P2/P3 开工前，按同格式在本文档追加对应组的验收要点，再按本工作流执行。
 
