@@ -30,6 +30,10 @@ const running = new Map<string, Query>()
 const timers = new Map<string, NodeJS.Timeout>()
 // 运行中标志（taskId → true），防同一任务并发触发
 const inFlight = new Set<string>()
+// 被显式取消的运行（taskId → true）。cancelRun / removeTask 关掉 query 时置位，
+// execute 的 catch 据此区分"用户取消"（cancelled）和"真出错"（error）——
+// 不能靠 running.has 判（真出错的 query 也还在 running 里，只有 removeTask 才删）。
+const cancelled = new Set<string>()
 
 function storeFile(): string {
   return path.join(app.getPath('userData'), 'cc2desk-scheduler.json')
@@ -132,6 +136,7 @@ export function removeTask(id: string): void {
   // 运行中的 query 取消（避免删了任务还继续烧钱）
   const q = running.get(id)
   if (q) {
+    cancelled.add(id) // 标记：这是"用户删任务"导致的取消，execute 的 catch 据此记 cancelled
     try {
       void q.close()
     } catch {
@@ -155,6 +160,7 @@ export function runNow(id: string): void {
 export function cancelRun(id: string): void {
   const q = running.get(id)
   if (q) {
+    cancelled.add(id) // 标记：用户主动取消，execute 的 catch 据此记 cancelled（而非 error）
     try {
       void q.close()
     } catch {
@@ -233,9 +239,11 @@ async function execute(t: ScheduledTask): Promise<void> {
       }
     }
   } catch (e) {
-    // 被 cancelRun / removeTask 关掉的 query 会抛 AbortError 之类 → 记 cancelled
+    // 区分"用户取消"（cancelRun / removeTask 显式置 cancelled）和"真出错"（query 抛异常）。
+    // 不能靠 running.has 判：真出错的 query 也还在 running 里（只有 removeTask 才删），
+    // 否则坏 cwd 等真错误会被误标成"已取消"。
     const m = e instanceof Error ? e.message : String(e)
-    if (running.has(t.id)) {
+    if (cancelled.has(t.id)) {
       run.status = 'cancelled'
       t.lastStatus = 'cancelled'
     } else {
@@ -247,10 +255,11 @@ async function execute(t: ScheduledTask): Promise<void> {
   } finally {
     running.delete(t.id)
     inFlight.delete(t.id)
+    cancelled.delete(t.id)
     run.finishedAt = Date.now()
-    // 排下一次
+    // 排下一次。任务在运行中被删（removeTask）→ 不再排（否则删了还继续烧钱）。
     t.nextRunAt = Date.now() + t.intervalMs
-    if (t.enabled) scheduleNext(t)
+    if (t.enabled && store.tasks.some((x) => x.id === t.id)) scheduleNext(t)
     // 运行历史裁剪
     if (store.runs.length > MAX_RUNS_KEPT) store.runs.length = MAX_RUNS_KEPT
     persist()

@@ -786,6 +786,7 @@ const [pendingPerms, setPendingPerms] = useState<Record<string, PermissionReques
 - [x] P3-11e〔运〕live `_pw/verify-p3-scheduler.cjs` 8/8：标题栏"定时"开面板 → "+ 新建"填表单 → "创建"进列表 → "立即运行"触发 headless query（网关实测一轮"好"≈$0.043 < 预算 5）→ 运行历史落"成功" + 任务 `runCount=1`（2026-11-21）
 - [x] P3-11f〔运〕live `_pw/verify-p3-scheduler-restart.cjs` 4/4：首次启动建任务（enabled，间隔 60 分钟）→ 关 → 二次启动 `loadScheduler` 读盘 + 重排 → 任务仍在、`runCount` 保留、`nextRunAt` 已重排（2026-11-21）
 - [x] P3-11g〔静〕`npm run typecheck` 绿 + `npm run build` 成功（2026-11-21）
+- [x] P3-11h〔静〕错误路径修复：`execute` 的 catch 原用 `running.has(t.id)` 判"是否取消"，但**真出错的 query 也还在 running 里**（只有 `removeTask` 才删）→ 坏 cwd 等真错误被误标成"已取消"。改用一个显式 `cancelled` Set：`cancelRun`/`removeTask` 关 query 时 `cancelled.add(id)`，catch 据此区分"用户取消"（cancelled）vs"真出错"（error），`finally` 里 `cancelled.delete`。另修：任务运行中被删时 `finally` 不再 `scheduleNext`（`store.tasks.some(id)` 守卫），否则删了还继续排 timer 烧钱（2026-11-21 live `_pw/verify-p3-scheduler-error.cjs` 4/4：坏 cwd → 记"失败"非"已取消"；主路径 `_pw/verify-p3-scheduler.cjs` 复跑 8/8 不回归）
 
 > P2/P3 开工前，按同格式在本文档追加对应组的验收要点，再按本工作流执行。
 
