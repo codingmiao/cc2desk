@@ -79,6 +79,23 @@ contextBridge.exposeInMainWorld('cc2desk', {
   listMcp: (cwd: string) => ipcRenderer.invoke('mcp:list', cwd),
   // P3 子代理浏览器：列项目级 + 用户级自定义子代理（含 .md 全文）
   listAgents: (cwd: string) => ipcRenderer.invoke('agents:list', cwd),
+  // P3 定时任务：列任务 + 运行历史
+  schedulerList: () => ipcRenderer.invoke('scheduler:list'),
+  schedulerAdd: (input: {
+    name: string
+    prompt: string
+    cwd: string
+    intervalMs: number
+    maxBudgetUsd: number
+    enabled: boolean
+  }) => ipcRenderer.invoke('scheduler:add', input),
+  schedulerUpdate: (
+    id: string,
+    patch: { name?: string; prompt?: string; cwd?: string; intervalMs?: number; maxBudgetUsd?: number; enabled?: boolean }
+  ) => ipcRenderer.invoke('scheduler:update', id, patch),
+  schedulerRemove: (id: string) => ipcRenderer.invoke('scheduler:remove', id),
+  schedulerRunNow: (id: string) => ipcRenderer.invoke('scheduler:runNow', id),
+  schedulerCancel: (id: string) => ipcRenderer.invoke('scheduler:cancel', id),
   // 文件查看器 + @ 文件补全
   readFile: (cwd: string, filePath: string) => ipcRenderer.invoke('files:read', cwd, filePath),
   statFile: (cwd: string, filePath: string) => ipcRenderer.invoke('files:stat', cwd, filePath),

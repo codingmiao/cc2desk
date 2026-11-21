@@ -299,3 +299,36 @@ export interface StartSessionOpts {
   // Side Chat 带上下文分叉：resume = forkFrom 且 forkSession: true → 新 sessionId，原会话不动。
   forkFrom?: string
 }
+
+// ---- P3 定时任务（scheduler）----
+// 一条定时任务：到点用 headless query（不占 LiveSession）跑一次 prompt，记运行历史。
+// 安全：每次运行带 maxBudgetUsd 上限（防失控烧钱）；运行中可取消（q.close()）。
+export interface ScheduledTask {
+  id: string
+  name: string
+  prompt: string // 到点发给 headless query 的指令
+  cwd: string // 运行目录（query 的 cwd）
+  intervalMs: number // 间隔（毫秒）；最小 60s
+  maxBudgetUsd: number // 单次运行预算上限（USD）
+  enabled: boolean
+  lastRunAt?: number // 上次运行开始时间（epoch ms）
+  nextRunAt?: number // 下次计划运行时间（epoch ms）
+  runCount: number // 累计运行次数
+  lastStatus?: 'success' | 'error' | 'budget' | 'cancelled' // 上次运行结果
+  lastCostUsd?: number // 上次运行花费
+  lastError?: string // 上次运行错误信息
+}
+
+// 一次运行的历史快照（面板展示用，最多保留最近 N 条）
+export interface ScheduledRun {
+  taskId: string
+  taskName: string
+  startedAt: number
+  finishedAt?: number
+  status: 'running' | 'success' | 'error' | 'budget' | 'cancelled'
+  costUsd?: number
+  numTurns?: number
+  durationMs?: number
+  text?: string // 结果文本（截断）
+  error?: string
+}

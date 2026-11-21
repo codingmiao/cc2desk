@@ -608,7 +608,7 @@ const [pendingPerms, setPendingPerms] = useState<Record<string, PermissionReques
 | Side Chat | index.ts +`session:fork`；renderer 侧边小窗 | `Query.forkSession()` | ✅ P2B |
 | diff 行评论回传 | FileViewer 加 Monaco diff 模式；评论拼成 user 消息 `pump.push` | Monaco + 现有输入泵 | ✅ P2C |
 | 后台任务面板 | ChatView 顶部抽屉（chat-head"⏳ 后台"按钮）：任务列表（图标/类型/描述）+ 停止按钮 | `background_tasks_changed` 事件（REPLACE 语义）+ `stopTask()` | ✅ P3-4 |
-| 定时任务 | 新 main 模块 scheduler.ts + headless query（不占 LiveSession） | 自建（node 调度 + SDK） | ⬜ |
+| 定时任务 | 标题栏"⏰ 定时"面板（`SchedulerPanel.tsx`）+ 新 main 模块 scheduler.ts：到点用 headless query（bypassPermissions + maxBudgetUsd 上限，不占 LiveSession）跑一次 prompt，记运行历史；任务/历史落 `<userData>/cc2desk-scheduler.json`，重启 loadScheduler 重排 | 自建（node 调度 + SDK） | ✅ P3-11 |
 | 技能浏览器 | ChatView 顶部抽屉（chat-head"🧠 技能"按钮）：项目级 + 用户级技能列表（名称/描述/来源徽标）+ 点开看 SKILL.md 正文 | `.claude/skills` 扫描（`src/main/skills.ts`，纯 node 可单测） | ✅ P3-5 |
 | MCP 面板 | ChatView 顶部抽屉（chat-head"🔌 MCP"按钮）：已配置 server 列表（名称/类型/来源徽标）+ 点开看配置（类型/命令/参数/URL/env 打码） | 三处合并只读（`src/main/mcp.ts`，纯 node 可单测）：`<cwd>/.mcp.json` + `~/.claude.json` 的 `projects[<cwd>].mcpServers` + 顶层 `mcpServers`，同名项目级优先 | ✅ P3-6 |
 | 会话摘要面板 | ChatView 顶部抽屉：引用文件清单（Read）+ Edit/Write 产出物 | jsonl 渲染层 | ✅ P3-2 |
@@ -776,6 +776,16 @@ const [pendingPerms, setPendingPerms] = useState<Record<string, PermissionReques
 - [x] P3-10d〔静〕新建会话持久化：可视化新建（idle 回填）+ 首条消息 `startSession` 兜底路径都 `saveMeta` 落 `extraArgs`/`settingsPath`/`fullPermissions`/`maxBudgetUsd` 到 sidecar（此前可视化新建漏存，重开会话丢预算/全权限）；`saveMeta` 写前 `mkdir -p`（全新 cwd 的 projects 子目录可能还没被 CLI 建出来，否则 `writeFile` ENOENT）
 - [x] P3-10e〔运〕live `_pw/verify-p3-budget.cjs` 5/5：新建 tmp cwd 会话填预算 0.001 → 切内置 → 发"你好"（网关实测一轮 ≈$0.014 > 0.001）→ UI 出现 `.budget-line`"⚠ 已达预算上限（约 $0.0465）" + sidecar 落 `maxBudgetUsd=0.001` + main 日志 `startSession {...,"maxBudgetUsd":0.001}`（2026-11-21）
 - [x] P3-10f〔静〕`npm run typecheck` 绿（2026-11-21）
+
+### P3-11. 定时任务（scheduler，§6 "定时任务"）
+
+- [x] P3-11a〔静〕新 main 模块 `src/main/scheduler.ts`：`store { tasks, runs }` 落 `<userData>/cc2desk-scheduler.json`；每任务一个 `setTimeout`（到 `nextRunAt` 触发，`unref` 不阻塞退出），触发后跑一次再排下一次；`inFlight` Set 防同任务并发；`running` Map 存 `Query` 句柄供取消（`q.close()`）；`MIN_INTERVAL_MS=60s`、`MAX_RUNS_KEPT=50`（2026-11-21 `npm run typecheck` 绿）
+- [x] P3-11b〔静〕`execute(t)` headless query：`sdkMod.query({ prompt: t.prompt, options: { cwd, maxBudgetUsd, permissionMode:'bypassPermissions', allowDangerouslySkipPermissions:true } })`（string prompt，不占 LiveSession、不进 sessions Map、不 emit 会话事件流）；`result` 按 `subtype` 判 `budget`/`error`/`success`，`result` 文本只在 `subtype==='success'` 变体上取（error 变体无 `result` 字段）；`finally` 排下一次 + 裁剪历史 + 落盘
+- [x] P3-11c〔静〕IPC + preload：`scheduler:list/add/update/remove/runNow/cancel` 六条（`index.ts` 注册，`preload/index.ts` 桥接）；`loadScheduler()` 在 `app.whenReady`（读盘 + enabled 任务按 `nextRunAt` 重排，已过 → 立即补跑）、`stopScheduler()` 在 `will-quit`（清 timer，不杀在跑 query）
+- [x] P3-11d〔静〕UI `SchedulerPanel.tsx`（标题栏"⏰ 定时"按钮打开，仿 NewSessionModal 的 modal 结构）：任务列表（名称/间隔/预算/已跑次数/上次状态+花费/下次时间 + 启用开关/立即运行/取消/删除）+ 新建表单（名称/prompt/cwd 走 `api.pickDir()`/间隔分钟/预算/启用）+ 运行历史（最近 20 条，状态徽标 + 花费 + 错误）；面板每 3s 轮询 `schedulerList` 刷新（运行在 main，历史随任务执行变化）
+- [x] P3-11e〔运〕live `_pw/verify-p3-scheduler.cjs` 8/8：标题栏"定时"开面板 → "+ 新建"填表单 → "创建"进列表 → "立即运行"触发 headless query（网关实测一轮"好"≈$0.043 < 预算 5）→ 运行历史落"成功" + 任务 `runCount=1`（2026-11-21）
+- [x] P3-11f〔运〕live `_pw/verify-p3-scheduler-restart.cjs` 4/4：首次启动建任务（enabled，间隔 60 分钟）→ 关 → 二次启动 `loadScheduler` 读盘 + 重排 → 任务仍在、`runCount` 保留、`nextRunAt` 已重排（2026-11-21）
+- [x] P3-11g〔静〕`npm run typecheck` 绿 + `npm run build` 成功（2026-11-21）
 
 > P2/P3 开工前，按同格式在本文档追加对应组的验收要点，再按本工作流执行。
 

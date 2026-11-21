@@ -22,6 +22,7 @@ import { disposeFileModel } from './fileModelCache'
 const FileViewer = lazy(() => import('./FileViewer').then((m) => ({ default: m.FileViewer })))
 import { FileTree } from './FileTree'
 import { SettingsFilesPanel, SettingsFilePicker } from './SettingsFiles'
+import { SchedulerPanel } from './SchedulerPanel'
 import { mergeMessages } from './merge'
 
 // preload 暴露的 API（见 preload/index.ts）
@@ -356,6 +357,8 @@ export default function App(): JSX.Element {
   // 应用设置：轮询间隔（毫秒）+ WSL 监听用户 + 默认显示模式。改设置后动态生效。
   const [refreshMs, setRefreshMs] = useState(5000)
   const [showSettings, setShowSettings] = useState(false)
+  // P3 定时任务面板（全局功能，非会话级）
+  const [showScheduler, setShowScheduler] = useState(false)
   const [wslUsers, setWslUsers] = useState<string[]>([])
   const [newWslUser, setNewWslUser] = useState('')
   const [refreshMsInput, setRefreshMsInput] = useState('5000')
@@ -1338,6 +1341,9 @@ export default function App(): JSX.Element {
         <button className="btn" onClick={() => setShowNew(true)}>
           + 新建会话
         </button>
+        <button className="btn" onClick={() => setShowScheduler(true)} title="定时任务">
+          ⏰ 定时
+        </button>
         <button className="btn gear-btn" onClick={() => setShowSettings(true)} title="设置">
           ⚙
         </button>
@@ -1863,6 +1869,7 @@ export default function App(): JSX.Element {
           </div>
         </div>
       )}
+      {showScheduler && <SchedulerPanel onClose={() => setShowScheduler(false)} />}
     </div>
   )
 }

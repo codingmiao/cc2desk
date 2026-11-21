@@ -53,6 +53,17 @@ import type { HostKind, StartSessionOpts, PermissionRespond } from '../shared/ty
 import type { PermissionUpdate } from '@anthropic-ai/claude-agent-sdk'
 import { listSettingsFiles, readSettingsFile, writeSettingsFile, deleteSettingsFile } from './settingsFiles'
 import { persistSuggestions } from './permRules'
+import {
+  loadScheduler,
+  getTasks,
+  getRuns,
+  addTask,
+  updateTask,
+  removeTask,
+  runNow,
+  cancelRun,
+  stopScheduler
+} from './scheduler'
 
 // 数据目录便携化：所有运行数据（应用设置 / 钩子脚本 / 托管配置文件 / Chromium 缓存
 // GPU 缓存 / Local Storage / crash dumps…）都放软件目录下，不写 C 盘 AppData。
@@ -385,6 +396,36 @@ function registerIpc(): void {
   // P3 子代理浏览器：列项目级 + 用户级自定义子代理（含 .md 全文）
   ipcMain.handle('agents:list', (_e, cwd: string) => listAgents(cwd))
 
+  // P3 定时任务：列任务 + 运行历史
+  ipcMain.handle('scheduler:list', () => ({ tasks: getTasks(), runs: getRuns() }))
+  // 新增任务
+  ipcMain.handle(
+    'scheduler:add',
+    (_e, input: { name: string; prompt: string; cwd: string; intervalMs: number; maxBudgetUsd: number; enabled: boolean }) =>
+      addTask(input)
+  )
+  // 更新任务（改间隔/启用状态会重排 timer）
+  ipcMain.handle(
+    'scheduler:update',
+    (
+      _e,
+      id: string,
+      patch: Partial<{ name: string; prompt: string; cwd: string; intervalMs: number; maxBudgetUsd: number; enabled: boolean }>
+    ) => updateTask(id, patch)
+  )
+  // 删除任务（运行中的 query 一并取消）
+  ipcMain.handle('scheduler:remove', (_e, id: string) => {
+    removeTask(id)
+  })
+  // 立即跑一次（不等 nextRunAt）
+  ipcMain.handle('scheduler:runNow', (_e, id: string) => {
+    runNow(id)
+  })
+  // 取消某任务正在运行的 query
+  ipcMain.handle('scheduler:cancel', (_e, id: string) => {
+    cancelRun(id)
+  })
+
   // 文件查看器：读文件（带大小上限 + 二进制检测）
   ipcMain.handle('files:read', (_e, cwd: string, filePath: string) => readFile(cwd, filePath))
 
@@ -474,6 +515,8 @@ app.whenReady().then(() => {
   createWindow()
   // 恢复应用设置（WSL 监听用户 + 轮询间隔）。setMonitoredUsers 在这里应用。
   loadSettings()
+  // 恢复定时任务（读盘 + 重排 enabled 任务的 timer）。
+  loadScheduler()
   // 状态监测钩子：起 HTTP 服务 + 写 settings + 起 WSL 日志兜底轮询
   initHooks((ev) => sendToWin('session:event', ev))
   // 启动清扫：上次运行残留的 conhost（父进程=本进程、无对应活 pty）。
@@ -532,4 +575,6 @@ app.on('before-quit', (e) => {
 app.on('will-quit', () => {
   stopAllPty()
   stopAllSessions()
+  // 定时任务：清掉所有 timer（不再触发新运行）。正在跑的 headless query 随进程退出被杀。
+  stopScheduler()
 })
