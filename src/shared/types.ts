@@ -229,6 +229,9 @@ export interface SessionSettings {
   permissionMode: string // PermissionMode
   effort: string | null // 'low'…'max' | null（null = 默认）
   supportedModels?: { value: string; displayName: string; supportedEffortLevels?: string[] }[]
+  // P3 斜杠菜单：SDK supportedCommands() 的真实命令集（含 MCP/插件/项目命令 + 描述 + 参数提示）。
+  // 网关不支持/未拉到 → undefined，UI 回退到内置硬编码列表。
+  supportedCommands?: { name: string; description: string; argumentHint?: string; aliases?: string[]; builtin?: boolean }[]
 }
 
 // 会话任务状态（钩子驱动，四态）：

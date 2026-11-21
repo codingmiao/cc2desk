@@ -1594,10 +1594,18 @@ export function ChatView({
     }
   }, [tokenSig])
 
-  const allCmds = useMemo<CommandItem[]>(
-    () => [...BUILTIN_COMMANDS, ...projCmds.map((n) => ({ name: n, desc: '项目命令' }))],
-    [projCmds]
-  )
+  // 斜杠命令列表：优先用 SDK supportedCommands() 的真实命令集（含项目/MCP/插件命令 + 描述 + 参数提示）；
+  // 网关不支持/未拉到 → 回退内置硬编码列表 + 项目 .claude/commands。
+  const allCmds = useMemo<CommandItem[]>(() => {
+    const sdk = settings?.supportedCommands
+    if (sdk && sdk.length) {
+      return sdk.map((c) => ({
+        name: c.name,
+        desc: c.argumentHint ? `${c.description} ${c.argumentHint}` : c.description || undefined
+      }))
+    }
+    return [...BUILTIN_COMMANDS, ...projCmds.map((n) => ({ name: n, desc: '项目命令' }))]
+  }, [settings?.supportedCommands, projCmds])
   const items = useMemo(() => {
     if (!hit) return []
     const q = hit.query.toLowerCase()

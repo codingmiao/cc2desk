@@ -616,7 +616,7 @@ const [pendingPerms, setPendingPerms] = useState<Record<string, PermissionReques
 | HTML 预览 | FileViewer 加 iframe 预览分支（`sandbox="allow-scripts" srcDoc`，md/html 可预览） | Electron iframe | ✅ 已实现 |
 | worktree 隔离 | NewSessionModal 选项 + git 封装 | 自建 | ⬜ |
 | 子代理浏览器 | ChatView 顶部抽屉（chat-head"🤖 子代理"按钮）：项目级 + 用户级自定义子代理列表（名称/描述/来源徽标）+ 点开看 .md 正文（描述/工具/系统提示词） | `.claude/agents` 扫描（`src/main/agents.ts`，纯 node 可单测） | ✅ P3-7 |
-| budget / supportedCommands 会话设置扩展 | 会话设置弹窗扩展（启动参数类） | SDK options | ⬜（effort 已在 P2 状态栏实现） |
+| budget / supportedCommands 会话设置扩展 | 会话设置弹窗扩展（启动参数类） | SDK options | ⬜ budget（effort 已在 P2 状态栏实现）；✅ supportedCommands 斜杠菜单 P3-9 |
 | "总是允许"跨重启持久化 | 权限卡"记住（跨重启）"按钮 → 写 `<cwd>/.claude/settings.local.json`：addRules/replaceRules → `permissions.allow`，setMode（如 acceptEdits，文件编辑类工具的"总是允许"）→ `permissions.defaultMode`（`src/main/permRules.ts`，纯 node 可单测） | 自建（谨慎） | ✅ P3-8 |
 
 ---
@@ -761,6 +761,12 @@ const [pendingPerms, setPendingPerms] = useState<Record<string, PermissionReques
 - [x] P3-8a〔静〕`extractAllowRules`（addRules/replaceRules 抽允许规则 / deny、ask 跳过 / 非数组 → [] / 无 toolName 跳过 / ruleContent 有则带、空则省 / 混合 suggestions）+ `extractMode`（setMode 抽 mode / 非法 mode 跳过 / 无 setMode → undefined / 非数组 → undefined）+ `formatRule`（有 ruleContent → "Bash(git status)" / 无 → "Bash"）+ `mergeAllowRules`（去重 / 保序 / 空 existing）+ `readAllowRules`/`readDefaultMode`/`persistAllowRules`/`persistSuggestions`（临时目录：建文件 / 合并去重 / 保留其它字段 / 缺文件 → [] / 坏 JSON → [] / 写读回环 / setMode → defaultMode / 规则+setMode 混合）（2026-11-21 `phase0/test-p3-permrules.tsx` 42/42）
 - [x] P3-8b〔运〕新会话（tmp cwd）内置模式 → 发一条触发 Write 的消息 → 权限卡出现 → 点"记住（跨重启）"（`.perm-btn.persist`）→ 权限卡消失（已回传 allow）且 `<tmp>/.claude/settings.local.json` 建出、`permissions.defaultMode=acceptEdits`（Write 的"总是允许"建议是 setMode:acceptEdits，非细粒度规则）（2026-11-21 live `_pw/verify-p3-permrules.cjs`）
 - [x] P3-8c〔静〕`npm run typecheck` 绿（2026-11-21）
+
+### P3-9. supportedCommands 斜杠菜单（§6 "budget / supportedCommands 会话设置扩展" 的 supportedCommands 半）
+
+- [x] P3-9a〔静〕`projectCommands`（SDK `SlashCommand[]` → `SessionSettings['supportedCommands']` 投影：name/description/argumentHint 空则省 / aliases 空数组省 / builtin 透传 / undefined → undefined）+ `fetchSupportedCommands`（init 后懒拉一次，`s.q.supportedCommands()` 成功才缓存 + `emitSettings` 补发；失败/慢静默 → UI 回退内置列表）+ `emitSettings`/`getSessionSettings` 带上 `supportedCommands`（2026-11-21 `npm run typecheck` 绿）
+- [x] P3-9b〔运〕新会话（tmp cwd）内置模式 → 发一条无副作用消息驱动 init → 状态栏出现（settings 回填）→ 输入框敲 `/deep` → 斜杠菜单弹出且含 `deep-research`（该命令在 SDK `supportedCommands()` 列表里、但**不在**内置硬编码回退列表 → 出现即证明走的是 SDK 而非回退）+ 菜单项带 SDK 描述（"Deep research harness — fan-out web searches…"）（2026-11-21 live `_pw/verify-p3-commands.cjs` 5/5）
+- [x] P3-9c〔静〕`npm run typecheck` 绿（2026-11-21）
 
 > P2/P3 开工前，按同格式在本文档追加对应组的验收要点，再按本工作流执行。
 

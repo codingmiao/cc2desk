@@ -26,7 +26,8 @@ import type {
   SDKUserMessage,
   PermissionResult,
   CanUseTool,
-  ModelInfo
+  ModelInfo,
+  SlashCommand
 } from '@anthropic-ai/claude-agent-sdk'
 
 // ---- SDK 动态加载（ESM-only，CJS main 里用 import()）----
@@ -169,6 +170,7 @@ interface LiveSession {
   pendingPerms: Map<string, (r: PermissionResult) => void> // toolUseID → resolver
   // ---- P2：状态栏 + 每轮指标 ----
   supportedModels?: ModelInfo[] // 首次 supportedModels() 后缓存（失败/慢 → 状态栏先显示 init 的 model）
+  supportedCommands?: SlashCommand[] // P3 斜杠菜单：首次 supportedCommands() 后缓存（失败/慢 → UI 回退内置列表）
   settings?: { model: string; permissionMode: string; effort: string | null } // init 回填，切换后更新
   prevApiMs?: number // 上一条 result 的累计 duration_api_ms（做差得单轮 API 时间）
   retriesSinceResult: number // 两条 result 之间的 api_retry 次数
@@ -230,13 +232,28 @@ function projectModels(list: ModelInfo[] | undefined): SessionSettings['supporte
   }))
 }
 
+// SlashCommand → renderer 投影（只留 UI 要的；空 description 省掉）
+function projectCommands(list: SlashCommand[] | undefined): SessionSettings['supportedCommands'] {
+  return list?.map((c) => ({
+    name: c.name,
+    description: c.description,
+    argumentHint: c.argumentHint || undefined,
+    aliases: c.aliases && c.aliases.length ? [...c.aliases] : undefined,
+    builtin: c.builtin
+  }))
+}
+
 // settings 状态 → 下发同步事件（列表没拉到就不带，拉到后再补发）
 function emitSettings(s: LiveSession): void {
   if (!s.settings) return
   s.emit({
     type: 'settings',
     sessionId: s.id,
-    settings: { ...s.settings, supportedModels: projectModels(s.supportedModels) }
+    settings: {
+      ...s.settings,
+      supportedModels: projectModels(s.supportedModels),
+      supportedCommands: projectCommands(s.supportedCommands)
+    }
   })
 }
 
@@ -251,12 +268,28 @@ async function fetchSupportedModels(s: LiveSession): Promise<void> {
   }
 }
 
-// 查询当前设置（含模型列表；还没缓存就现场拉一次）
+// 懒加载斜杠命令列表（init 后触发一次；失败静默——UI 回退到内置硬编码列表）
+async function fetchSupportedCommands(s: LiveSession): Promise<void> {
+  if (s.supportedCommands || !s.q) return
+  try {
+    s.supportedCommands = await s.q.supportedCommands()
+    emitSettings(s)
+  } catch {
+    /* 网关不支持/超时：斜杠菜单回退内置列表 */
+  }
+}
+
+// 查询当前设置（含模型列表 + 斜杠命令；还没缓存就现场拉一次）
 export async function getSessionSettings(sessionId: string): Promise<SessionSettings | null> {
   const s = sessions.get(sessionId)
   if (!s || !s.settings) return null
   if (!s.supportedModels) await fetchSupportedModels(s)
-  return { ...s.settings, supportedModels: projectModels(s.supportedModels) }
+  if (!s.supportedCommands) await fetchSupportedCommands(s)
+  return {
+    ...s.settings,
+    supportedModels: projectModels(s.supportedModels),
+    supportedCommands: projectCommands(s.supportedCommands)
+  }
 }
 
 // 三个切换 API：SDK 调用成功后才更新本地 settings 并下发；
@@ -466,6 +499,7 @@ async function runMessageLoop(
         }
         emitSettings(s)
         void fetchSupportedModels(s)
+        void fetchSupportedCommands(s)
         continue
       }
       // P2.4 priming 轮（/model 本地命令）：init 已在上面处理过，其余消息整体吞掉 ——
