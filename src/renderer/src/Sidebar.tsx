@@ -13,6 +13,7 @@ export interface SessionSel {
   extraArgs?: string[]
   settingsPath?: string
   fullPermissions?: boolean
+  maxBudgetUsd?: number
   mode?: 'tui' | 'visual'
 }
 
@@ -31,6 +32,7 @@ interface Props {
     extraArgs?: string[]
     settingsPath?: string
     fullPermissions?: boolean
+    maxBudgetUsd?: number
     mode?: 'tui' | 'visual'
   }) => void
   onAction: (action: SessionAction, sel: SessionSel) => void
@@ -235,7 +237,8 @@ export function Sidebar({
       wslUser: s.wslUser,
       extraArgs: s.extraArgs,
       settingsPath: s.settingsPath,
-      fullPermissions: s.fullPermissions
+      fullPermissions: s.fullPermissions,
+      maxBudgetUsd: s.maxBudgetUsd
     }
     // Ctrl/⌘+点：切换单个
     if (e.ctrlKey || e.metaKey) {
@@ -269,7 +272,8 @@ export function Sidebar({
             wslUser: f.s.wslUser,
             extraArgs: f.s.extraArgs,
             settingsPath: f.s.settingsPath,
-            fullPermissions: f.s.fullPermissions
+            fullPermissions: f.s.fullPermissions,
+            maxBudgetUsd: f.s.maxBudgetUsd
           })
         }
       } else {
@@ -292,6 +296,7 @@ export function Sidebar({
       extraArgs: s.extraArgs,
       settingsPath: s.settingsPath,
       fullPermissions: s.fullPermissions,
+      maxBudgetUsd: s.maxBudgetUsd,
       mode: s.mode
     })
   }
@@ -316,7 +321,8 @@ export function Sidebar({
         wslUser: s.wslUser,
         extraArgs: s.extraArgs,
         settingsPath: s.settingsPath,
-        fullPermissions: s.fullPermissions
+        fullPermissions: s.fullPermissions,
+        maxBudgetUsd: s.maxBudgetUsd
       })
     }
     setMultiSel(n)
@@ -467,7 +473,8 @@ export function Sidebar({
                       wslUser: s.wslUser,
                       extraArgs: s.extraArgs,
                       settingsPath: s.settingsPath,
-                      fullPermissions: s.fullPermissions
+                      fullPermissions: s.fullPermissions,
+                      maxBudgetUsd: s.maxBudgetUsd
                     }
                     return (
                       <div

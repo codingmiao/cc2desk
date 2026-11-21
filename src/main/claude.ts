@@ -445,6 +445,10 @@ function buildSdkOptions(opts: StartSessionOpts, canUseTool: CanUseTool): Option
     o.permissionMode = 'bypassPermissions'
     o.allowDangerouslySkipPermissions = true
   }
+  // 预算上限：query 累计花费超过即停（返回 error_max_budget_usd）。仅内置 SDK 路径生效。
+  if (typeof opts.maxBudgetUsd === 'number' && opts.maxBudgetUsd > 0) {
+    o.maxBudgetUsd = opts.maxBudgetUsd
+  }
   return o
 }
 

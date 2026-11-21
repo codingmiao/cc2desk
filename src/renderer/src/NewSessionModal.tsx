@@ -22,7 +22,8 @@ interface Props {
     extraArgs?: string[],
     settingsPath?: string,
     wslUser?: string,
-    fullPermissions?: boolean
+    fullPermissions?: boolean,
+    maxBudgetUsd?: number
   ) => void
   // 目录右键「新建会话」时预填该目录的 cwd + host
   initialCwd?: string
@@ -38,6 +39,8 @@ export function NewSessionModal({ onClose, onCreate, initialCwd, initialHost }: 
   const [wslUser, setWslUser] = useState('')
   // 完全权限：勾选后起 claude 时附加 --dangerously-skip-permissions（bypass permissions）。
   const [fullPermissions, setFullPermissions] = useState(false)
+  // 预算上限（USD）：内置模式 query 累计花费超过即停。空 = 不限。
+  const [budget, setBudget] = useState('')
   // WSL 监听用户列表（来自应用设置）：下拉选项。
   const [monitoredUsers, setMonitoredUsers] = useState<string[]>([])
   // WSL 简单导航器（点「浏览」时打开）
@@ -86,13 +89,15 @@ export function NewSessionModal({ onClose, onCreate, initialCwd, initialHost }: 
       .split(/\s+/)
       .map((s) => s.trim())
       .filter(Boolean)
+    const b = parseFloat(budget)
     onCreate(
       c,
       host,
       args.length ? args : undefined,
       settingsPath.trim() || undefined,
       wslUser.trim() || undefined,
-      fullPermissions || undefined
+      fullPermissions || undefined,
+      Number.isFinite(b) && b > 0 ? b : undefined
     )
   }
 
@@ -176,6 +181,16 @@ export function NewSessionModal({ onClose, onCreate, initialCwd, initialHost }: 
           />
           完全权限（--dangerously-skip-permissions，跳过所有权限确认）
         </label>
+        <label>预算上限（USD，可选，留空不限；仅内置模式生效）</label>
+        <input
+          value={budget}
+          onChange={(e) => setBudget(e.target.value)}
+          placeholder="如 5.00"
+          inputMode="decimal"
+        />
+        <div className="form-hint">
+          内置模式 query 累计花费超过该值即停（返回 error_max_budget_usd）。
+        </div>
         <div className="actions">
           <button className="btn" onClick={onClose}>
             取消

@@ -141,6 +141,16 @@ function MetricsLine({ m }: { m: TurnMetrics }): JSX.Element {
   )
 }
 
+// P3 预算上限：result subtype=error_max_budget_usd 时，SDK 按 maxBudgetUsd 停并返回该 result。
+// 不显示成普通"✓ 完成"（会误导用户以为正常完成），而是明确提示"已达预算上限"。
+function BudgetLine({ cost }: { cost?: number }): JSX.Element {
+  return (
+    <div className="result-line budget-line" title="query 累计花费超过预算上限，本轮被 SDK 中止">
+      ⚠ 已达预算上限{typeof cost === 'number' ? `（约 $${cost.toFixed(4)}）` : ''}
+    </div>
+  )
+}
+
 // P3 变更摘要卡：一轮内所有 Edit/Write 的聚合（+n −m 汇总 + 逐文件清单）。
 // 折叠态一行；展开列出每个文件（path +n −m，点 path 在文件查看器打开）。
 // 不重复渲染 hunk（逐张 diff 卡已在消息流里），这里是"本轮改了哪些文件"的导航/汇总。
@@ -1231,6 +1241,11 @@ export const Message = memo(function Message({
   roundChange?: RoundChange
 }): JSX.Element | null {
   if (m.kind === 'result') {
+    // P3 预算上限：SDK 按 maxBudgetUsd 停时返回 subtype=error_max_budget_usd 的 result。
+    // 不能显示成普通"✓ 完成"（会误导用户以为正常完成），明确提示"已达预算上限"。
+    if (m.subtype === 'error_max_budget_usd') {
+      return <BudgetLine cost={m.cost} />
+    }
     // P2：每轮指标角标（无 metrics 的旧消息回落纯"✓ 完成"；$cost 永久丢弃）
     const metrics = m.metrics ? <MetricsLine m={m.metrics} /> : <div className="result-line">✓ 完成</div>
     // P3：本轮有 Edit/Write → 变更摘要卡（在指标行上方）

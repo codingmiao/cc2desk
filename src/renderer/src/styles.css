@@ -1584,6 +1584,12 @@ body {
   max-width: 860px;
 }
 
+/* P3 预算上限：result subtype=error_max_budget_usd 时，明确提示（区别于普通"✓ 完成"） */
+.result-line.budget-line {
+  color: var(--c2d-err);
+  border-top-color: var(--c2d-err);
+}
+
 /* P3 变更摘要卡：一轮 Edit/Write 的聚合（折叠一行，展开列文件） */
 .round-change {
   max-width: 860px;

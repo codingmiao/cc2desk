@@ -41,6 +41,7 @@ contextBridge.exposeInMainWorld('cc2desk', {
       extraArgs?: string[]
       settingsPath?: string
       fullPermissions?: boolean
+      maxBudgetUsd?: number
       mode?: 'tui' | 'visual'
       side?: boolean
     },

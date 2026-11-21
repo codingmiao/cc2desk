@@ -37,6 +37,7 @@ interface Selection {
   extraArgs?: string[] // 该会话的额外参数（sidecar 持久化，开启时带上）
   settingsPath?: string // 该会话的 settings 文件路径（sidecar 持久化，开启时带上）
   fullPermissions?: boolean // 完全权限（--dangerously-skip-permissions，sidecar 持久化，开启时带上）
+  maxBudgetUsd?: number // 预算上限 USD（内置模式 query 累计花费超过即停；sidecar 持久化，开启时带上）
   mode?: 'tui' | 'visual' // 该会话的显示模式（sidecar 持久化）；未设 → 打开时回落应用默认模式
   ptyId?: string // 新会话的 ptyId（tui-new-<tok>）；已有会话可省，按 sessionId 推导
 }
@@ -114,9 +115,9 @@ export default function App(): JSX.Element {
   }, [newTok])
   // 新会话「信任目录」瞬时提示（新目录首次起 claude 会问是否信任，提示用户在终端确认）
   const [trustHint, setTrustHint] = useState(false)
-  // 会话「设置」弹窗：名称 + 额外参数 + settings 文件路径 + 完全权限（合并写 sidecar，下次开启带上）。
-  // oldSettingsPath / oldExtra / oldFullPermissions 记打开时的旧值，保存时据此判断"settings 是否变了"——
-  // 变了且会话在跑才需要提示重启（settings / 权限只在 spawn 时读，活进程不会自动换）。
+  // 会话「设置」弹窗：名称 + 额外参数 + settings 文件路径 + 完全权限 + 预算上限（合并写 sidecar，下次开启带上）。
+  // oldSettingsPath / oldExtra / oldFullPermissions / oldMaxBudgetUsd 记打开时的旧值，保存时据此判断"settings 是否变了"——
+  // 变了且会话在跑才需要提示重启（settings / 权限 / 预算只在 spawn 时读，活进程不会自动换）。
   const [settings, setSettings] = useState<
     | {
         sel: SessionSel
@@ -124,9 +125,11 @@ export default function App(): JSX.Element {
         extra: string
         settingsPath: string
         fullPermissions: boolean
+        maxBudgetUsd: string
         oldSettingsPath: string
         oldExtra: string
         oldFullPermissions: boolean
+        oldMaxBudgetUsd: string
       }
     | null
   >(null)
@@ -276,7 +279,8 @@ export default function App(): JSX.Element {
           extraArgs: sel.extraArgs,
           settingsPath: sel.settingsPath,
           wslUser: sel.wslUser,
-          fullPermissions: sel.fullPermissions
+          fullPermissions: sel.fullPermissions,
+          maxBudgetUsd: sel.maxBudgetUsd
         })
         .catch(() => {})
     }
@@ -408,8 +412,9 @@ export default function App(): JSX.Element {
   //   可视化：kill 旧进程（同步从 sessions 移除）再 startSessionIdle 重起（幂等）。
   // 调用方负责先确认（会中断正在进行的回合）。
   const restartSession = useCallback(
-    async (sel: Selection, settingsPath?: string, extraArgs?: string[], fullPermissions?: boolean) => {
+    async (sel: Selection, settingsPath?: string, extraArgs?: string[], fullPermissions?: boolean, maxBudgetUsd?: number) => {
       const fullPerm = fullPermissions ?? !!sel.fullPermissions
+      const budget = maxBudgetUsd ?? sel.maxBudgetUsd
       const pid = ptyIdOf(sel)
       if (openTerminalRef.current[pid]) {
         // TUI：停 pty + 重起（ptyId 不变，Terminal 不重挂）
@@ -428,14 +433,15 @@ export default function App(): JSX.Element {
               extraArgs,
               settingsPath,
               wslUser: sel.wslUser,
-              fullPermissions: fullPerm
+              fullPermissions: fullPerm,
+              maxBudgetUsd: budget
             })
             .catch(() => {})
         }
         // 当前选中的会话：同步 selection + 重读历史（进程已换，旧实时流作废）
         const cur = selectionRef.current
         if (cur?.sessionId === sel.sessionId) {
-          const next = { ...cur, settingsPath, extraArgs, fullPermissions: fullPerm }
+          const next = { ...cur, settingsPath, extraArgs, fullPermissions: fullPerm, maxBudgetUsd: budget }
           setSelection(next)
           selectionRef.current = next
           setMessages(await api.readHistory(sel.wsDir, sel.sessionId, sel.host, sel.wslUser))
@@ -511,15 +517,16 @@ export default function App(): JSX.Element {
       if (!cur) return prev
       return { ...prev, [`tui-new-${tok}`]: { ...cur, sessionId: realId, wsDir } }
     })
-    // 存 extraArgs + settingsPath + fullPermissions 到 sidecar（下次开启带上）
-    if (sel.extraArgs?.length || sel.settingsPath || sel.fullPermissions) {
+    // 存 extraArgs + settingsPath + fullPermissions + maxBudgetUsd 到 sidecar（下次开启带上）
+    if (sel.extraArgs?.length || sel.settingsPath || sel.fullPermissions || sel.maxBudgetUsd) {
       api.saveMeta(
         wsDir,
         realId,
         {
           ...(sel.extraArgs?.length ? { extraArgs: sel.extraArgs } : {}),
           ...(sel.settingsPath ? { settingsPath: sel.settingsPath } : {}),
-          ...(sel.fullPermissions ? { fullPermissions: true } : {})
+          ...(sel.fullPermissions ? { fullPermissions: true } : {}),
+          ...(sel.maxBudgetUsd ? { maxBudgetUsd: sel.maxBudgetUsd } : {})
         },
         sel.host,
         sel.wslUser
@@ -541,6 +548,7 @@ export default function App(): JSX.Element {
       extraArgs?: string[]
       settingsPath?: string
       fullPermissions?: boolean
+      maxBudgetUsd?: number
       mode?: 'tui' | 'visual'
     }) => {
       // 多会话并发：切走不停上一个会话的进程。不同会话各写各的 jsonl，互不冲突。
@@ -580,7 +588,8 @@ export default function App(): JSX.Element {
             extraArgs: sel.extraArgs,
             settingsPath: sel.settingsPath,
             wslUser: sel.wslUser,
-            fullPermissions: sel.fullPermissions
+            fullPermissions: sel.fullPermissions,
+            maxBudgetUsd: sel.maxBudgetUsd
           })
           .catch(() => {})
       }
@@ -817,6 +826,7 @@ export default function App(): JSX.Element {
         extraArgs: s.extraArgs,
         settingsPath: s.settingsPath,
         fullPermissions: s.fullPermissions,
+        maxBudgetUsd: s.maxBudgetUsd,
         mode: s.mode
       })
     })
@@ -829,12 +839,12 @@ export default function App(): JSX.Element {
   //   内置：不起 pty，等首条消息才起进程（send → startSession 回填 id）。
   //   WSL 只提供终端模式（内置已砍，§2.7-3）→ 强制走终端路径，无视默认模式。
   const onNewSession = useCallback(
-    (cwd: string, host: HostKind, extraArgs?: string[], settingsPath?: string, wslUser?: string, fullPermissions?: boolean) => {
+    (cwd: string, host: HostKind, extraArgs?: string[], settingsPath?: string, wslUser?: string, fullPermissions?: boolean, maxBudgetUsd?: number) => {
       setShowNew(false)
       setNewInDir(null)
       if (host === 'ssh') {
         // SSH 暂不支持终端驱动：回落到内置（等首条消息才起进程）
-        setSelection({ wsDir: '', cwd, sessionId: '', title: '新会话', host, extraArgs, settingsPath, fullPermissions, mode: 'visual' })
+        setSelection({ wsDir: '', cwd, sessionId: '', title: '新会话', host, extraArgs, settingsPath, fullPermissions, maxBudgetUsd, mode: 'visual' })
         setMessages([])
         setStatus('idle')
         setErrMsg('')
@@ -844,14 +854,14 @@ export default function App(): JSX.Element {
       // 零 API 成本、不落 jsonl）→ init 回填 id + settings → 状态栏/用量球打开即显示；
       // SSH 仍懒启动（main 不支持 SSH idle）。
       if (defaultModeRef.current === 'visual' && host !== 'wsl') {
-        const selObj: Selection = { wsDir: '', cwd, sessionId: '', title: '新会话', host, extraArgs, settingsPath, wslUser: wslUser || undefined, fullPermissions, mode: 'visual' }
+        const selObj: Selection = { wsDir: '', cwd, sessionId: '', title: '新会话', host, extraArgs, settingsPath, wslUser: wslUser || undefined, fullPermissions, maxBudgetUsd, mode: 'visual' }
         setSelection(selObj)
         selectionRef.current = selObj
         setMessages([])
         setStatus('idle')
         setErrMsg('')
         if (host === 'windows') {
-          const p = api.startSessionIdle({ host, cwd, extraArgs, settingsPath, wslUser: wslUser || undefined, fullPermissions }) as Promise<string>
+          const p = api.startSessionIdle({ host, cwd, extraArgs, settingsPath, wslUser: wslUser || undefined, fullPermissions, maxBudgetUsd }) as Promise<string>
           newIdleRef.current = p
           void p
             .then((id: string) => {
@@ -861,6 +871,23 @@ export default function App(): JSX.Element {
                 const upd = { ...selObj, sessionId: id }
                 selectionRef.current = upd
                 setSelection(upd)
+              }
+              // 持久化 extraArgs + settingsPath + fullPermissions + maxBudgetUsd 到 sidecar（下次开启带上）。
+              // 与 TUI 新建路径（ptyAdopt 后 saveMeta）对齐：可视化新建此前漏存，重开会话会丢预算/全权限。
+              if (selObj.extraArgs?.length || selObj.settingsPath || selObj.fullPermissions || selObj.maxBudgetUsd) {
+                const wsDir = cwd.replace(/[^a-zA-Z0-9]/g, '-')
+                api.saveMeta(
+                  wsDir,
+                  id,
+                  {
+                    ...(selObj.extraArgs?.length ? { extraArgs: selObj.extraArgs } : {}),
+                    ...(selObj.settingsPath ? { settingsPath: selObj.settingsPath } : {}),
+                    ...(selObj.fullPermissions ? { fullPermissions: true } : {}),
+                    ...(selObj.maxBudgetUsd ? { maxBudgetUsd: selObj.maxBudgetUsd } : {})
+                  },
+                  selObj.host,
+                  selObj.wslUser
+                )
               }
             })
             .catch(() => {
@@ -881,6 +908,7 @@ export default function App(): JSX.Element {
         settingsPath,
         wslUser: wslUser || undefined,
         fullPermissions,
+        maxBudgetUsd,
         ptyId,
         mode: 'tui'
       }
@@ -933,6 +961,7 @@ export default function App(): JSX.Element {
             extraArgs: sel.extraArgs,
             settingsPath: sel.settingsPath,
             fullPermissions: sel.fullPermissions,
+            maxBudgetUsd: sel.maxBudgetUsd,
             mode: sel.mode
           })
         }
@@ -961,9 +990,11 @@ export default function App(): JSX.Element {
           extra: (sel.extraArgs ?? []).join(' '),
           settingsPath: sel.settingsPath ?? '',
           fullPermissions: !!sel.fullPermissions,
+          maxBudgetUsd: sel.maxBudgetUsd != null ? String(sel.maxBudgetUsd) : '',
           oldSettingsPath: sel.settingsPath ?? '',
           oldExtra: (sel.extraArgs ?? []).join(' '),
-          oldFullPermissions: !!sel.fullPermissions
+          oldFullPermissions: !!sel.fullPermissions,
+          oldMaxBudgetUsd: sel.maxBudgetUsd != null ? String(sel.maxBudgetUsd) : ''
         })
         return
       }
@@ -1101,13 +1132,32 @@ export default function App(): JSX.Element {
             extraArgs: sel.extraArgs,
             settingsPath: sel.settingsPath,
             wslUser: sel.wslUser,
-            fullPermissions: sel.fullPermissions
+            fullPermissions: sel.fullPermissions,
+            maxBudgetUsd: sel.maxBudgetUsd
           },
           text
         )
         // 回填真实 session_id
         setSelection((prev) => (prev ? { ...prev, sessionId: id } : prev))
         selectionRef.current = { ...sel, sessionId: id }
+        // 新建会话（非 resume）：把 extraArgs + settingsPath + fullPermissions + maxBudgetUsd 落 sidecar。
+        // 这是"首条消息触发 startSession"路径的兜底持久化——覆盖 TUI 建→切内置→首条消息 这类
+        // 既不走 ptyAdopt（pty 已被停）也不走 idle 回填 的流程。resume 已有 sidecar，不重复写。
+        if (!sel.sessionId && (sel.extraArgs?.length || sel.settingsPath || sel.fullPermissions || sel.maxBudgetUsd)) {
+          const wsDir = sel.cwd.replace(/[^a-zA-Z0-9]/g, '-')
+          api.saveMeta(
+            wsDir,
+            id,
+            {
+              ...(sel.extraArgs?.length ? { extraArgs: sel.extraArgs } : {}),
+              ...(sel.settingsPath ? { settingsPath: sel.settingsPath } : {}),
+              ...(sel.fullPermissions ? { fullPermissions: true } : {}),
+              ...(sel.maxBudgetUsd ? { maxBudgetUsd: sel.maxBudgetUsd } : {})
+            },
+            sel.host,
+            sel.wslUser
+          )
+        }
         refreshFull()
       }
     } catch (e: any) {
@@ -1214,7 +1264,8 @@ export default function App(): JSX.Element {
         extraArgs: sc.baseSel.extraArgs,
         settingsPath: sc.baseSel.settingsPath,
         wslUser: sc.baseSel.wslUser,
-        fullPermissions: sc.baseSel.fullPermissions
+        fullPermissions: sc.baseSel.fullPermissions,
+        maxBudgetUsd: sc.baseSel.maxBudgetUsd
       }
       if (!sc.sessionId) {
         // 首条：fork 形态分叉主会话（forkFrom）；clean 形态全新（不带 resumeId/forkFrom）
@@ -1545,6 +1596,16 @@ export default function App(): JSX.Element {
               />
               完全权限（--dangerously-skip-permissions，跳过所有权限确认）
             </label>
+            <label>预算上限（USD，可选，留空不限；仅内置模式生效）</label>
+            <input
+              value={settings.maxBudgetUsd}
+              onChange={(e) => setSettings((p) => (p ? { ...p, maxBudgetUsd: e.target.value } : p))}
+              placeholder="如 5.00"
+              inputMode="decimal"
+            />
+            <div className="form-hint">
+              内置模式 query 累计花费超过该值即停（返回 error_max_budget_usd）。
+            </div>
             <div className="actions">
               <button className="btn" onClick={() => setSettings(null)}>
                 取消
@@ -1552,33 +1613,54 @@ export default function App(): JSX.Element {
               <button
                 className="btn primary"
                 onClick={async () => {
-                  const { sel, title, extra, settingsPath, fullPermissions, oldSettingsPath, oldExtra, oldFullPermissions } = settings
+                  const {
+                    sel,
+                    title,
+                    extra,
+                    settingsPath,
+                    fullPermissions,
+                    maxBudgetUsd,
+                    oldSettingsPath,
+                    oldExtra,
+                    oldFullPermissions,
+                    oldMaxBudgetUsd
+                  } = settings
                   setSettings(null)
                   const args = extra
                     .split(/\s+/)
                     .map((s) => s.trim())
                     .filter(Boolean)
                   const newSettingsPath = settingsPath.trim()
-                  // settings 文件 / 额外参数 / 完全权限变了，且该会话正在跑 → 活进程不会自动换配置
-                  // （--settings / 权限模式只在 spawn 时读），需重启才生效。先确认再重启。
+                  const b = parseFloat(maxBudgetUsd)
+                  const newBudget = Number.isFinite(b) && b > 0 ? b : undefined
+                  // settings 文件 / 额外参数 / 完全权限 / 预算变了，且该会话正在跑 → 活进程不会自动换配置
+                  // （--settings / 权限模式 / 预算只在 spawn 时读），需重启才生效。先确认再重启。
                   const changed =
                     newSettingsPath !== oldSettingsPath.trim() ||
                     extra.trim() !== oldExtra.trim() ||
-                    fullPermissions !== oldFullPermissions
+                    fullPermissions !== oldFullPermissions ||
+                    maxBudgetUsd.trim() !== oldMaxBudgetUsd.trim()
                   const live = sel.live || (await isSessionLive(sel))
                   if (changed && live) {
                     if (
                       window.confirm(
-                        'settings 文件 / 额外参数 / 完全权限已修改，但该会话正在运行。\n\n新配置需重启会话进程才生效（会中断当前回合）。\n\n现在重启吗？'
+                        'settings 文件 / 额外参数 / 完全权限 / 预算已修改，但该会话正在运行。\n\n新配置需重启会话进程才生效（会中断当前回合）。\n\n现在重启吗？'
                       )
                     ) {
-                      await restartSession(sel, newSettingsPath, args, fullPermissions)
+                      await restartSession(sel, newSettingsPath, args, fullPermissions, newBudget)
                     }
                   }
                   await api.saveMeta(
                     sel.wsDir,
                     sel.sessionId,
-                    { title, extraArgs: args, settingsPath: newSettingsPath, fullPermissions },
+                    {
+                      title,
+                      extraArgs: args,
+                      settingsPath: newSettingsPath,
+                      fullPermissions,
+                      // 传 0 = 清除（留空即清除）；不传 = 保留原值。这里总是显式传，保证"清空"能落盘。
+                      maxBudgetUsd: newBudget ?? 0
+                    },
                     sel.host,
                     sel.wslUser
                   )

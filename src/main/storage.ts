@@ -90,6 +90,7 @@ async function listSessionsIn(
     let extraArgs: string[] | undefined
     let settingsPath: string | undefined
     let fullPermissions: boolean | undefined
+    let maxBudgetUsd: number | undefined
     let mode: 'tui' | 'visual' | undefined
     let side: boolean | undefined
     try {
@@ -99,12 +100,13 @@ async function listSessionsIn(
       const head = await readHead(full)
       title = head.title
       cwd = head.cwd
-      // sidecar 覆盖：用户自定义标题 + 额外参数 + settings 文件路径 + 完全权限 + 显示模式 + 旁聊隐藏
+      // sidecar 覆盖：用户自定义标题 + 额外参数 + settings 文件路径 + 完全权限 + 预算上限 + 显示模式 + 旁聊隐藏
       const custom = await readSessionMeta(dir, sessionId)
       if (custom.title) title = custom.title
       extraArgs = custom.extraArgs
       settingsPath = custom.settingsPath
       fullPermissions = custom.fullPermissions
+      maxBudgetUsd = custom.maxBudgetUsd
       mode = custom.mode
       side = custom.side
     } catch {
@@ -121,6 +123,7 @@ async function listSessionsIn(
       extraArgs,
       settingsPath,
       fullPermissions,
+      maxBudgetUsd,
       mode,
       side
     }
@@ -137,12 +140,13 @@ function sidecarPath(dir: string, sessionId: string): string {
   return path.join(dir, `${sessionId}.cc2desk.json`)
 }
 
-// sidecar 里我们自己的字段（title + extraArgs + settingsPath + fullPermissions + mode + side）。
+// sidecar 里我们自己的字段（title + extraArgs + settingsPath + fullPermissions + maxBudgetUsd + mode + side）。
 type SidecarMeta = {
   title?: string
   extraArgs?: string[]
   settingsPath?: string
   fullPermissions?: boolean
+  maxBudgetUsd?: number
   mode?: 'tui' | 'visual'
   side?: boolean
 }
@@ -157,6 +161,7 @@ async function readSessionMeta(dir: string, sessionId: string): Promise<SidecarM
     if (Array.isArray(obj.extraArgs)) out.extraArgs = obj.extraArgs.filter((x: unknown) => typeof x === 'string')
     if (typeof obj.settingsPath === 'string' && obj.settingsPath) out.settingsPath = obj.settingsPath
     if (obj.fullPermissions === true) out.fullPermissions = true
+    if (typeof obj.maxBudgetUsd === 'number' && obj.maxBudgetUsd > 0) out.maxBudgetUsd = obj.maxBudgetUsd
     if (obj.mode === 'tui' || obj.mode === 'visual') out.mode = obj.mode
     if (obj.side === true) out.side = true
     return out
@@ -171,7 +176,8 @@ async function readCustomTitle(dir: string, sessionId: string): Promise<string |
 
 // 保存会话元信息（合并写 sidecar：只更新传入的字段，保留其它）。
 // title 传空串 = 清除（回落到 jsonl 推导标题）；extraArgs 传空数组 = 清除；settingsPath 传空串 = 清除；
-// fullPermissions 传 false = 清除（不传 = 保留原值）；mode 传 'tui'/'visual' = 设，不传 = 保留原值。
+// fullPermissions 传 false = 清除（不传 = 保留原值）；maxBudgetUsd 传 0/undefined = 清除（不传 = 保留原值）；
+// mode 传 'tui'/'visual' = 设，不传 = 保留原值。
 export async function saveMeta(
   workspaceDir: string,
   sessionId: string,
@@ -180,6 +186,7 @@ export async function saveMeta(
     extraArgs?: string[]
     settingsPath?: string
     fullPermissions?: boolean
+    maxBudgetUsd?: number
     mode?: 'tui' | 'visual'
     side?: boolean
   }
@@ -209,6 +216,11 @@ export async function saveMeta(
   } else if (cur.fullPermissions) {
     next.fullPermissions = true
   }
+  if (meta.maxBudgetUsd !== undefined) {
+    if (meta.maxBudgetUsd > 0) next.maxBudgetUsd = meta.maxBudgetUsd
+  } else if (cur.maxBudgetUsd) {
+    next.maxBudgetUsd = cur.maxBudgetUsd
+  }
   if (meta.mode !== undefined) {
     next.mode = meta.mode
   } else if (cur.mode) {
@@ -220,7 +232,7 @@ export async function saveMeta(
     next.side = true
   }
   // 全空 → 删 sidecar（回落到 jsonl 推导）
-  if (!next.title && !next.extraArgs?.length && !next.settingsPath && !next.fullPermissions && !next.mode && !next.side) {
+  if (!next.title && !next.extraArgs?.length && !next.settingsPath && !next.fullPermissions && !next.maxBudgetUsd && !next.mode && !next.side) {
     try {
       await fs.unlink(p)
     } catch {
@@ -228,6 +240,9 @@ export async function saveMeta(
     }
     return
   }
+  // 全新 cwd 的 projects 子目录可能还没被 CLI 建出来（jsonl 稍后才落盘）→ 先确保目录存在，
+  // 否则 writeFile 会 ENOENT（新建会话首条消息即 saveMeta 的场景）。
+  await fs.mkdir(workspaceDir, { recursive: true })
   await fs.writeFile(p, JSON.stringify(next, null, 2), 'utf8')
 }
 

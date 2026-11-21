@@ -616,7 +616,7 @@ const [pendingPerms, setPendingPerms] = useState<Record<string, PermissionReques
 | HTML 预览 | FileViewer 加 iframe 预览分支（`sandbox="allow-scripts" srcDoc`，md/html 可预览） | Electron iframe | ✅ 已实现 |
 | worktree 隔离 | NewSessionModal 选项 + git 封装 | 自建 | ⬜ |
 | 子代理浏览器 | ChatView 顶部抽屉（chat-head"🤖 子代理"按钮）：项目级 + 用户级自定义子代理列表（名称/描述/来源徽标）+ 点开看 .md 正文（描述/工具/系统提示词） | `.claude/agents` 扫描（`src/main/agents.ts`，纯 node 可单测） | ✅ P3-7 |
-| budget / supportedCommands 会话设置扩展 | 会话设置弹窗扩展（启动参数类） | SDK options | ⬜ budget（effort 已在 P2 状态栏实现）；✅ supportedCommands 斜杠菜单 P3-9 |
+| budget / supportedCommands 会话设置扩展 | 会话设置弹窗扩展（启动参数类） | SDK options | ✅ budget 预算上限 P3-10（effort 已在 P2 状态栏实现）；✅ supportedCommands 斜杠菜单 P3-9 |
 | "总是允许"跨重启持久化 | 权限卡"记住（跨重启）"按钮 → 写 `<cwd>/.claude/settings.local.json`：addRules/replaceRules → `permissions.allow`，setMode（如 acceptEdits，文件编辑类工具的"总是允许"）→ `permissions.defaultMode`（`src/main/permRules.ts`，纯 node 可单测） | 自建（谨慎） | ✅ P3-8 |
 
 ---
@@ -767,6 +767,15 @@ const [pendingPerms, setPendingPerms] = useState<Record<string, PermissionReques
 - [x] P3-9a〔静〕`projectCommands`（SDK `SlashCommand[]` → `SessionSettings['supportedCommands']` 投影：name/description/argumentHint 空则省 / aliases 空数组省 / builtin 透传 / undefined → undefined）+ `fetchSupportedCommands`（init 后懒拉一次，`s.q.supportedCommands()` 成功才缓存 + `emitSettings` 补发；失败/慢静默 → UI 回退内置列表）+ `emitSettings`/`getSessionSettings` 带上 `supportedCommands`（2026-11-21 `npm run typecheck` 绿）
 - [x] P3-9b〔运〕新会话（tmp cwd）内置模式 → 发一条无副作用消息驱动 init → 状态栏出现（settings 回填）→ 输入框敲 `/deep` → 斜杠菜单弹出且含 `deep-research`（该命令在 SDK `supportedCommands()` 列表里、但**不在**内置硬编码回退列表 → 出现即证明走的是 SDK 而非回退）+ 菜单项带 SDK 描述（"Deep research harness — fan-out web searches…"）（2026-11-21 live `_pw/verify-p3-commands.cjs` 5/5）
 - [x] P3-9c〔静〕`npm run typecheck` 绿（2026-11-21）
+
+### P3-10. 预算上限 maxBudgetUsd（§6 "budget / supportedCommands 会话设置扩展" 的 budget 半）
+
+- [x] P3-10a〔静〕`buildSdkOptions` 在 `typeof opts.maxBudgetUsd === 'number' && > 0` 时设 `o.maxBudgetUsd`（`startSession`/`startSessionIdle` 共用）；`SessionMeta`/`StartSessionOpts`/`SessionSel`/`Selection` 全链带 `maxBudgetUsd?: number`；新建会话弹窗 + 会话设置弹窗各加"预算上限（USD，可选）"输入框（`inputMode="decimal"`），设置弹窗保存走 `restartSession` 透传 + `saveMeta`（`maxBudgetUsd: newBudget ?? 0`，0=清除、省略=保留）（2026-11-21 `npm run typecheck` 绿）
+- [x] P3-10b〔静〕SDK 真按预算停：独立探针 `probe-budget.mjs`（string prompt）→ 抛 `Reached maximum budget ($0.001)`；`probe-budget-stream.mjs`（async-iterable 流式输入，即 cc2desk 实际用的 InputPump 模式）→ 返回 `result` 消息 `subtype=error_max_budget_usd`、`isError=true`（不抛）。两模式都强制（2026-11-21 探针 PASS）
+- [x] P3-10c〔静〕预算上限回显：`result` 渲染分支加 `m.subtype === 'error_max_budget_usd'` → 渲染 `BudgetLine`（"⚠ 已达预算上限（约 $cost）"，`.budget-line` 红色），不再误显示成普通"✓ 完成"（`ChatView.tsx` result 块 + `styles.css` `.result-line.budget-line`）
+- [x] P3-10d〔静〕新建会话持久化：可视化新建（idle 回填）+ 首条消息 `startSession` 兜底路径都 `saveMeta` 落 `extraArgs`/`settingsPath`/`fullPermissions`/`maxBudgetUsd` 到 sidecar（此前可视化新建漏存，重开会话丢预算/全权限）；`saveMeta` 写前 `mkdir -p`（全新 cwd 的 projects 子目录可能还没被 CLI 建出来，否则 `writeFile` ENOENT）
+- [x] P3-10e〔运〕live `_pw/verify-p3-budget.cjs` 5/5：新建 tmp cwd 会话填预算 0.001 → 切内置 → 发"你好"（网关实测一轮 ≈$0.014 > 0.001）→ UI 出现 `.budget-line`"⚠ 已达预算上限（约 $0.0465）" + sidecar 落 `maxBudgetUsd=0.001` + main 日志 `startSession {...,"maxBudgetUsd":0.001}`（2026-11-21）
+- [x] P3-10f〔静〕`npm run typecheck` 绿（2026-11-21）
 
 > P2/P3 开工前，按同格式在本文档追加对应组的验收要点，再按本工作流执行。
 

@@ -15,6 +15,7 @@ export interface SessionMeta {
   extraArgs?: string[] // 用户为该会话设置的额外参数（sidecar 持久化，下次开启带上）
   settingsPath?: string // 用户为该会话指定的 settings 文件路径（sidecar 持久化，下次开启带上）
   fullPermissions?: boolean // 完全权限（--dangerously-skip-permissions，sidecar 持久化，下次开启带上）
+  maxBudgetUsd?: number // 预算上限 USD（内置模式 query 累计花费超过即停；sidecar 持久化，下次开启带上）
   mode?: 'tui' | 'visual' // 该会话的显示模式（sidecar 持久化）。未设 → 打开时回落应用默认模式。
   side?: boolean // Side Chat 隐藏会话（sidecar 标记），listWorkspaces 过滤不进侧栏
 }
@@ -292,6 +293,9 @@ export interface StartSessionOpts {
   wslUser?: string
   // 完全权限：起 claude 时附加 --dangerously-skip-permissions（bypass permissions）。
   fullPermissions?: boolean
+  // 预算上限（USD）：内置模式 query 累计花费超过即停（返回 error_max_budget_usd）。
+  // 仅 SDK 路径生效（TUI/WSL 无对应 CLI 参数）；每次起进程（含 resume）按全额计。
+  maxBudgetUsd?: number
   // Side Chat 带上下文分叉：resume = forkFrom 且 forkSession: true → 新 sessionId，原会话不动。
   forkFrom?: string
 }
