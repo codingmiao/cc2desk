@@ -800,12 +800,29 @@ export function sendUserMessage(sessionId: string, text: string): void {
 // ---- 停止会话 = 中止当前回合（不杀进程）----
 // q.interrupt()：进程内中止当前回合，进程留活 → 会话仍 live（绿点不闪），可继续发新消息。
 // 与旧版 control_request{interrupt} 语义一致（TUI Ctrl+C）。
+//
+// 权限挂起时"先 deny 再 interrupt"（顺序关键，实测 _pw/perm_probe*.mjs）：
+//   裸 interrupt 会在 CLI"等许可"态被中断 → CLI 以 error 退出、迭代器抛错、进程被杀（会话炸）。
+//   先 deny 让 CLI 拿到拒绝继续回合，interrupt 再正常中止 → 进程存活、可续聊。
+//   顺序靠 setTimeout 保证：deny 的 control_response 在微任务里写（resolve 后），
+//   interrupt 的 control_request 同步写 → 不延后就会先于 deny 到达 CLI，复现上面的崩溃。
 export function stopSession(sessionId: string): void {
   const s = sessions.get(sessionId)
   if (!s) return
-  void s.q?.interrupt().catch(() => {
-    /* 进程已退出竞态，忽略 */
-  })
+  const pending = s.pendingPerms
+  if (pending.size) {
+    for (const resolve of pending.values()) {
+      resolve({ behavior: 'deny', message: '用户中止了当前回合' })
+    }
+    pending.clear()
+    // 收起权限卡片（与 permRespond 的 permission-resolved 同语义，按会话清）
+    s.emit({ type: 'permission-resolved', sessionId: s.id, toolUseID: '' })
+  }
+  setTimeout(() => {
+    void s.q?.interrupt().catch(() => {
+      /* 进程已退出竞态，忽略 */
+    })
+  }, 0)
 }
 
 // ---- 关闭会话 = 真杀进程 ----
