@@ -833,12 +833,18 @@ export function stopSession(sessionId: string): void {
     pending.clear()
     // 收起权限卡片（与 permRespond 的 permission-resolved 同语义，按会话清）
     s.emit({ type: 'permission-resolved', sessionId: s.id, toolUseID: '' })
-  }
-  setTimeout(() => {
+    // 有挂起权限：deny 的 control_response 在微任务里写，interrupt 的 control_request 同步写
+    // → 延后 interrupt 保证 deny 先落盘（否则 CLI 在"等许可"态被中断 → 进程炸）。
+    setTimeout(() => {
+      void s.q?.interrupt().catch(() => {
+        /* 进程已退出竞态，忽略 */
+      })
+    }, 0)
+  } else {
     void s.q?.interrupt().catch(() => {
       /* 进程已退出竞态，忽略 */
     })
-  }, 0)
+  }
 }
 
 // ---- 关闭会话 = 真杀进程 ----
