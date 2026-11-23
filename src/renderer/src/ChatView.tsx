@@ -1472,29 +1472,30 @@ export function ChatView({
     }
     return aggregateSessionSummary(tools)
   }, [messages])
-  // 会话摘要面板展开态（点 chat-head 按钮切换；切会话重置收起）
+  // 会话摘要面板展开态（点 chat-head 按钮切换；切会话重置收起。重置按 sessionId 而非
+  // cwd —— 同工作区的多个会话 cwd 相同，按 cwd 重置会失效）
   const [summaryOpen, setSummaryOpen] = useState(false)
   useEffect(() => {
     setSummaryOpen(false)
-  }, [cwd])
+  }, [sessionId])
   // P3 轨迹视图：整个会话的时间线（按轮分组）。有 user 消息时显示入口。
   const trajectory = useMemo(() => buildTrajectory(messages), [messages])
   // 轨迹视图展开态（点 chat-head 按钮切换；切会话重置收起）
   const [trajOpen, setTrajOpen] = useState(false)
   useEffect(() => {
     setTrajOpen(false)
-  }, [cwd])
+  }, [sessionId])
   // P3 后台任务面板：有后台任务时显示入口（chat-head"后台"按钮）。展开态切会话重置收起。
   const [bgOpen, setBgOpen] = useState(false)
   useEffect(() => {
     setBgOpen(false)
-  }, [cwd])
+  }, [sessionId])
   // P3 技能浏览器：当前 cwd 可用的技能（项目级 + 用户级）。cwd 变时重扫；展开态切会话重置收起。
   const [skills, setSkills] = useState<SkillInfo[]>([])
   const [skillsOpen, setSkillsOpen] = useState(false)
   useEffect(() => {
     setSkillsOpen(false)
-  }, [cwd])
+  }, [sessionId])
   useEffect(() => {
     if (!cwd) {
       setSkills([])
@@ -1519,7 +1520,7 @@ export function ChatView({
   const [mcpOpen, setMcpOpen] = useState(false)
   useEffect(() => {
     setMcpOpen(false)
-  }, [cwd])
+  }, [sessionId])
   useEffect(() => {
     if (!cwd) {
       setMcpServers([])
@@ -1544,7 +1545,7 @@ export function ChatView({
   const [agentsOpen, setAgentsOpen] = useState(false)
   useEffect(() => {
     setAgentsOpen(false)
-  }, [cwd])
+  }, [sessionId])
   useEffect(() => {
     if (!cwd) {
       setAgents([])
@@ -1565,11 +1566,11 @@ export function ChatView({
     }
   }, [cwd])
   // P2C：行评论回传 —— 审阅清单（点 diff 行号加入；回传组装成一条 user 消息走现有发送通道）。
-  // 切会话清空（避免上个会话的清单串到新会话）。
+  // 切会话清空（按 sessionId：同工作区多会话 cwd 相同，按 cwd 清空会失效，清单会串会话）。
   const [reviewItems, setReviewItems] = useState<ReviewItem[]>([])
   useEffect(() => {
     setReviewItems([])
-  }, [cwd])
+  }, [sessionId])
   const reviewAdd = useCallback((file: string, line: number, content: string) => {
     setReviewItems((prev) => [...prev, { file, line, content, comment: '' }])
   }, [])
@@ -1790,6 +1791,9 @@ export function ChatView({
 
   // 发送并记入历史（↑ 能翻到刚发过的）。onSend 内部会 trim + 判空。
   const doSend = () => {
+    // busy 中不发送（与按钮一致：生成中按钮已换成"停止"）。保留输入不清空。
+    // 键盘 Enter 若不拦，会在运行中的回合里再压一条消息进泵（与 UI 意图相悖）。
+    if (busy) return
     const t = input.trim()
     if (t) setHistory((h) => [t, ...h])
     onSend()
