@@ -29,7 +29,12 @@ const TOP = [
 function depsOf(name) {
   try {
     const p = JSON.parse(fs.readFileSync(path.join(SRC_NM, name, 'package.json'), 'utf8'))
-    return Object.keys(p.dependencies || {})
+    // 平台二进制（如 @anthropic-ai/claude-agent-sdk-win32-x64 里的 claude.exe）在
+    // optionalDependencies 里，必须一并纳入闭包——否则包拷到别处（无项目根 node_modules
+    // 可向上解析）时 SDK 的 createRequire(sdk.mjs).resolve('…-win32-x64/claude.exe') 找不到，
+    // 内置模式 session:start 报 "Native CLI binary for win32-x64 not found"。
+    // npm 只装当前平台的包，其它平台的 optionalDeps 磁盘上不存在，下方拷贝循环按 existsSync 跳过。
+    return [...Object.keys(p.dependencies || {}), ...Object.keys(p.optionalDependencies || {})]
   } catch {
     return []
   }
