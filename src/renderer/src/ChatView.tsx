@@ -1241,6 +1241,15 @@ export const Message = memo(function Message({
   latestTodoId?: string | null
   roundChange?: RoundChange
 }): JSX.Element | null {
+  // 历史截断横幅：readHistory 只渲染最近 N 条时，在顶部插一条 system 消息
+  // （parseEvent 从不产出 system kind，故此处必为截断提示）。text = 被省略的条数。
+  if (m.kind === 'system') {
+    return (
+      <div className="history-omitted">
+        更早的 {m.text} 条消息未显示（仅渲染最近上下文，完整历史仍在会话文件中）
+      </div>
+    )
+  }
   if (m.kind === 'result') {
     // P3 预算上限：SDK 按 maxBudgetUsd 停时返回 subtype=error_max_budget_usd 的 result。
     // 不能显示成普通"✓ 完成"（会误导用户以为正常完成），明确提示"已达预算上限"。

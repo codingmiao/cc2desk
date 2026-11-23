@@ -6,8 +6,9 @@ import { contextBridge, ipcRenderer } from 'electron'
 contextBridge.exposeInMainWorld('cc2desk', {
   // poll=true（自动轮询）→ 死会话吃缓存；poll=false（手动刷新/变更）→ 全量重读。
   listWorkspaces: (poll: boolean) => ipcRenderer.invoke('ws:list', poll),
-  readHistory: (wsDir: string, sessionId: string, host: string, wslUser?: string) =>
-    ipcRenderer.invoke('session:history', wsDir, sessionId, host, wslUser),
+  // tail = 只渲染最近 N 条（防大会话卡死）；不传 = 全量（输入历史等内部用途）。
+  readHistory: (wsDir: string, sessionId: string, host: string, wslUser?: string, tail?: number) =>
+    ipcRenderer.invoke('session:history', wsDir, sessionId, host, wslUser, tail),
   startSession: (opts: unknown, firstMessage: string) =>
     ipcRenderer.invoke('session:start', opts, firstMessage),
   startSessionIdle: (opts: unknown) => ipcRenderer.invoke('session:startIdle', opts),

@@ -190,12 +190,12 @@ function registerIpc(): void {
     }
   )
 
-  // 读某会话历史
+  // 读某会话历史。tail = 只渲染最近 N 条（防大会话卡死）；undefined = 全量。
   ipcMain.handle(
     'session:history',
-    async (_e, workspaceDir: string, sessionId: string, host: string, wslUser?: string) => {
+    async (_e, workspaceDir: string, sessionId: string, host: string, wslUser?: string, tail?: number) => {
       const dir = await sessionDir(workspaceDir, host, wslUser)
-      return readHistory(sessionId, dir)
+      return readHistory(sessionId, dir, tail)
     }
   )
 

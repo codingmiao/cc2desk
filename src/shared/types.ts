@@ -161,6 +161,11 @@ export interface AgentInfo {
   content: string // .md 全文
 }
 
+// 历史渲染上限：只渲染最近 N 条消息。大会话（实测 73MB / ~1.6 万条）全量渲染会
+// 一次性建 ~1.6 万个组件 + 跑 shiki 高亮，主线程阻塞数分钟 → 切内置模式卡死整机。
+// 截断只影响渲染，不影响 resume（SDK 从 jsonl 全量恢复上下文）。main 与 renderer 共用。
+export const HISTORY_RENDER_CAP = 100
+
 export interface ChatMessage {
   id: string
   kind: MsgKind

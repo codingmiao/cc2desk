@@ -11,6 +11,7 @@ import type {
   TaskState,
   Workspace
 } from '../../shared/types'
+import { HISTORY_RENDER_CAP } from '../../shared/types'
 import { Sidebar, type SessionAction, type SessionSel } from './Sidebar'
 import { ChatView } from './ChatView'
 import { SideChat, type SideChatMode } from './SideChat'
@@ -286,7 +287,7 @@ export default function App(): JSX.Element {
         .catch(() => {})
     }
     if (sel.sessionId) {
-      setMessages(await api.readHistory(sel.wsDir, sel.sessionId, sel.host, sel.wslUser))
+      setMessages(await api.readHistory(sel.wsDir, sel.sessionId, sel.host, sel.wslUser, HISTORY_RENDER_CAP))
     } else {
       setMessages([])
     }
@@ -447,7 +448,7 @@ export default function App(): JSX.Element {
           const next = { ...cur, settingsPath, extraArgs, fullPermissions: fullPerm, maxBudgetUsd: budget }
           setSelection(next)
           selectionRef.current = next
-          setMessages(await api.readHistory(sel.wsDir, sel.sessionId, sel.host, sel.wslUser))
+          setMessages(await api.readHistory(sel.wsDir, sel.sessionId, sel.host, sel.wslUser, HISTORY_RENDER_CAP))
         }
       }
       refreshFull()
@@ -578,7 +579,7 @@ export default function App(): JSX.Element {
         return
       }
       setStatus('idle')
-      setMessages(await api.readHistory(sel.wsDir, sel.sessionId, host, sel.wslUser))
+      setMessages(await api.readHistory(sel.wsDir, sel.sessionId, host, sel.wslUser, HISTORY_RENDER_CAP))
       // P2.4：重开的内置（Windows）会话立即 idle 起进程（priming /model）→ init 回填
       // settings → 状态栏三切换器/用量环打开即显示（幂等：活着就不重起）。失败静默，
       // 首条 send 仍可走 startSession 兜底。

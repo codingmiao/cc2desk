@@ -6,6 +6,7 @@ import os from 'os'
 import path from 'path'
 import { wslProjectsRoot, effectiveMonitoredUsers, uncToLinux, wslExecAsUser, shQuote } from './wsl'
 import { normalizeSettingsPathValue } from './hooks'
+import { HISTORY_RENDER_CAP } from '../shared/types'
 import type { ChatMessage, HostKind, SessionMeta, TurnMetrics, Workspace } from '../shared/types'
 
 // Windows 侧存储根：C:\Users\<user>\.claude\projects
@@ -640,8 +641,13 @@ export async function listCommands(cwd: string): Promise<string[]> {
   return [...names].sort()
 }
 
-// 解析整个 jsonl 为渲染用消息
-export async function readHistory(sessionId: string, workspaceDir: string): Promise<ChatMessage[]> {
+// 解析 jsonl 为渲染用消息。
+// tail = 只取最近 N 条（渲染用，防大会话卡死）；undefined = 全量（输入历史等内部用途）。
+export async function readHistory(
+  sessionId: string,
+  workspaceDir: string,
+  tail?: number
+): Promise<ChatMessage[]> {
   const file = path.join(workspaceDir, `${sessionId}.jsonl`)
   let text: string
   try {
@@ -671,6 +677,12 @@ export async function readHistory(sessionId: string, workspaceDir: string): Prom
       if (typeof ev.duration_api_ms === 'number') prevApiMs = ev.duration_api_ms
       retryCount = 0
     }
+  }
+  if (tail && msgs.length > tail) {
+    const omitted = msgs.length - tail
+    // 顶部横幅：告知用户更早的消息未渲染（kind:'system' 是 parseEvent 从不产出的
+    // 保留 kind，Message 组件据此渲染成一条居中提示，不与真实消息混淆）。
+    return [{ id: '__history-omitted__', kind: 'system', text: String(omitted) }, ...msgs.slice(-tail)]
   }
   return msgs
 }
