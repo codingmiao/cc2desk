@@ -1,4 +1,4 @@
-import { memo, useCallback, useEffect, useMemo, useRef, useState } from 'react'
+import { memo, useCallback, useDeferredValue, useEffect, useMemo, useRef, useState } from 'react'
 import type {
   AgentInfo,
   BgTask,
@@ -1236,7 +1236,8 @@ export const Message = memo(function Message({
 }: {
   m: ChatMessage
   onOpenFile?: (p: string, l?: number) => void
-  subagentLog?: Record<string, string>
+  // 该消息自己 toolUseId 对应的子代理日志（原始字符串，memo 友好）
+  subagentLog?: string
   latestTodoId?: string | null
   roundChange?: RoundChange
 }): JSX.Element | null {
@@ -1290,6 +1291,44 @@ export const Message = memo(function Message({
               <Markdown text={m.text ?? ''} onOpenFile={onOpenFile} />
             </div>
           </>
+        )}
+      </div>
+    </div>
+  )
+})
+
+// P2B① 流式气泡：memo 隔离 + useDeferredValue。
+// 流式时 main 每 ~60ms 发一次 partial → App setStream → 若直接内联渲染，每次 partial 都让
+// 整个 App 重渲染、且流式气泡整段重跑 ReactMarkdown+shiki（长回复 O(n²)，是内置模式流式
+// 吃 CPU 的根因）。抽成 memo 组件后：partial 只重渲这个气泡（App 其余不动）；useDeferredValue
+// 让 markdown 重解析走低优先级（React 可丢帧/合并），主线程不被长文本的高亮阻塞。
+const StreamBubble = memo(function StreamBubble({
+  stream,
+  onOpenFile
+}: {
+  stream: { text: string; thinking: string }
+  onOpenFile?: (p: string, l?: number) => void
+}): JSX.Element {
+  // 延迟值：partial 高频更新时，markdown 用"稍旧"的文本渲染，主线程优先保交互/输入。
+  const dText = useDeferredValue(stream.text)
+  const dThinking = useDeferredValue(stream.thinking)
+  return (
+    <div className="msg assistant stream-bubble">
+      <div className="avatar">◆</div>
+      <div className="content">
+        <div className="who">Claude</div>
+        {dThinking && (
+          <details className="think-block" open>
+            <summary>💭 思考中…</summary>
+            <div className="think-text">{dThinking}</div>
+          </details>
+        )}
+        {dText && (
+          <div className="md">
+            {/* streaming：流式期间代码块跳过 shiki 高亮（O(n²) 大头），完成后 Message 富渲染补上 */}
+            <Markdown text={dText} onOpenFile={onOpenFile} streaming />
+            <span className="stream-caret" />
+          </div>
         )}
       </div>
     </div>
@@ -1983,31 +2022,16 @@ export function ChatView({
             key={m.id}
             m={m}
             onOpenFile={onOpenFile}
-            subagentLog={subagentLog}
+            // 只传该消息自己 toolUseId 对应的日志字符串（原始值）：别的子代理流式时
+            // 本条引用不变 → memo 跳过，不再整列历史重渲染。
+            subagentLog={m.kind === 'tool' && m.tool?.toolUseId ? subagentLog?.[m.tool.toolUseId] : undefined}
             latestTodoId={latestTodoId}
             roundChange={m.kind === 'result' ? roundChanges.get(m.id) : undefined}
           />
         ))}
-        {/* P2B①：流式气泡（主循环流式增量；完整消息到达后 App 清空 stream → 此气泡消失） */}
+        {/* P2B①：流式气泡（memo 隔离 + useDeferredValue，见 StreamBubble 注释） */}
         {stream && (stream.text || stream.thinking) && (
-          <div className="msg assistant stream-bubble">
-            <div className="avatar">◆</div>
-            <div className="content">
-              <div className="who">Claude</div>
-              {stream.thinking && (
-                <details className="think-block" open>
-                  <summary>💭 思考中…</summary>
-                  <div className="think-text">{stream.thinking}</div>
-                </details>
-              )}
-              {stream.text && (
-                <div className="md">
-                  <Markdown text={stream.text} onOpenFile={onOpenFile} />
-                  <span className="stream-caret" />
-                </div>
-              )}
-            </div>
-          </div>
+          <StreamBubble stream={stream} onOpenFile={onOpenFile} />
         )}
         <div ref={bottomRef} />
       </div>

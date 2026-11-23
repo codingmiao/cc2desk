@@ -8,6 +8,9 @@ import { ensureLang, getHighlighter } from './shiki'
 interface Props {
   text: string
   onOpenFile?: (path: string, line?: number) => void
+  // 流式期间为 true：代码块跳过 shiki 高亮（对"增长中的代码块"每次 partial 都整段重高亮是
+  // O(n²) 大头），改用纯 <pre> 占位；完整消息到达后由 Message 组件做一次性富渲染（含高亮）。
+  streaming?: boolean
 }
 
 // 行内 code 是否"长得像文件路径"（Phase 1.5 启发式；Phase 2 接查看器后可换成真实存在性检查）
@@ -50,11 +53,17 @@ function FileCode({ text, onOpenFile }: { text: string; onOpenFile?: (p: string,
 }
 
 // 代码块：shiki 高亮 + 语言标签 + 复制按钮
-function CodeBlock({ lang, code }: { lang: string; code: string }): JSX.Element {
+function CodeBlock({ lang, code, streaming }: { lang: string; code: string; streaming?: boolean }): JSX.Element {
   const [html, setHtml] = useState<string | null>(null)
   const [copied, setCopied] = useState(false)
 
   useEffect(() => {
+    // 流式期间不高亮：代码块在增长，每次 partial 整段重跑 shiki 是 O(n²) 大头。
+    // 直接留空 → 下方走纯 <pre> 占位；完整消息到达后 streaming=false，这里才真正高亮。
+    if (streaming) {
+      setHtml(null)
+      return
+    }
     let cancelled = false
     setHtml(null)
     ;(async () => {
@@ -77,7 +86,7 @@ function CodeBlock({ lang, code }: { lang: string; code: string }): JSX.Element 
     return () => {
       cancelled = true
     }
-  }, [code, lang])
+  }, [code, lang, streaming])
 
   const copy = async () => {
     try {
@@ -108,7 +117,7 @@ function CodeBlock({ lang, code }: { lang: string; code: string }): JSX.Element 
   )
 }
 
-export function Markdown({ text, onOpenFile }: Props): JSX.Element {
+export function Markdown({ text, onOpenFile, streaming }: Props): JSX.Element {
   return (
     <ReactMarkdown
       remarkPlugins={[remarkGfm]}
@@ -121,7 +130,7 @@ export function Markdown({ text, onOpenFile }: Props): JSX.Element {
           const code = String(children).replace(/\n$/, '')
           const isBlock = match || code.includes('\n')
           if (isBlock) {
-            return <CodeBlock lang={match?.[1] ?? 'text'} code={code} />
+            return <CodeBlock lang={match?.[1] ?? 'text'} code={code} streaming={streaming} />
           }
           return <FileCode text={code} onOpenFile={onOpenFile} />
         },

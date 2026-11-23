@@ -110,7 +110,8 @@ export function SideChat({
               )}
               {stream.text && (
                 <div className="md">
-                  <Markdown text={stream.text} />
+                  {/* streaming：流式期间代码块跳过 shiki 高亮（O(n²) 大头），完成后 Message 富渲染补上 */}
+                  <Markdown text={stream.text} streaming />
                   <span className="stream-caret" />
                 </div>
               )}

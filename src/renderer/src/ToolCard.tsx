@@ -11,8 +11,10 @@ import { useReview } from './review'
 interface Props {
   m: ChatMessage
   onOpenFile?: (path: string, line?: number) => void
-  // P2B③：子代理运行日志（toolUseId → 累积文本 tail）
-  subagentLog?: Record<string, string>
+  // P2B③：子代理运行日志（该卡自己 toolUseId 对应的累积文本 tail）。只传本条字符串
+  // （原始值），不传整张 map——否则别的子代理流式时 map 每次 delta 变引用，会让所有
+  // Message 的 memo 失效、整列历史重渲染。
+  subagentLog?: string
   // P2B②：是否最新一条 TodoWrite（最新展开，历史折叠成一行）
   latestTodo?: boolean
 }
@@ -287,7 +289,7 @@ function TodoList({ todos }: { todos: TodoItem[] }): JSX.Element {
 // ---- P2B③：子代理卡（Agent / Task）----
 // 头部：description + subagent_type 徽章 + 状态（运行中旋转 / 完成 ✓ / 后台 ⇗）。
 // 展开：prompt 摘要 + 运行日志（subagentLog tail）+ 完成报告（structuredResult.content，markdown）+ 指标行。
-function SubagentCard({ m, subagentLog }: { m: ChatMessage; subagentLog?: Record<string, string> }): JSX.Element {
+function SubagentCard({ m, subagentLog }: { m: ChatMessage; subagentLog?: string }): JSX.Element {
   // 默认展开：子代理卡的核心内容就是运行日志 + 完成报告，折叠起来还得点一下才能看，体验差。
   // 运行日志尾部限 4KB（main 侧已截断），不会撑爆视图。
   const [open, setOpen] = useState(true)
@@ -295,7 +297,7 @@ function SubagentCard({ m, subagentLog }: { m: ChatMessage; subagentLog?: Record
   const state: ToolState = t.state ?? 'running'
   const inp = t.input as { description?: string; prompt?: string; subagent_type?: string } | undefined
   const running = state === 'running'
-  const log = t.toolUseId ? subagentLog?.[t.toolUseId] : undefined
+  const log = subagentLog
   // 完成报告：structuredResult（AgentOutput）的 content 文本块拼接
   const sr = t.structuredResult as
     | { status?: string; content?: { type?: string; text?: string }[]; totalDurationMs?: number; totalTokens?: number; totalToolUseCount?: number; toolStats?: { linesAdded?: number; linesRemoved?: number } }
