@@ -1534,6 +1534,29 @@ body {
 .stream-bubble {
   opacity: 0.95;
 }
+/* 回合开始 → 首个 token 之间的"正在思考"脉动点（见 ThinkingBubble 注释） */
+.thinking-bubble {
+  opacity: 0.9;
+}
+.thinking-dots {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  padding: 4px 0;
+}
+.thinking-dots span {
+  width: 7px;
+  height: 7px;
+  border-radius: 50%;
+  background: var(--c2d-info);
+  animation: dot-pulse 1.2s ease-in-out infinite;
+}
+.thinking-dots span:nth-child(2) {
+  animation-delay: 0.2s;
+}
+.thinking-dots span:nth-child(3) {
+  animation-delay: 0.4s;
+}
 .stream-caret {
   display: inline-block;
   width: 8px;

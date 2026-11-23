@@ -1344,6 +1344,27 @@ const StreamBubble = memo(function StreamBubble({
   )
 })
 
+// 回合开始 → 首个 token 之间的"正在思考"指示。发问后消息区一片空白会让人焦虑
+// （"到底在不在干活？"），这里给一个脉动点提示。显示条件 = StreamBubble 的补集：
+// busy 且还没有任何流式内容（stream 为空或 text/thinking 都空）。首个 partial 到达
+// stream 非空 → 本气泡消失、StreamBubble 接管；turn 结束 busy=false → 也消失。
+// 纯静态（无 props 变化），memo 恒 bail out，不随 partial 高频重渲。
+const ThinkingBubble = memo(function ThinkingBubble(): JSX.Element {
+  return (
+    <div className="msg assistant thinking-bubble">
+      <div className="avatar">◆</div>
+      <div className="content">
+        <div className="who">Claude</div>
+        <div className="thinking-dots" aria-label="正在思考">
+          <span />
+          <span />
+          <span />
+        </div>
+      </div>
+    </div>
+  )
+})
+
 export function ChatView({
   messages,
   status,
@@ -2038,6 +2059,8 @@ export function ChatView({
             roundChange={m.kind === 'result' ? roundChanges.get(m.id) : undefined}
           />
         ))}
+        {/* 回合开始 → 首个 token 之间的"正在思考"指示（busy 且尚无流式内容） */}
+        {busy && (!stream || (!stream.text && !stream.thinking)) && <ThinkingBubble />}
         {/* P2B①：流式气泡（memo 隔离 + useDeferredValue，见 StreamBubble 注释） */}
         {stream && (stream.text || stream.thinking) && (
           <StreamBubble stream={stream} onOpenFile={onOpenFile} />
