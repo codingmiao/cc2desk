@@ -1309,10 +1309,6 @@ export default function App(): JSX.Element {
     [pendingPerms]
   )
 
-  useEffect(() => {
-    bottomRef.current?.scrollIntoView({ behavior: 'smooth' })
-  }, [messages])
-
   return (
     <div className="app">
       <div className="titlebar">
@@ -1383,6 +1379,8 @@ export default function App(): JSX.Element {
               title={selection?.title ?? ''}
               cwd={selection?.cwd ?? ''}
               host={selection?.host ?? 'windows'}
+              wslUser={selection?.wslUser}
+              sessionId={selection?.sessionId ?? ''}
               pendingPerm={selection ? pendingPerms[selection.sessionId] : undefined}
               onPermRespond={onPermRespond}
               settings={selection?.sessionId ? settingsMap[selection.sessionId] ?? null : null}

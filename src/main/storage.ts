@@ -687,6 +687,63 @@ export async function readHistory(
   return msgs
 }
 
+// ↑ 输入历史：本工作区所有会话的用户输入（跨会话聚合，最近在前）。
+// 换个会话也能翻到之前问过的。按 jsonl mtime 只读最近 maxFiles 个；每文件复用
+// parseEvent 抽 kind:'user' 文本（本地命令包装已被过滤），总量截到 maxInputs，去重。
+export async function readUserInputs(
+  workspaceDir: string,
+  maxFiles = 8,
+  maxInputs = 200
+): Promise<string[]> {
+  let entries: { file: string; mtime: number }[]
+  try {
+    const names = await fs.readdir(workspaceDir)
+    entries = []
+    for (const f of names) {
+      if (!f.endsWith('.jsonl')) continue
+      try {
+        const st = await fs.stat(path.join(workspaceDir, f))
+        entries.push({ file: f, mtime: st.mtimeMs })
+      } catch {
+        continue
+      }
+    }
+  } catch {
+    return []
+  }
+  // mtime 正序（老→新）读，末尾 reverse 一次即"最近在前"
+  entries.sort((a, b) => a.mtime - b.mtime)
+  const out: string[] = []
+  const seen = new Set<string>()
+  for (const e of entries.slice(-maxFiles)) {
+    let text: string
+    try {
+      text = await fs.readFile(path.join(workspaceDir, e.file), 'utf8')
+    } catch {
+      continue
+    }
+    for (const line of text.split('\n')) {
+      if (out.length >= maxInputs) break
+      if (!line.trim()) continue
+      let ev: any
+      try {
+        ev = JSON.parse(line)
+      } catch {
+        continue
+      }
+      if (ev.type !== 'user') continue
+      for (const m of parseEvent(ev)) {
+        if (m.kind === 'user' && typeof m.text === 'string' && m.text.trim() && !seen.has(m.text)) {
+          seen.add(m.text)
+          out.push(m.text)
+        }
+      }
+    }
+  }
+  out.reverse()
+  return out
+}
+
 // 每轮指标（live 的 claude.ts 消息循环与这里的 readHistory 后处理共用）。
 // SDK 0.3.328 实测（2026-11-20 网关实测两轮）：result.usage 是**单轮值**（与
 // model_usage_since_last_result 一致），直接用，不做累计差值；

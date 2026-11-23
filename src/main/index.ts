@@ -6,6 +6,8 @@ import {
   listWorkspaces,
   listWorkspacesWsl,
   readHistory,
+  readUserInputs,
+  encodeCwd,
   projectsRoot,
   listCommands,
   renameSession,
@@ -198,6 +200,13 @@ function registerIpc(): void {
       return readHistory(sessionId, dir, tail)
     }
   )
+
+  // ↑ 输入历史：本工作区所有会话的用户输入（跨会话聚合，最近在前）。
+  // cwd 是原始路径，先编码成 claude 的 projects 目录名再定位。
+  ipcMain.handle('session:inputHistory', async (_e, cwd: string, host: string, wslUser?: string) => {
+    const dir = await sessionDir(encodeCwd(cwd), host, wslUser)
+    return readUserInputs(dir)
+  })
 
   // 新建 / resume 会话（带第一条消息，等 init 拿到真实 session_id）
   ipcMain.handle('session:start', async (_e, opts: StartSessionOpts, firstMessage: string) => {

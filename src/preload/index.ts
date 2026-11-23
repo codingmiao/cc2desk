@@ -9,6 +9,9 @@ contextBridge.exposeInMainWorld('cc2desk', {
   // tail = 只渲染最近 N 条（防大会话卡死）；不传 = 全量（输入历史等内部用途）。
   readHistory: (wsDir: string, sessionId: string, host: string, wslUser?: string, tail?: number) =>
     ipcRenderer.invoke('session:history', wsDir, sessionId, host, wslUser, tail),
+  // ↑ 输入历史：本工作区所有会话的用户输入（跨会话聚合，最近在前）。
+  inputHistory: (cwd: string, host: string, wslUser?: string) =>
+    ipcRenderer.invoke('session:inputHistory', cwd, host, wslUser),
   startSession: (opts: unknown, firstMessage: string) =>
     ipcRenderer.invoke('session:start', opts, firstMessage),
   startSessionIdle: (opts: unknown) => ipcRenderer.invoke('session:startIdle', opts),

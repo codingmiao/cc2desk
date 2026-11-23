@@ -47,6 +47,9 @@ interface Props {
   title: string
   cwd: string
   host: HostKind
+  // wsl 会话所属用户（定位 projects 根用，↑ 输入历史）；sessionId 用于切会话重置滚动贴底
+  wslUser?: string
+  sessionId: string
   // 权限卡片（内置模式）：当前会话挂起的权限请求；无 = 不显示。
   pendingPerm?: PermissionRequest
   // message：deny 时给 Claude 的拒绝理由（P2B④ 计划卡"继续讨论"用）。
@@ -1279,7 +1282,10 @@ export const Message = memo(function Message({
   }
   const isUser = m.kind === 'user'
   return (
-    <div className={`msg ${isUser ? 'user' : 'assistant'}`}>
+    <div
+      className={`msg ${isUser ? 'user' : 'assistant'}`}
+      title={m.timestamp ? new Date(m.timestamp).toLocaleString() : undefined}
+    >
       <div className="avatar">{isUser ? '你' : '◆'}</div>
       <div className="content">
         <div className="who">{isUser ? '你' : 'Claude'}</div>
@@ -1382,6 +1388,8 @@ export function ChatView({
   title,
   cwd,
   host,
+  wslUser,
+  sessionId,
   pendingPerm,
   onPermRespond,
   settings,
@@ -1397,6 +1405,23 @@ export function ChatView({
   onStopBackgroundTask
 }: Props): JSX.Element {
   const taRef = useRef<HTMLTextAreaElement>(null)
+  // 贴底跟随：用户上翻阅读历史时新消息/流式不打扰；只有停在底部附近（<80px）才自动跟。
+  const listRef = useRef<HTMLDivElement>(null)
+  const stickRef = useRef(true)
+  // 切会话 → 恢复贴底跟随（新会话历史由 readHistory 异步到位，到位时 stick=true 自动跳底）
+  useEffect(() => {
+    stickRef.current = true
+  }, [sessionId])
+  // 自动贴底：自己刚发的消息无条件跳底；其余（工具输出、流式 partial、思考指示）仅当
+  // 用户停在底部附近才跟随——上翻阅读历史时不被新消息拽走。流式期间用即时滚动
+  // （smooth 每 ~60ms 重启会抖），新消息用平滑。
+  useEffect(() => {
+    const own = messages.length > 0 && messages[messages.length - 1].kind === 'user'
+    if (own) stickRef.current = true
+    if (own || stickRef.current) {
+      bottomRef.current?.scrollIntoView({ behavior: stream ? 'auto' : 'smooth' })
+    }
+  }, [messages, stream, busy])
   // P2B②：最新一条 TodoWrite 的消息 id（该卡展开，历史折叠成一行）
   const latestTodoId = useMemo(() => {
     for (let i = messages.length - 1; i >= 0; i--) {
@@ -1640,8 +1665,10 @@ export function ChatView({
     }
   }, [cwd])
 
-  // 载入本会话历史输入（cwd 变时）：读 jsonl 的 user 消息，倒序（最近在前）。
+  // 载入本工作区历史输入（cwd 变时）：跨会话聚合的用户输入，最近在前。
   // 本次新发的消息在 onSend 里 push 到 history 头部，↑ 能翻到刚发过的。
+  // （旧实现误把原始 cwd 当 workspaceDir、sessionId 传空串 → 永远读不到文件，
+  //  ↑ 历史只剩本次运行发过的消息；改走 main 侧专用 IPC，按 encodeCwd 定位。）
   useEffect(() => {
     if (!cwd) {
       setHistory([])
@@ -1650,19 +1677,15 @@ export function ChatView({
     let cancelled = false
     const api = (window as any).cc2desk
     api
-      .readHistory(cwd, '', host)
-      .then((msgs: ChatMessage[]) => {
-        if (cancelled) return
-        const userMsgs = msgs
-          .filter((m) => m.kind === 'user' && typeof m.text === 'string' && m.text.trim())
-          .map((m) => m.text as string)
-        setHistory(userMsgs.reverse())
+      .inputHistory(cwd, host, wslUser)
+      .then((list: string[]) => {
+        if (!cancelled) setHistory(list)
       })
       .catch(() => {})
     return () => {
       cancelled = true
     }
-  }, [cwd, host])
+  }, [cwd, host, wslUser])
 
   const hit = detectTrigger(input, caret)
   const menuOpen = hit?.trigger === '/' && !dismissed && hasSelection && !readOnly
@@ -2027,6 +2050,11 @@ export function ChatView({
       <ReviewCtx.Provider value={reviewCtx}>
       <div
         className="messages"
+        ref={listRef}
+        onScroll={() => {
+          const el = listRef.current
+          if (el) stickRef.current = el.scrollHeight - el.scrollTop - el.clientHeight < 80
+        }}
         onContextMenu={(e) => {
           e.preventDefault()
           setMenu({ x: e.clientX, y: e.clientY })
