@@ -31,7 +31,7 @@ const timers = new Map<string, NodeJS.Timeout>()
 // 运行中标志（taskId → true），防同一任务并发触发
 const inFlight = new Set<string>()
 // 被显式取消的运行（taskId → true）。cancelRun / removeTask 关掉 query 时置位，
-// execute 的 catch 据此区分"用户取消"（cancelled）和"真出错"（error）——
+// execute 的 catch / finally 据此区分"用户取消"（cancelled）和"真出错"（error）——
 // 不能靠 running.has 判（真出错的 query 也还在 running 里，只有 removeTask 才删）。
 const cancelled = new Set<string>()
 
@@ -62,6 +62,14 @@ export function loadScheduler(): void {
     if (Array.isArray(j.runs)) store.runs = j.runs as ScheduledRun[]
   } catch {
     /* 文件不存在 / 损坏 → 空 */
+  }
+  // 上次退出/崩溃时正在跑的运行（status 停在 'running'、无 finishedAt）→ 补记 cancelled。
+  // 退出即杀 query（stopScheduler），finally 未必来得及跑，不补的话 UI 永远显示"运行中"。
+  for (const r of store.runs) {
+    if (r.status === 'running') {
+      r.status = 'cancelled'
+      r.finishedAt = r.finishedAt ?? Date.now()
+    }
   }
   // 重启后：enabled 任务按 nextRunAt 重排（nextRunAt 已过 → 立即补跑一次）
   for (const t of store.tasks) {
@@ -255,8 +263,22 @@ async function execute(t: ScheduledTask): Promise<void> {
   } finally {
     running.delete(t.id)
     inFlight.delete(t.id)
+    const wasCancelled = cancelled.has(t.id)
     cancelled.delete(t.id)
     run.finishedAt = Date.now()
+    // 迭代器干净结束却没收到 result（q.close() 取消 / 子进程异常退出）→ 补状态。
+    // 否则 run 永远停在 'running'：UI 的"取消"按钮卡死、运行历史永远显示"运行中"。
+    if (run.status === 'running') {
+      if (wasCancelled) {
+        run.status = 'cancelled'
+        t.lastStatus = 'cancelled'
+      } else {
+        run.status = 'error'
+        run.error = 'query 结束但未返回 result'
+        t.lastStatus = 'error'
+        t.lastError = run.error
+      }
+    }
     // 排下一次。任务在运行中被删（removeTask）→ 不再排（否则删了还继续烧钱）。
     t.nextRunAt = Date.now() + t.intervalMs
     if (t.enabled && store.tasks.some((x) => x.id === t.id)) scheduleNext(t)
