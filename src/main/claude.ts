@@ -672,7 +672,23 @@ function makeCanUseTool(s: LiveSession): CanUseTool {
     }
     s.emit({ type: 'permission', sessionId: s.id, request })
     const decision = await new Promise<PermissionResult>((resolve) => {
-      s.pendingPerms.set(o.toolUseID, resolve)
+      // settle：取出即删（identity 守卫），重复 settle（abort + 用户点卡）第二次 no-op。
+      const settle = (r: PermissionResult) => {
+        if (s.pendingPerms.get(o.toolUseID) === settle) s.pendingPerms.delete(o.toolUseID)
+        resolve(r)
+      }
+      s.pendingPerms.set(o.toolUseID, settle)
+      // CLI 自行取消该权限请求（control_cancel_request → o.signal abort，如回合被别处中断）
+      // → 兜底 deny + 收起卡片，防 promise 悬挂、卡片永远挂着。
+      // 与 stopSession 的显式 deny 不冲突：先 settle 的生效，后到的 no-op。
+      const onAbort = () => {
+        settle({ behavior: 'deny', message: '权限请求已被取消' })
+        s.emit({ type: 'permission-resolved', sessionId: s.id, toolUseID: o.toolUseID })
+      }
+      if (o.signal) {
+        if (o.signal.aborted) onAbort()
+        else o.signal.addEventListener('abort', onAbort, { once: true })
+      }
     })
     // 解开后：状态由后续 PreToolUse（assistant tool_use）拉回 running
     return decision

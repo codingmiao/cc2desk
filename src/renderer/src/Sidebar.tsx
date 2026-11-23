@@ -479,6 +479,7 @@ export function Sidebar({
                     return (
                       <div
                         key={s.sessionId}
+                        data-sid={s.sessionId}
                         className={`sess ${open ? 'active' : ''} ${s.live ? 'live' : ''} ${multi ? 'multi' : ''}`}
                         onClick={(e) => onSessionClick(e, ws, s)}
                         onContextMenu={(e) => {
