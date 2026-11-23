@@ -44,11 +44,18 @@ export function SideChat({
   const [input, setInput] = useState('')
   const bottomRef = useRef<HTMLDivElement>(null)
   const taRef = useRef<HTMLTextAreaElement>(null)
-
-  // 新消息到底；打开时聚焦输入框
+  const bodyRef = useRef<HTMLDivElement>(null)
+  // 贴底跟随（与主视图 ChatView 同构）：上翻阅读历史时不被新消息/流式拽回底部，
+  // 只有停在底部附近（<80px）才自动跟；自己刚发的消息无条件跳底。
+  const stickRef = useRef(true)
   useEffect(() => {
-    bottomRef.current?.scrollIntoView({ behavior: 'smooth' })
-  }, [messages])
+    const own = messages.length > 0 && messages[messages.length - 1].kind === 'user'
+    if (own) stickRef.current = true
+    if (own || stickRef.current) {
+      // 流式期间用即时滚动（smooth 每 ~60ms 重启会抖），新消息用平滑
+      bottomRef.current?.scrollIntoView({ behavior: stream ? 'auto' : 'smooth' })
+    }
+  }, [messages, stream, busy])
   useEffect(() => {
     taRef.current?.focus()
   }, [])
@@ -85,7 +92,14 @@ export function SideChat({
         </div>
       )}
       {pendingPerm && <PermCard pendingPerm={pendingPerm} onPermRespond={onPermRespond} />}
-      <div className="side-drawer-body">
+      <div
+        className="side-drawer-body"
+        ref={bodyRef}
+        onScroll={() => {
+          const el = bodyRef.current
+          if (el) stickRef.current = el.scrollHeight - el.scrollTop - el.clientHeight < 80
+        }}
+      >
         {merged.length === 0 && (
           <div className="side-hint">
             {mode === 'fork'

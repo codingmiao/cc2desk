@@ -46,13 +46,9 @@ export function FileTree({ cwd, onOpenFile, reveal }: Props): JSX.Element {
 
   // 初始加载根（cwd 变时重置）
   useEffect(() => {
-    let cancelled = false
     setChildren({})
     setExpanded(new Set())
     loadDir('')
-    return () => {
-      cancelled = true
-    }
   }, [loadDir])
 
   // reveal：把该目录的各级祖先都展开 + 加载（让树"跳"到点进来的目录）。

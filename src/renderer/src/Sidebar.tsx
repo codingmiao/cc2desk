@@ -328,12 +328,12 @@ export function Sidebar({
     setMultiSel(n)
   }, [flatSessions])
 
-  // Ctrl/⌘+A 全选（焦点在搜索框时不抢，避免打断输入）
+  // Ctrl/⌘+A 全选（焦点在输入框/可编辑区时不抢，避免打断输入——与 App.tsx 的守卫对齐）
   useEffect(() => {
     const onKey = (e: KeyboardEvent) => {
       if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === 'a') {
         const t = e.target as HTMLElement | null
-        if (t && (t.tagName === 'INPUT' || t.tagName === 'TEXTAREA')) return
+        if (t && (t.tagName === 'INPUT' || t.tagName === 'TEXTAREA' || t.isContentEditable)) return
         e.preventDefault()
         selectAll()
       }
