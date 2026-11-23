@@ -89,3 +89,12 @@ _local/
 
 # 早期验证代码与截图（含敏感信息，不入库）
 phase0/
+
+# 临时调试脚本与 E2E 工作目录（含截图/采样数据/可能带敏感配置，不入库）
+_pw/
+.cc2desk-paste/
+_crud-demo/
+_*.mjs
+ink-repro.mjs
+ink-ghost-char-issue.md
+*.log.in
