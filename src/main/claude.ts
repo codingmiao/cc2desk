@@ -349,7 +349,9 @@ function projectContextUsage(r: any): ContextUsage {
           id: typeof c.id === 'string' ? c.id : undefined,
           name: String(c.name ?? ''),
           tokens: num(c.tokens),
-          color: String(c.color ?? '#888888'),
+          // CLI 的 color 是语义 token 名（promptBorder/inactive…）不是 hex → 原样透传，
+          // renderer 只认 hex、其余按 id 配自己的色板
+          color: typeof c.color === 'string' && c.color ? c.color : undefined,
           kind: String(c.kind ?? 'used')
         }))
       : [],

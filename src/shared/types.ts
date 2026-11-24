@@ -206,8 +206,10 @@ export interface ContextUsage {
   percentage: number
   autoCompactThreshold: number | null
   overLimitTokens: number | null // >0 = 已超窗，橙色警示
-  // 分类环（id 稳定，renderer 用 id 映射中文标签，未知 id 原样显示 name）
-  categories: { id?: string; name: string; tokens: number; color: string; kind: string }[]
+  // 分类环（id 稳定，renderer 用 id 映射中文标签，未知 id 原样显示 name）。
+  // color：CLI 发的是语义 token 名（promptBorder / inactive / purple_FOR_SUBAGENTS_ONLY…），
+  // 不是 hex，浏览器画不出 → renderer 只认合法 hex，其余按 id 配自己的色板。
+  categories: { id?: string; name: string; tokens: number; color?: string; kind: string }[]
   // 下钻明细（main 原样透传，空数组/缺省 → UI 隐藏该节）
   systemPromptSections?: { name: string; tokens: number }[]
   systemTools?: { name: string; tokens: number }[]

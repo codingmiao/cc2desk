@@ -128,6 +128,34 @@ const CTX_LABELS: Record<string, string> = {
   free_space: '剩余空间'
 }
 
+// 分类环配色：CLI 的 color 是语义 token 名（promptBorder / inactive…）不是 hex，
+// 浏览器画不出 → 按 id 自配色板。未知 id 用 name 哈希取稳定色。
+const CTX_COLORS: Record<string, string> = {
+  system_prompt: '#4a8fd4',
+  system_tools: '#8ab4f8',
+  mcp_tools: '#b48ead',
+  mcp_instructions: '#9a7fd4',
+  mcp_tools_deferred: '#6b5b8a',
+  system_tools_deferred: '#5a6b8a',
+  custom_agents: '#d48ab4',
+  memory_files: '#c4a35a',
+  skills: '#5a9e6d',
+  messages: '#d4a94a',
+  autocompact_buffer: '#7a8a9a',
+  compact_buffer: '#6a7a8a',
+  free_space: '#3d4d5d'
+}
+const CTX_COLOR_FALLBACK = ['#7a8a9a', '#8a7a9a', '#9a8a7a', '#7a9a8a']
+function ctxColor(c: { id?: string; name: string; color?: string }): string {
+  // CLI 的 color 是语义 token 名（promptBorder / inactive / purple_FOR_SUBAGENTS_ONLY…），
+  // 不是 hex——浏览器不认，直接用会画不出。只认合法 hex，其余一律按 id 配我们自己的色板。
+  if (c.color && /^#[0-9a-f]{3,8}$/i.test(c.color)) return c.color
+  if (c.id && CTX_COLORS[c.id]) return CTX_COLORS[c.id]
+  let h = 0
+  for (const ch of c.id ?? c.name) h = (h * 31 + ch.charCodeAt(0)) >>> 0
+  return CTX_COLOR_FALLBACK[h % CTX_COLOR_FALLBACK.length]
+}
+
 // 每轮指标角标（替换原 $cost）
 function MetricsLine({ m }: { m: TurnMetrics }): JSX.Element {
   const parts: string[] = [fmtMs(m.durationMs), `↑${fmtTokens(m.inTokens)} ↓${fmtTokens(m.outTokens)}`]
@@ -988,7 +1016,7 @@ function ContextUsagePopup({ usage, onClose }: { usage: ContextUsage | null; onC
   let acc = 0
   const segs = ringCats.map((c) => {
     const frac = Math.min(1, c.tokens / Math.max(1, usage.maxTokens))
-    const seg = { c, dash: `${frac * C} ${C - frac * C}`, offset: -acc * C }
+    const seg = { c, color: ctxColor(c), dash: `${frac * C} ${C - frac * C}`, offset: -acc * C }
     acc += frac
     return seg
   })
@@ -1054,7 +1082,7 @@ function ContextUsagePopup({ usage, onClose }: { usage: ContextUsage | null; onC
                   cy="55"
                   r={r}
                   fill="none"
-                  stroke={s.c.color}
+                  stroke={s.color}
                   strokeWidth="12"
                   strokeDasharray={s.dash}
                   strokeDashoffset={s.offset}
@@ -1104,7 +1132,7 @@ function ContextUsagePopup({ usage, onClose }: { usage: ContextUsage | null; onC
                   className={`ctx-row-main${drill.length ? ' clickable' : ''}`}
                   onClick={() => drill.length && toggle(key)}
                 >
-                  <span className="ctx-dot" style={{ background: c.color }} />
+                  <span className="ctx-dot" style={{ background: ctxColor(c) }} />
                   <span className="ctx-name">
                     {label}
                     {deferred && '（窗口外）'}
