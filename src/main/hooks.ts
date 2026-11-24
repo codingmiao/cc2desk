@@ -24,7 +24,12 @@ import crypto from 'crypto'
 import { execFile } from 'child_process'
 import { promisify } from 'util'
 import { wslDistro, wslHome, toLinuxPath } from './wsl'
-import type { HostKind, LiveEvent, TaskState } from '../shared/types'
+import { TaskStateTracker } from './pure/task-state'
+import { normalizeSettingsPathValue, extractSettingsArg } from './pure/settings-args'
+import type { HostKind, LiveEvent } from '../shared/types'
+
+// settings 参数清洗已抽到 pure/settings-args.ts（远端 daemon 共享），这里 re-export 保兼容。
+export { normalizeSettingsPathValue, extractSettingsArg }
 
 const execFileAsync = promisify(execFile)
 
@@ -41,20 +46,9 @@ let ourWinSettings = ''
 let ourWslSettings = ''
 let initPromise: Promise<void> | null = null
 
-// 状态机：sessionId → 当前态
-const state = new Map<string, TaskState>()
-// 乱序守卫：sessionId → 最近已应用事件的时间戳（ms）。钩子经 HTTP/文件可能乱序或延迟
-// 到达（如某轮的 UserPromptSubmit 在上一轮 Stop 之后才到），按"最后写入者胜"会把
-// 已结束/空闲的会话又翻回 running。这里按 sessionId 记录已应用事件的最大 ts，丢弃更旧的。
-const lastEventTs = new Map<string, number>()
-// 回合已结束标记：sessionId → 自上一个 UserPromptSubmit 以来是否已见 Stop。
-// 用途：回合末尾的 PreToolUse 脚本若 node 冷启动慢，其 ts（脚本执行时刻 Date.now()）
-// 可能比随后的 Stop 更新，乱序到 Stop 之后才到 → 把已 completed 的会话又翻回 running
-// （绿圆卡闪）。ts 守卫只挡"更旧"的事件，挡不住这种"ts 更新但实为陈旧"的 PreToolUse。
-// 这里改用事件序判定：Stop 之后、下一个 UserPromptSubmit 之前的 PreToolUse 一律视为
-// 陈旧、忽略。新回合的 UserPromptSubmit 会清掉该标记（见 applyEvent / markIdle）。
-const settled = new Map<string, boolean>()
-let foregroundId: string | null = null
+// 状态机：转移表抽到 pure/task-state.ts（与远端 daemon 共享同源），这里只保留
+// 推送（session:event）与系统通知这两个 Electron 侧副作用。
+const tracker = new TaskStateTracker()
 
 // 兜底日志轮询游标：win/wsl 各记"已读到哪"。init 时把现有大小设为基线，
 // 只处理本次运行新增的行（避免重放上次运行残留的旧事件）。
@@ -250,43 +244,6 @@ async function readUserSettings(userSettingsPath: string): Promise<string | null
   }
 }
 
-// 用户常把整个 flag 粘进"settings 路径"输入框（"--settings /root/x.json"，有时还带引号），
-// 直接当路径读必失败 → 静默回落、用户设置被丢。这里剥掉前缀和成对外引号，只留路径。
-export function normalizeSettingsPathValue(v: string): string {
-  const t = v.trim()
-  const m = t.match(/^--settings[=\s]+(.+)$/)
-  return (m ? m[1] : t).trim().replace(/^["'](.*)["']$/, '$1')
-}
-
-// 从"额外参数"里抽出 --settings <path>。用户习惯把 --settings 放额外参数里（和老版
-// cc2desk 一样），而我们会自动追加自己的 --settings（钩子文件）——两个 --settings 会
-// 重复/相互覆盖（实测后者生效、用户的被丢）。抽出来交给 resolveSettingsPath 统一合并，
-// 最终只保留一个 --settings。
-export function extractSettingsArg(
-  extraArgs?: string[]
-): { rest: string[]; settingsPath?: string } {
-  const rest: string[] = []
-  let settingsPath: string | undefined
-  const src = extraArgs ?? []
-  for (let i = 0; i < src.length; i++) {
-    const a = src[i]
-    // 值本身是 flag（"--settings --settings /x"）说明当前这个是悬空的，丢掉让下一轮处理
-    if (a === '--settings' && i + 1 < src.length && !src[i + 1].startsWith('--')) {
-      settingsPath = normalizeSettingsPathValue(src[i + 1])
-      i++
-    } else if (a.startsWith('--settings=')) {
-      const v = normalizeSettingsPathValue(a.slice('--settings='.length))
-      if (v) settingsPath = v
-    } else if (a === '--settings') {
-      // 悬空的 --settings（末尾没跟值）：丢掉。留着会和后面自动追加的 --settings
-      // 连成 "--settings --settings <ours>"，claude 把第二个 flag 当路径用。
-    } else {
-      rest.push(a)
-    }
-  }
-  return { rest, settingsPath }
-}
-
 // "settings 路径"字段和"额外参数"里的 --settings 同时存在时，字段优先、额外参数里的被忽略。
 // 静默忽略用户输入不好——弹提示让用户知道有一处没生效。
 const conflictWarned = new Set<string>()
@@ -377,90 +334,28 @@ function handleRequest(req: http.IncomingMessage, res: http.ServerResponse): voi
   res.end()
 }
 
-// 状态机核心：按事件 + 前后台判定下一态，变化才推送。
-// ts = 事件发生时间戳（钩子脚本 Date.now()）。乱序守卫：比该会话已应用事件更旧的丢弃，
-// 防止"延迟到达的 UserPromptSubmit 把已 Stop 的会话又翻回 running"这类偶发错乱。
-// 无 ts（老脚本/异常）时不守卫，保持原行为。
+// 状态机核心：转移/守卫逻辑全在 pure/task-state.ts 的 tracker 里，这里只做副作用
+// （推送 session:event + 系统通知）。ts 乱序守卫语义见 tracker 注释。
 function applyEvent(sessionId: string, event: string, ts?: number, notificationType?: string): void {
-  if (!sessionId) return
-  if (typeof ts === 'number' && Number.isFinite(ts)) {
-    const last = lastEventTs.get(sessionId)
-    if (last !== undefined && ts < last) {
-      console.log(`[cc2desk:hook] DROP ${sessionId} ${event} ts=${ts} (last=${last})`)
-      return // 更旧的事件，丢弃
-    }
-    lastEventTs.set(sessionId, ts)
-  }
-  const isFg = sessionId === foregroundId
-  let next: TaskState | null = null
-  let notifyKind: 'completed' | 'needs-confirm' | null = null
-  if (event === 'UserPromptSubmit') {
-    // 新一轮 prompt 开始 → 回合未结束，清掉 settled（此后 PreToolUse 正常生效）。
-    settled.delete(sessionId)
-    next = 'running'
-  } else if (event === 'PreToolUse') {
-    // PreToolUse：工具开始执行 = 回合在推进。批准权限后回合恢复但不再触发
-    // UserPromptSubmit，靠它把状态从 idle/needs-confirm 拉回 running（绿圆恢复闪）。
-    // 但回合已 Stop（settled）后迟到的 PreToolUse 是陈旧的（见 settled 注释）→ 忽略，
-    // 否则会把已 completed 的会话又翻回 running（绿圆卡闪）。
-    if (settled.get(sessionId)) {
-      console.log(`[cc2desk:hook] DROP ${sessionId} PreToolUse ts=${ts} (settled)`)
-      return
-    }
-    next = 'running'
-  } else if (event === 'Stop') {
-    // 回合结束 → 置 settled：此后迟到的 PreToolUse（同回合末尾、ts 更新但陈旧）被忽略。
-    // 下一个 UserPromptSubmit 会清掉它。
-    settled.set(sessionId, true)
-    if (isFg) next = 'idle'
-    else {
-      next = 'completed'
-      notifyKind = 'completed'
-    }
-  } else if (event === 'Notification') {
-    // 只有"真需要确认"的通知才变蓝：permission_prompt（权限）/ elicitation（等回答）。
-    // idle_prompt（"Claude is waiting for your input"，空闲等输入）【不算】——否则任务
-    // 跑完（橙 completed）等一会儿空闲通知一来，会被翻成蓝，用户觉得"没要确认也变蓝"。
-    // 黑名单只挡 idle_prompt；未知/缺失的 notification_type 默认当确认（宁可蓝，别漏）。
-    const isIdle = notificationType === 'idle_prompt'
-    if (!isIdle) {
-      next = 'needs-confirm'
-      notifyKind = 'needs-confirm'
-    }
-  }
-  if (next === null) return
-  console.log(`[cc2desk:hook] ${sessionId} ${event} ts=${ts} isFg=${isFg} ntype=${notificationType ?? ''} ${state.get(sessionId) ?? '∅'}→${next}`)
-  if (state.get(sessionId) === next) return // 无变化，不重复推/通知
-  state.set(sessionId, next)
-  sendEvent({ type: 'state', sessionId, state: next })
-  if (notifyKind) notify(sessionId, notifyKind)
+  const r = tracker.apply(sessionId, event, ts, notificationType)
+  if (!r || !r.changed) return
+  sendEvent({ type: 'state', sessionId, state: r.next })
+  if (r.notifyKind) notify(sessionId, r.notifyKind)
 }
 
 // 显式置 idle：用户中止（Ctrl+C / 停止按钮）时调。中止不一定触发 Stop 钩子，
 // 状态机会卡在 running（绿圆闪）；这里直接清成 idle（绿圆不闪）。
-// 同时把 lastEventTs 顶到 now，让中止后迟到的旧钩子事件（如上一轮的 Stop）被乱序守卫丢弃，
-// 避免把"已中止"又翻成 completed。
 export function markIdle(sessionId: string): void {
-  if (!sessionId) return
-  lastEventTs.set(sessionId, Date.now())
-  // 中止后用户会发新 prompt：清掉 settled，否则新回合的 PreToolUse 会被误判为陈旧而忽略。
-  settled.delete(sessionId)
-  if (state.get(sessionId) === 'idle') return
-  console.log(`[cc2desk:hook] markIdle ${sessionId} ${state.get(sessionId) ?? '∅'}→idle`)
-  state.set(sessionId, 'idle')
-  sendEvent({ type: 'state', sessionId, state: 'idle' })
+  if (tracker.markIdle(sessionId)) {
+    sendEvent({ type: 'state', sessionId, state: 'idle' })
+  }
 }
 
 // 前台切换：renderer 选中会话变化时调。切到某会话 → 清它的"未读"（completed/needs-confirm → idle）。
 // running 的会话保持 running（它还在跑）。
 export function setForeground(sessionId: string | null): void {
-  foregroundId = sessionId
-  if (sessionId) {
-    const cur = state.get(sessionId)
-    if (cur === 'completed' || cur === 'needs-confirm') {
-      state.set(sessionId, 'idle')
-      sendEvent({ type: 'state', sessionId, state: 'idle' })
-    }
+  for (const id of tracker.setForeground(sessionId)) {
+    sendEvent({ type: 'state', sessionId: id, state: 'idle' })
   }
 }
 
@@ -474,11 +369,7 @@ export function applyStreamEvent(sessionId: string, event: string, notificationT
 // 退出警告用（G 组）：当前处于 running / needs-confirm 的会话 id 集合（两模式共用状态机）。
 // 只读查询，不改状态机逻辑。调用方再与 live 集合求交，滤掉已关闭会话的陈旧状态。
 export function runningSessionIds(): Set<string> {
-  const out = new Set<string>()
-  for (const [id, st] of state) {
-    if (st === 'running' || st === 'needs-confirm') out.add(id)
-  }
-  return out
+  return tracker.runningIds()
 }
 
 // 弹 Windows 系统通知（仅后台会话，前台不弹）。

@@ -1,0 +1,896 @@
+// cc2desk-serve：远端 daemon（DESIGN-REMOTE.md §3）。
+//
+// 在远端主机（WSL / SSH 服务器）跑的常驻 Node 进程，内嵌 @anthropic-ai/claude-agent-sdk
+// 的 query()，把"内置模式会话引擎"整体搬到远端。与 cc2desk 主进程通过 NDJSON 帧通信：
+//   stdin  逐行收请求 { id, op, args }
+//   stdout 逐行写响应 { id, ok, result?|error? } 与推送 { push:true, ev }
+//   stderr 原样输出（排障用；共享纯代码里的 console.log 也被重定向到这里，
+//          防止任何杂散输出污染 stdout 协议流——这是 stdio 载体的命门）
+//
+// 生命周期 = 连接生命周期：stdin EOF / 断开 → 杀全部会话（kill 语义）→ 退出。
+// 第一条请求必须是 hello（协议版本握手）；不匹配 → 回错误并退出。
+//
+// 会话引擎从 src/main/claude.ts 移植（§3.2），行为逐字对齐：
+//   runMessageLoop（init 回填 / priming 吞消息 / stream_event 组装 / 子代理增量 /
+//   result 指标 / 状态机驱动点）、makeCanUseTool、buildSdkOptions(+env 中继)、
+//   stopSession 的"先 deny 再 interrupt"（顺序靠 setTimeout，实测必须）、killSession 四步。
+// 纯逻辑（parse/stream/task-state/settings-args/projects/permRules）与主进程 import
+// 同一份源码，esbuild 内联进 bundle —— 两端行为永不漂移（§9 风险表）。
+//
+// 状态机：daemon 只发 {type:'state'} push（不发系统通知——远端弹不了 Windows 通知）；
+// 本地主进程收到远端 state push 后用既有逻辑补通知。daemon 里任何 completed /
+// needs-confirm 都意味着"后台跑完"（前台由 setForeground 先清成 idle）。
+import { promises as fs } from 'fs'
+import path from 'path'
+import {
+  NdjsonReader,
+  REMOTE_PROTOCOL_VERSION,
+  encodeFrame,
+  type RemoteFrame,
+  type RemoteRequest
+} from '../shared/remote-protocol'
+import { parseEvent, computeTurnMetrics } from '../main/pure/parse'
+import { InputPump, StreamAssembler } from '../main/pure/stream'
+import { TaskStateTracker } from '../main/pure/task-state'
+import { extractSettingsArg } from '../main/pure/settings-args'
+import { readHistory, readUserInputs, listCommands, listWorkspacesIn, projectsRoot } from '../main/pure/projects'
+import { persistSuggestions } from '../main/permRules'
+import type {
+  BgTask,
+  ContextUsage,
+  HostKind,
+  LiveEvent,
+  PermissionRequest,
+  PermissionRespond,
+  SessionSettings,
+  SessionStatus,
+  StartSessionOpts
+} from '../shared/types'
+import type {
+  Query,
+  Options,
+  PermissionResult,
+  PermissionUpdate,
+  CanUseTool,
+  ModelInfo,
+  SlashCommand
+} from '@anthropic-ai/claude-agent-sdk'
+
+// esbuild define 注入（scripts/build-daemon.mjs 读 package.json 版本）
+declare const __DAEMON_VERSION__: string
+
+// ---- stdout 是协议通道：所有 console.log（含共享纯代码里的）重定向到 stderr ----
+const rawLog = console.log.bind(console)
+console.log = (...a: unknown[]) => console.error('[daemon]', ...a)
+
+// ---- SDK 动态加载（ESM-only，bundle external，运行时解析）----
+// 解析路径：Node ESM 从 bundle 文件位置向上找 node_modules —— 远端装在
+// ~/.cc2desk/node_modules；本地测试时 bundle 在 resources/daemon/ 下，向上即项目根
+// node_modules。整个进程只 import 一次。
+let sdk: typeof import('@anthropic-ai/claude-agent-sdk') | null = null
+async function loadSdk(): Promise<typeof import('@anthropic-ai/claude-agent-sdk')> {
+  if (!sdk) sdk = await import('@anthropic-ai/claude-agent-sdk')
+  return sdk
+}
+
+// ---- 帧写出（stdout 逐行 NDJSON；同步写，天然保序）----
+function writeFrame(f: RemoteFrame): void {
+  process.stdout.write(encodeFrame(f))
+}
+function push(ev: LiveEvent): void {
+  writeFrame({ push: true, ev })
+}
+function respond(id: number, result: unknown): void {
+  writeFrame({ id, ok: true, result })
+}
+function respondErr(id: number, error: unknown): void {
+  writeFrame({ id, ok: false, error: error instanceof Error ? error.message : String(error) })
+}
+
+// ---- 状态机（四态；与 hooks.ts 同一份转移表，通知副作用留在本地端）----
+const tracker = new TaskStateTracker()
+function applyStreamEvent(sessionId: string, event: string, notificationType?: string): void {
+  const r = tracker.apply(sessionId, event, Date.now(), notificationType)
+  if (!r || !r.changed) return
+  push({ type: 'state', sessionId, state: r.next })
+}
+
+// ---- 会话句柄（LiveSession 的 daemon 版：emit → push 写 stdout）----
+interface RemoteSess {
+  id: string // sessionId（init 回填后有效；startSessionIdle 用已知 resumeId 预注册）
+  status: SessionStatus
+  q?: Query
+  pump: InputPump
+  pendingPerms: Map<string, (r: PermissionResult) => void> // toolUseID → resolver
+  supportedModels?: ModelInfo[]
+  supportedCommands?: SlashCommand[]
+  settings?: { model: string; permissionMode: string; effort: string | null }
+  prevApiMs?: number
+  retriesSinceResult: number
+  priming?: boolean
+  primingTimer?: ReturnType<typeof setTimeout>
+  stream?: StreamAssembler
+  agentToolUseIds?: Set<string>
+}
+
+const sessions = new Map<string, RemoteSess>()
+const pendingSessions = new Set<RemoteSess>()
+
+function liveSessionIds(): Set<string> {
+  return new Set(sessions.keys())
+}
+function isLive(sessionId: string): boolean {
+  return sessions.has(sessionId)
+}
+
+function setStatus(s: RemoteSess, status: SessionStatus): void {
+  s.status = status
+  push({ type: 'status', sessionId: s.id, status })
+}
+
+// permRespond 用：取出并删除某条权限请求的 resolver（取出即删 → 重复提交幂等）。
+function pendingResolver(sessionId: string, toolUseID: string): ((r: PermissionResult) => void) | null {
+  const s = sessions.get(sessionId)
+  if (!s) return null
+  const resolve = s.pendingPerms.get(toolUseID)
+  if (!resolve) return null
+  s.pendingPerms.delete(toolUseID)
+  return resolve
+}
+
+// ---- 状态栏数据链（投影 + 懒加载 + 切换 API，与 claude.ts 同构）----
+
+function projectModels(list: ModelInfo[] | undefined): SessionSettings['supportedModels'] {
+  return list?.map((m) => ({
+    value: m.value,
+    displayName: m.displayName,
+    supportedEffortLevels: m.supportedEffortLevels ? [...m.supportedEffortLevels] : undefined
+  }))
+}
+
+function projectCommands(list: SlashCommand[] | undefined): SessionSettings['supportedCommands'] {
+  return list?.map((c) => ({
+    name: c.name,
+    description: c.description,
+    argumentHint: c.argumentHint || undefined,
+    aliases: c.aliases && c.aliases.length ? [...c.aliases] : undefined,
+    builtin: c.builtin
+  }))
+}
+
+function emitSettings(s: RemoteSess): void {
+  if (!s.settings) return
+  push({
+    type: 'settings',
+    sessionId: s.id,
+    settings: {
+      ...s.settings,
+      supportedModels: projectModels(s.supportedModels),
+      supportedCommands: projectCommands(s.supportedCommands)
+    }
+  })
+}
+
+async function fetchSupportedModels(s: RemoteSess): Promise<void> {
+  if (s.supportedModels || !s.q) return
+  try {
+    s.supportedModels = await s.q.supportedModels()
+    emitSettings(s)
+  } catch {
+    /* 网关不支持/超时：状态栏先显示 init 的 model */
+  }
+}
+
+async function fetchSupportedCommands(s: RemoteSess): Promise<void> {
+  if (s.supportedCommands || !s.q) return
+  try {
+    s.supportedCommands = await s.q.supportedCommands()
+    emitSettings(s)
+  } catch {
+    /* 网关不支持/超时：斜杠菜单回退内置列表 */
+  }
+}
+
+async function getSessionSettings(sessionId: string): Promise<SessionSettings | null> {
+  const s = sessions.get(sessionId)
+  if (!s || !s.settings) return null
+  if (!s.supportedModels) await fetchSupportedModels(s)
+  if (!s.supportedCommands) await fetchSupportedCommands(s)
+  return {
+    ...s.settings,
+    supportedModels: projectModels(s.supportedModels),
+    supportedCommands: projectCommands(s.supportedCommands)
+  }
+}
+
+async function setSessionModel(sessionId: string, model: string): Promise<void> {
+  const s = sessions.get(sessionId)
+  if (!s?.q || !s.settings) throw new Error('会话不在线')
+  await s.q.setModel(model)
+  s.settings.model = model
+  emitSettings(s)
+}
+
+async function setSessionPermissionMode(sessionId: string, mode: string): Promise<void> {
+  const s = sessions.get(sessionId)
+  if (!s?.q || !s.settings) throw new Error('会话不在线')
+  await s.q.setPermissionMode(mode as Parameters<Query['setPermissionMode']>[0])
+  s.settings.permissionMode = mode
+  emitSettings(s)
+}
+
+const EFFORT_LEVELS = ['low', 'medium', 'high', 'xhigh', 'max'] as const
+
+async function setSessionEffort(sessionId: string, effort: string | null): Promise<void> {
+  const s = sessions.get(sessionId)
+  if (!s?.q || !s.settings) throw new Error('会话不在线')
+  if (effort !== null && !(EFFORT_LEVELS as readonly string[]).includes(effort)) {
+    throw new Error(`非法思考强度：${effort}`)
+  }
+  await s.q.applyFlagSettings({ effortLevel: effort as (typeof EFFORT_LEVELS)[number] | null })
+  s.settings.effort = effort
+  emitSettings(s)
+}
+
+async function stopBackgroundTask(sessionId: string, taskId: string): Promise<void> {
+  const s = sessions.get(sessionId)
+  if (!s?.q) throw new Error('会话不在线')
+  await s.q.stopTask(taskId)
+}
+
+// getContextUsage full detail 的渲染投影（与 claude.ts 同构）
+function projectContextUsage(r: any): ContextUsage {
+  const num = (v: unknown): number => (typeof v === 'number' ? v : 0)
+  const arr = <T>(v: unknown, f: (x: any) => T): T[] | undefined =>
+    Array.isArray(v) && v.length ? v.map(f) : undefined
+  return {
+    totalTokens: num(r.totalTokens),
+    maxTokens: num(r.maxTokens),
+    percentage: num(r.percentage),
+    autoCompactThreshold: typeof r.autoCompactThreshold === 'number' ? r.autoCompactThreshold : null,
+    overLimitTokens: num(r?.over_limit?.tokens_over) || null,
+    categories: Array.isArray(r.categories)
+      ? r.categories.map((c: any) => ({
+          id: typeof c.id === 'string' ? c.id : undefined,
+          name: String(c.name ?? ''),
+          tokens: num(c.tokens),
+          color: typeof c.color === 'string' && c.color ? c.color : undefined,
+          kind: String(c.kind ?? 'used')
+        }))
+      : [],
+    systemPromptSections: arr(r.systemPromptSections, (x) => ({ name: String(x.name ?? ''), tokens: num(x.tokens) })),
+    systemTools: arr(r.systemTools, (x) => ({ name: String(x.name ?? ''), tokens: num(x.tokens) })),
+    mcpTools: arr(r.mcpTools, (x) => ({
+      name: String(x.name ?? ''),
+      serverName: String(x.serverName ?? ''),
+      tokens: num(x.tokens)
+    })),
+    mcpInstructions: arr(r.mcpInstructions, (x) => ({ serverName: String(x.serverName ?? ''), tokens: num(x.tokens) })),
+    memoryFiles: arr(r.memoryFiles, (x) => ({ path: String(x.path ?? ''), type: String(x.type ?? ''), tokens: num(x.tokens) })),
+    skills: arr(r.skills, (x) => ({ name: String(x.name ?? ''), tokens: num(x.tokens) })),
+    agents: arr(r.agents, (x) => ({ agentType: String(x.agentType ?? ''), tokens: num(x.tokens) })),
+    messageBreakdown:
+      r.messageBreakdown && typeof r.messageBreakdown === 'object'
+        ? {
+            toolCallTokens: num(r.messageBreakdown.toolCallTokens),
+            toolResultTokens: num(r.messageBreakdown.toolResultTokens),
+            attachmentTokens: num(r.messageBreakdown.attachmentTokens),
+            assistantMessageTokens: num(r.messageBreakdown.assistantMessageTokens),
+            userMessageTokens: num(r.messageBreakdown.userMessageTokens),
+            toolCallsByType: Array.isArray(r.messageBreakdown.toolCallsByType)
+              ? r.messageBreakdown.toolCallsByType.map((x: any) => ({
+                  name: String(x.name ?? ''),
+                  callTokens: num(x.callTokens),
+                  resultTokens: num(x.resultTokens)
+                }))
+              : [],
+            attachmentsByType: Array.isArray(r.messageBreakdown.attachmentsByType)
+              ? r.messageBreakdown.attachmentsByType.map((x: any) => ({
+                  name: String(x.name ?? ''),
+                  tokens: num(x.tokens)
+                }))
+              : []
+          }
+        : undefined
+  }
+}
+
+async function getContextUsage(sessionId: string): Promise<ContextUsage | null> {
+  const s = sessions.get(sessionId)
+  if (!s?.q) return null
+  try {
+    return projectContextUsage(await s.q.getContextUsage({ detail: 'full' }))
+  } catch {
+    try {
+      return projectContextUsage(await s.q.getContextUsage({ detail: 'summary' }))
+    } catch {
+      return null
+    }
+  }
+}
+
+// ---- opts → SDK Options（claude.ts 同构 + env 中继）----
+// env 中继（§2.4）：远端 shell 没有网关变量，client 把本地 ANTHROPIC_* 随 start 传来，
+// daemon 合并注入 CLI 子进程（用户的值覆盖 process.env）。
+interface StartEnv {
+  env?: Record<string, string>
+}
+
+function buildSdkOptions(opts: StartSessionOpts, canUseTool: CanUseTool, relayEnv?: Record<string, string>): Options {
+  const { rest: extraArgs, settingsPath: settingsFromArgs } = extractSettingsArg(opts.extraArgs)
+  const extra: Record<string, string | null> = {}
+  for (let i = 0; i < extraArgs.length; i++) {
+    const a = extraArgs[i]
+    if (a.startsWith('--') && i + 1 < extraArgs.length && !extraArgs[i + 1].startsWith('--')) {
+      extra[a.slice(2)] = extraArgs[i + 1]
+      i++
+    } else if (a.startsWith('--')) {
+      extra[a.slice(2)] = null
+    }
+  }
+  const settingsPath = opts.settingsPath || settingsFromArgs
+  if (settingsPath) extra['settings'] = settingsPath
+
+  const o: Options = {
+    cwd: opts.cwd,
+    includePartialMessages: true,
+    canUseTool,
+    extraArgs: extra,
+    env: { ...process.env, ...relayEnv }
+  }
+  if (opts.resumeId) o.resume = opts.resumeId
+  if (opts.forkFrom) {
+    o.resume = opts.forkFrom
+    o.forkSession = true
+  }
+  if (opts.fullPermissions) {
+    o.permissionMode = 'bypassPermissions'
+    o.allowDangerouslySkipPermissions = true
+  }
+  if (typeof opts.maxBudgetUsd === 'number' && opts.maxBudgetUsd > 0) {
+    o.maxBudgetUsd = opts.maxBudgetUsd
+  }
+  return o
+}
+
+// ---- 消息循环（claude.ts runMessageLoop 逐字移植，emit → push）----
+async function runMessageLoop(
+  s: RemoteSess,
+  resolveId: (id: string) => void,
+  rejectId: (e: Error) => void
+): Promise<void> {
+  const q = s.q!
+  let settled = false
+  const timeout = s.id
+    ? null
+    : setTimeout(() => {
+        if (!settled) {
+          settled = true
+          s.pump.end()
+          void q.return().catch(() => {})
+          rejectId(new Error('claude 未返回 session_id（15s 超时）'))
+        }
+      }, 15000)
+  try {
+    for await (const msg of q) {
+      if (msg.type === 'system' && msg.subtype === 'init') {
+        const sid = (msg as { session_id?: string }).session_id
+        if (sid && !s.id) {
+          s.id = sid
+          sessions.set(s.id, s)
+          pendingSessions.delete(s)
+        }
+        if (!settled) {
+          settled = true
+          if (timeout) clearTimeout(timeout)
+          resolveId(s.id)
+        }
+        const im = msg as { model?: unknown; permissionMode?: unknown; effort?: unknown }
+        s.settings = {
+          model: typeof im.model === 'string' ? im.model : '',
+          permissionMode: typeof im.permissionMode === 'string' ? im.permissionMode : 'default',
+          effort: typeof im.effort === 'string' ? im.effort : null
+        }
+        emitSettings(s)
+        void fetchSupportedModels(s)
+        void fetchSupportedCommands(s)
+        continue
+      }
+      // priming 轮（/model 本地命令）：init 外的消息整体吞掉
+      if (s.priming) {
+        if (msg.type === 'result') {
+          s.priming = false
+          if (s.primingTimer) clearTimeout(s.primingTimer)
+          if (typeof (msg as { duration_api_ms?: unknown }).duration_api_ms === 'number') {
+            s.prevApiMs = (msg as { duration_api_ms: number }).duration_api_ms
+          }
+        }
+        continue
+      }
+      if (msg.type === 'system' && msg.subtype === 'status') {
+        const pm = (msg as { permissionMode?: unknown }).permissionMode
+        if (typeof pm === 'string' && s.settings && s.settings.permissionMode !== pm) {
+          s.settings.permissionMode = pm
+          emitSettings(s)
+        }
+      }
+      if (msg.type === 'system' && msg.subtype === 'background_tasks_changed') {
+        const raw = (msg as { tasks?: unknown[] }).tasks ?? []
+        const tasks: BgTask[] = raw.map((t) => {
+          const x = t as Record<string, unknown>
+          return {
+            id: String(x.task_id ?? ''),
+            type: String(x.task_type ?? ''),
+            subagentType: typeof x.subagent_type === 'string' ? x.subagent_type : undefined,
+            description: String(x.description ?? ''),
+            parentTaskId: typeof x.parent_task_id === 'string' ? x.parent_task_id : undefined,
+            ambient: typeof x.ambient === 'boolean' ? x.ambient : undefined
+          }
+        })
+        push({ type: 'background-tasks', sessionId: s.id, tasks })
+      }
+      if (msg.type === 'stream_event') {
+        if (!s.stream) s.stream = new StreamAssembler()
+        const parent = (msg as { parent_tool_use_id?: string | null }).parent_tool_use_id ?? null
+        const inc = s.stream.onEvent(msg, parent)
+        if (inc) {
+          if (parent) {
+            push({ type: 'subagent-delta', sessionId: s.id, toolUseId: parent, ...inc })
+          } else {
+            push({ type: 'partial', sessionId: s.id, ...inc })
+          }
+        }
+        continue
+      }
+      const parentToolUseId = (msg as { parent_tool_use_id?: string | null }).parent_tool_use_id ?? null
+      if (parentToolUseId) {
+        if (msg.type === 'assistant') {
+          s.stream?.reset()
+          const c = (msg as { message?: { content?: unknown[] } }).message?.content
+          let text = ''
+          if (Array.isArray(c)) {
+            for (const b of c) if ((b as { type?: string })?.type === 'text' && (b as { text?: string }).text) text += (b as { text: string }).text
+          }
+          if (text) push({ type: 'subagent-delta', sessionId: s.id, toolUseId: parentToolUseId, text })
+        }
+        continue
+      }
+      if (msg.type === 'assistant') s.stream?.reset()
+      const msgs = parseEvent(msg)
+      if (!s.agentToolUseIds) s.agentToolUseIds = new Set()
+      for (const m of msgs) {
+        if (m.kind !== 'tool' || !m.tool) continue
+        if (m.tool.name === 'Agent' || m.tool.name === 'Task') {
+          if (m.tool.toolUseId) s.agentToolUseIds.add(m.tool.toolUseId)
+        } else if (m.tool.name === 'tool_result' && m.tool.toolUseId) {
+          if (s.agentToolUseIds.delete(m.tool.toolUseId)) {
+            push({ type: 'subagent-end', sessionId: s.id, toolUseId: m.tool.toolUseId })
+          }
+        }
+      }
+      if (msg.type === 'result') {
+        const metrics = computeTurnMetrics(msg, s.retriesSinceResult, s.prevApiMs)
+        if (metrics) {
+          for (let i = msgs.length - 1; i >= 0; i--) {
+            if (msgs[i].kind === 'result') {
+              msgs[i].metrics = metrics
+              break
+            }
+          }
+        }
+        if (typeof (msg as { duration_api_ms?: unknown }).duration_api_ms === 'number') {
+          s.prevApiMs = (msg as { duration_api_ms: number }).duration_api_ms
+        }
+        s.retriesSinceResult = 0
+      } else if (msg.type === 'system' && (msg as { subtype?: unknown }).subtype === 'api_retry') {
+        s.retriesSinceResult++
+      }
+      for (const m of msgs) push({ type: 'event', sessionId: s.id, event: m })
+      // 状态机驱动点（与 claude.ts 相同）
+      if (msg.type === 'assistant') {
+        const c = (msg as { message?: { content?: unknown[] } }).message?.content
+        if (Array.isArray(c) && c.some((b) => (b as { type?: string })?.type === 'tool_use')) {
+          applyStreamEvent(s.id, 'PreToolUse')
+        }
+      } else if (msg.type === 'result') {
+        applyStreamEvent(s.id, 'Stop')
+        setStatus(s, 'idle')
+      }
+    }
+  } catch (e) {
+    if (!settled) {
+      settled = true
+      if (timeout) clearTimeout(timeout)
+      rejectId(e instanceof Error ? e : new Error(String(e)))
+    } else {
+      push({ type: 'error', sessionId: s.id, message: e instanceof Error ? e.message : String(e) })
+      setStatus(s, 'error')
+    }
+  } finally {
+    if (timeout) clearTimeout(timeout)
+    if (!settled) {
+      settled = true
+      rejectId(new Error('会话进程已退出'))
+    }
+    if (s.primingTimer) clearTimeout(s.primingTimer)
+    pendingSessions.delete(s)
+    if (sessions.get(s.id) === s) {
+      sessions.delete(s.id)
+      if (s.status !== 'stopped') setStatus(s, 'stopped')
+    }
+  }
+}
+
+// ---- canUseTool（权限中介，claude.ts 逐字移植）----
+function makeCanUseTool(s: RemoteSess): CanUseTool {
+  return async (toolName, input, o) => {
+    s.status = 'waiting-permission'
+    applyStreamEvent(s.id, 'Notification', 'permission_prompt')
+    push({ type: 'status', sessionId: s.id, status: 'waiting-permission' })
+    const request: PermissionRequest = {
+      sessionId: s.id,
+      toolUseID: o.toolUseID,
+      toolName,
+      input,
+      title: o.title,
+      description: o.description,
+      suggestions: o.suggestions
+    }
+    push({ type: 'permission', sessionId: s.id, request })
+    const decision = await new Promise<PermissionResult>((resolve) => {
+      const settle = (r: PermissionResult) => {
+        if (s.pendingPerms.get(o.toolUseID) === settle) s.pendingPerms.delete(o.toolUseID)
+        resolve(r)
+      }
+      s.pendingPerms.set(o.toolUseID, settle)
+      const onAbort = () => {
+        settle({ behavior: 'deny', message: '权限请求已被取消' })
+        push({ type: 'permission-resolved', sessionId: s.id, toolUseID: o.toolUseID })
+      }
+      if (o.signal) {
+        if (o.signal.aborted) onAbort()
+        else o.signal.addEventListener('abort', onAbort, { once: true })
+      }
+    })
+    return decision
+  }
+}
+
+// ---- 启动会话（发首条消息，等 init 回填真实 sessionId）----
+function startSession(opts: StartSessionOpts, firstMessage: string, relayEnv?: Record<string, string>): Promise<string> {
+  return new Promise<string>(async (resolve, reject) => {
+    let sdkMod: typeof import('@anthropic-ai/claude-agent-sdk')
+    try {
+      sdkMod = await loadSdk()
+    } catch (e) {
+      push({ type: 'error', sessionId: 'pending', message: `SDK 加载失败：${e instanceof Error ? e.message : String(e)}` })
+      reject(e instanceof Error ? e : new Error(String(e)))
+      return
+    }
+    const pump = new InputPump()
+    const s: RemoteSess = {
+      id: '',
+      status: 'running',
+      pump,
+      pendingPerms: new Map(),
+      retriesSinceResult: 0
+    }
+    const canUseTool = makeCanUseTool(s)
+    const options = buildSdkOptions(opts, canUseTool, relayEnv)
+    pump.push({ type: 'user', message: { role: 'user', content: firstMessage }, parent_tool_use_id: null })
+    pendingSessions.add(s)
+    try {
+      s.q = sdkMod.query({ prompt: pump, options })
+    } catch (e) {
+      pendingSessions.delete(s)
+      push({ type: 'error', sessionId: 'pending', message: e instanceof Error ? e.message : String(e) })
+      reject(e instanceof Error ? e : new Error(String(e)))
+      return
+    }
+    void runMessageLoop(s, resolve, reject)
+  })
+}
+
+// ---- 点开即起（resume/全新，不发首条真实消息，/model priming）----
+function startSessionIdle(opts: StartSessionOpts, relayEnv?: Record<string, string>): Promise<string> {
+  if (opts.resumeId && sessions.has(opts.resumeId)) return Promise.resolve(opts.resumeId)
+  return new Promise<string>((resolve, reject) => {
+    void (async () => {
+      let sdkMod: typeof import('@anthropic-ai/claude-agent-sdk')
+      try {
+        sdkMod = await loadSdk()
+      } catch (e) {
+        push({ type: 'error', sessionId: opts.resumeId ?? 'pending', message: `SDK 加载失败：${e instanceof Error ? e.message : String(e)}` })
+        reject(e instanceof Error ? e : new Error(String(e)))
+        return
+      }
+      const pump = new InputPump()
+      const s: RemoteSess = {
+        id: opts.resumeId ?? '',
+        status: 'idle',
+        pump,
+        pendingPerms: new Map(),
+        retriesSinceResult: 0,
+        priming: true
+      }
+      s.primingTimer = setTimeout(() => {
+        s.priming = false
+      }, 10000)
+      const canUseTool = makeCanUseTool(s)
+      const options = buildSdkOptions(opts, canUseTool, relayEnv)
+      if (opts.resumeId) sessions.set(s.id, s)
+      else pendingSessions.add(s)
+      try {
+        s.q = sdkMod.query({ prompt: pump, options })
+      } catch (e) {
+        if (s.primingTimer) clearTimeout(s.primingTimer)
+        if (opts.resumeId) sessions.delete(s.id)
+        pendingSessions.delete(s)
+        push({ type: 'error', sessionId: s.id || 'pending', message: e instanceof Error ? e.message : String(e) })
+        reject(e instanceof Error ? e : new Error(String(e)))
+        return
+      }
+      pump.push({ type: 'user', message: { role: 'user', content: '/model' }, parent_tool_use_id: null })
+      if (opts.resumeId) resolve(opts.resumeId)
+      void runMessageLoop(s, resolve, reject)
+    })()
+  })
+}
+
+function sendUserMessage(sessionId: string, text: string): void {
+  const s = sessions.get(sessionId)
+  if (!s) return
+  if (s.status === 'idle' || s.status === 'running') setStatus(s, 'running')
+  s.pump.push({ type: 'user', message: { role: 'user', content: text }, parent_tool_use_id: null })
+  applyStreamEvent(s.id, 'UserPromptSubmit')
+}
+
+// 停止 = 中止当前回合（不杀进程）。权限挂起时"先 deny 再 interrupt"（setTimeout 保序）。
+function stopSession(sessionId: string): void {
+  const s = sessions.get(sessionId)
+  if (!s) return
+  const pending = s.pendingPerms
+  if (pending.size) {
+    for (const resolve of pending.values()) {
+      resolve({ behavior: 'deny', message: '用户中止了当前回合' })
+    }
+    pending.clear()
+    push({ type: 'permission-resolved', sessionId: s.id, toolUseID: '' })
+    setTimeout(() => {
+      void s.q?.interrupt().catch(() => {})
+    }, 0)
+  } else {
+    void s.q?.interrupt().catch(() => {})
+  }
+}
+
+// 关闭 = 真杀进程（deny 兜底 → pump.end → q.return → 移除）
+function killSession(sessionId: string): void {
+  const s = sessions.get(sessionId)
+  if (!s) return
+  for (const resolve of s.pendingPerms.values()) {
+    resolve({ behavior: 'deny', message: '会话已关闭' })
+  }
+  s.pendingPerms.clear()
+  s.pump.end()
+  try {
+    void s.q?.return().catch(() => {})
+  } catch {
+    /* ignore */
+  }
+  s.status = 'stopped'
+  push({ type: 'status', sessionId: s.id, status: 'stopped' })
+  sessions.delete(sessionId)
+}
+
+function stopAllSessions(): void {
+  for (const id of [...sessions.keys()]) killSession(id)
+  for (const s of [...pendingSessions]) {
+    if (s.primingTimer) clearTimeout(s.primingTimer)
+    s.pendingPerms.clear()
+    s.pump.end()
+    try {
+      void s.q?.return().catch(() => {})
+    } catch {
+      /* ignore */
+    }
+    pendingSessions.delete(s)
+  }
+}
+
+// ---- RPC 分发（§2.4 op 一览）----
+// readHistory / readUserInputs 的 args 用 dir（listWorkspaces 返回的编码目录名），
+// daemon 自己拼 projectsRoot/<dir> —— client 无需知道远端绝对路径。
+let helloDone = false
+
+async function handleRequest(req: RemoteRequest): Promise<void> {
+  const { id, op, args = {} } = req
+
+  if (op === 'hello') {
+    const v = args['protocolVersion']
+    if (v !== REMOTE_PROTOCOL_VERSION) {
+      respondErr(id, `协议版本不匹配：client=${String(v)} daemon=${REMOTE_PROTOCOL_VERSION}`)
+      shutdown(1)
+      return
+    }
+    helloDone = true
+    respond(id, {
+      version: __DAEMON_VERSION__,
+      nodeVersion: process.version,
+      pid: process.pid
+    })
+    return
+  }
+  if (!helloDone) {
+    respondErr(id, '第一条请求必须是 hello')
+    return
+  }
+
+  switch (op) {
+    case 'start': {
+      const opts = args['opts'] as StartSessionOpts
+      const firstMessage = String(args['firstMessage'] ?? '')
+      const env = (args as StartEnv).env
+      if (!opts || typeof opts.cwd !== 'string') throw new Error('start 缺少 opts.cwd')
+      const sid = await startSession(opts, firstMessage, env)
+      respond(id, sid)
+      return
+    }
+    case 'startIdle': {
+      const opts = args['opts'] as StartSessionOpts
+      const env = (args as StartEnv).env
+      if (!opts || typeof opts.cwd !== 'string') throw new Error('startIdle 缺少 opts.cwd')
+      const sid = await startSessionIdle(opts, env)
+      respond(id, sid)
+      return
+    }
+    case 'send':
+      sendUserMessage(String(args['sessionId'] ?? ''), String(args['text'] ?? ''))
+      respond(id, null)
+      return
+    case 'stop':
+      stopSession(String(args['sessionId'] ?? ''))
+      respond(id, null)
+      return
+    case 'kill':
+      killSession(String(args['sessionId'] ?? ''))
+      respond(id, null)
+      return
+    case 'permRespond': {
+      // 与本地 session:permRespond 同语义（含"记住"落盘——cwd 是远端路径，正好 daemon 写）
+      const r = args as unknown as PermissionRespond
+      const resolve = pendingResolver(r.sessionId, r.toolUseID)
+      if (!resolve) {
+        respond(id, false)
+        return
+      }
+      resolve(
+        r.behavior === 'allow'
+          ? { behavior: 'allow', updatedPermissions: r.updatedPermissions as PermissionUpdate[] | undefined }
+          : { behavior: 'deny', message: r.message ?? '用户在 cc2desk 中拒绝了此操作' }
+      )
+      if (r.persist && r.behavior === 'allow' && r.cwd && r.updatedPermissions?.length) {
+        void persistSuggestions(r.cwd, r.updatedPermissions).catch(() => {})
+      }
+      push({ type: 'permission-resolved', sessionId: r.sessionId, toolUseID: r.toolUseID })
+      respond(id, true)
+      return
+    }
+    case 'setModel':
+      await setSessionModel(String(args['sessionId'] ?? ''), String(args['value'] ?? ''))
+      respond(id, null)
+      return
+    case 'setPermissionMode':
+      await setSessionPermissionMode(String(args['sessionId'] ?? ''), String(args['value'] ?? ''))
+      respond(id, null)
+      return
+    case 'setEffort': {
+      const v = args['value']
+      await setSessionEffort(String(args['sessionId'] ?? ''), v === null || v === undefined ? null : String(v))
+      respond(id, null)
+      return
+    }
+    case 'getSettings':
+      respond(id, await getSessionSettings(String(args['sessionId'] ?? '')))
+      return
+    case 'getContextUsage':
+      respond(id, await getContextUsage(String(args['sessionId'] ?? '')))
+      return
+    case 'stopBackgroundTask':
+      await stopBackgroundTask(String(args['sessionId'] ?? ''), String(args['taskId'] ?? ''))
+      respond(id, null)
+      return
+    case 'setForeground': {
+      // 前台切换：清未读（completed/needs-confirm → idle）+ 通知本地端不再弹
+      const sid = args['sessionId']
+      for (const cleared of tracker.setForeground(typeof sid === 'string' ? sid : null)) {
+        push({ type: 'state', sessionId: cleared, state: 'idle' })
+      }
+      respond(id, null)
+      return
+    }
+    case 'listWorkspaces': {
+      const liveIds = new Set(Array.isArray(args['liveIds']) ? (args['liveIds'] as string[]) : [])
+      // host 由 client 按"这条连接是什么载体"传入（daemon 自己不知道 wsl 还是 ssh），
+      // 决定 workspace id 前缀与 cwd 过滤（windows 过滤分支在远端不会出现，传了也无害）
+      const host = (typeof args['host'] === 'string' ? args['host'] : 'ssh') as HostKind
+      const poll = args['poll'] === true
+      respond(id, await listWorkspacesIn(projectsRoot(), liveIds, host, poll))
+      return
+    }
+    case 'readHistory': {
+      const dir = String(args['dir'] ?? '')
+      const tail = typeof args['tail'] === 'number' ? args['tail'] : undefined
+      respond(id, await readHistory(String(args['sessionId'] ?? ''), path.join(projectsRoot(), dir), tail))
+      return
+    }
+    case 'readUserInputs':
+      respond(id, await readUserInputs(path.join(projectsRoot(), String(args['dir'] ?? ''))))
+      return
+    case 'listCommands':
+      respond(id, await listCommands(String(args['cwd'] ?? '')))
+      return
+    case 'isLive':
+      respond(id, isLive(String(args['sessionId'] ?? '')))
+      return
+    case 'writeFile': {
+      // 粘贴图片上传：base64 → 远端文件
+      const p = String(args['path'] ?? '')
+      if (!p) throw new Error('writeFile 缺少 path')
+      await fs.writeFile(p, Buffer.from(String(args['base64'] ?? ''), 'base64'))
+      respond(id, null)
+      return
+    }
+    case 'shutdown':
+      stopAllSessions()
+      respond(id, null)
+      shutdown(0)
+      return
+    default:
+      respondErr(id, `未知 op：${op}`)
+  }
+}
+
+// ---- 退出（stdin EOF / shutdown / hello 版本不匹配）----
+let exiting = false
+function shutdown(code: number): void {
+  if (exiting) return
+  exiting = true
+  try {
+    stopAllSessions()
+  } catch (e) {
+    console.error('[daemon] stopAllSessions failed', e)
+  }
+  // 给 finally 里的 q.return()/SDK 清理 + 最后一帧写出留一个窗口再退
+  //（不 unref：stdout 管道写是异步的，立刻 exit 可能截断最后的响应帧）
+  setTimeout(() => process.exit(code), 200)
+  rawLog('[daemon] shutting down')
+}
+
+// ---- stdio 主循环 ----
+const reader = new NdjsonReader((f) => {
+  if (!('id' in f) || !('op' in f)) return // 只处理请求帧（响应/推送不会出现在 stdin）
+  const req = f as RemoteRequest
+  void handleRequest(req).catch((e) => {
+    respondErr(req.id, e)
+  })
+})
+
+process.stdin.setEncoding('utf8')
+process.stdin.on('data', (c: string) => reader.feed(c))
+process.stdin.on('end', () => {
+  // 连接断开（cc2desk 退出 / 管道关闭）→ 杀全部会话再退
+  shutdown(0)
+})
+process.stdin.resume()
+
+// 未捕获异常：写一条 stderr 排障信息再退（避免裸炸留下孤儿 CLI 子进程）
+process.on('uncaughtException', (e) => {
+  console.error('[daemon] uncaughtException', e)
+  shutdown(1)
+})
+process.on('unhandledRejection', (e) => {
+  console.error('[daemon] unhandledRejection', e)
+})
+
+rawLog(`[daemon] cc2desk-serve started (pid=${process.pid}, node=${process.version}, protocol=${REMOTE_PROTOCOL_VERSION})`)

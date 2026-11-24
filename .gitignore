@@ -99,3 +99,6 @@ ink-repro.mjs
 ink-ghost-char-issue.md
 *.log.in
 DESIGN-REMOTE.md
+
+# daemon bundle（npm run build:daemon 产物，打进便携包时由打包脚本拷贝）
+resources/daemon/
