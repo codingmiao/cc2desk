@@ -992,6 +992,11 @@ function ContextUsagePopup({ usage, onClose }: { usage: ContextUsage | null; onC
     acc += frac
     return seg
   })
+  // full 明细降级 summary 时 categories 为空（网关不支持逐分类 count_tokens）：
+  // 环退化为"总量单弧"（配色同迷你球），图例给一行说明，别让大环白板。
+  const hasCats = segs.length > 0
+  const summaryWarn = ctxWarn(usage)
+  const summaryP = Math.min(1, usage.percentage / 100)
   const mb = usage.messageBreakdown
   // SDK 的 attachmentTokens 混入了 CLI 内部系统附件（prompt 快照 / 技能列表等，不占
   // 上下文窗口，动辄几十万 tok）—— 按 attachmentsByType 把它们拆出去，只留真附件
@@ -1041,20 +1046,34 @@ function ContextUsagePopup({ usage, onClose }: { usage: ContextUsage | null; onC
         <div className="ctx-ring-row">
           <svg width="110" height="110" viewBox="0 0 110 110">
             <circle cx="55" cy="55" r={r} fill="none" stroke="var(--c2d-border)" strokeWidth="12" />
-            {segs.map((s, i) => (
+            {hasCats ? (
+              segs.map((s, i) => (
+                <circle
+                  key={i}
+                  cx="55"
+                  cy="55"
+                  r={r}
+                  fill="none"
+                  stroke={s.c.color}
+                  strokeWidth="12"
+                  strokeDasharray={s.dash}
+                  strokeDashoffset={s.offset}
+                  transform="rotate(-90 55 55)"
+                />
+              ))
+            ) : (
               <circle
-                key={i}
                 cx="55"
                 cy="55"
                 r={r}
                 fill="none"
-                stroke={s.c.color}
+                stroke={summaryWarn ? '#e8833a' : '#5a9e6d'}
                 strokeWidth="12"
-                strokeDasharray={s.dash}
-                strokeDashoffset={s.offset}
+                strokeDasharray={`${summaryP * C} ${C - summaryP * C}`}
+                strokeLinecap="round"
                 transform="rotate(-90 55 55)"
               />
-            ))}
+            )}
             <text x="55" y="52" textAnchor="middle" className="ctx-ring-pct">
               {Math.round(usage.percentage)}%
             </text>
@@ -1064,6 +1083,16 @@ function ContextUsagePopup({ usage, onClose }: { usage: ContextUsage | null; onC
           </svg>
         </div>
         <div className="ctx-legend">
+          {!hasCats && (
+            <div className="ctx-row">
+              <div className="ctx-row-main">
+                <span className="ctx-dot" style={{ background: summaryWarn ? '#e8833a' : '#5a9e6d' }} />
+                <span className="ctx-name">已用上下文</span>
+                <span className="ctx-tokens">{fmtTokens(usage.totalTokens)}</span>
+                <span className="ctx-pct">{Math.round(usage.percentage)}%</span>
+              </div>
+            </div>
+          )}
           {usage.categories.map((c, i) => {
             const label = (c.id && CTX_LABELS[c.id]) || c.name || c.id || '其它'
             const key = `${c.id ?? c.name}-${i}`
