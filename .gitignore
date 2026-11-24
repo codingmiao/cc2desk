@@ -98,3 +98,4 @@ _*.mjs
 ink-repro.mjs
 ink-ghost-char-issue.md
 *.log.in
+DESIGN-REMOTE.md
