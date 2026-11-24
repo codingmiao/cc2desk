@@ -1,5 +1,5 @@
 // 应用级设置（<userData>/cc2desk-settings.json）。
-// 目前三项：
+// 字段：
 //   refreshMs    会话列表轮询间隔（毫秒）。renderer 读走（setInterval），main 不关心。
 //   wslUsers     WSL 监听用户列表（空 = 只默认用户）。main 进程读走（listWorkspacesWsl 遍历）。
 //   defaultMode  打开会话的默认显示模式（'tui' | 'visual'，缺省 = 'tui'）。renderer 读走。
@@ -50,9 +50,31 @@ export interface AppSettings {
   wslUsers: string[]
   defaultMode: 'tui' | 'visual'
   remoteHosts: RemoteHostCfg[]
+  // 自更新（DESIGN-UPDATE.md §5）。updateServer 空 = 用包内 update-server.json 的默认地址。
+  updateServer: string
+  updateChannel: string
+  updateAutoCheck: boolean
+  updateAutoDownload: boolean
 }
 
-const DEFAULTS: AppSettings = { refreshMs: 5000, wslUsers: [], defaultMode: 'tui', remoteHosts: [] }
+const DEFAULTS: AppSettings = {
+  refreshMs: 5000,
+  wslUsers: [],
+  defaultMode: 'tui',
+  remoteHosts: [],
+  updateServer: '',
+  updateChannel: 'stable',
+  updateAutoCheck: true,
+  updateAutoDownload: true
+}
+
+// 自更新相关字段：只认类型正确的值。
+function readUpdate(o: Record<string, unknown>): void {
+  if (typeof o.updateServer === 'string') settings.updateServer = o.updateServer.trim().slice(0, 500)
+  if (o.updateChannel === 'stable' || o.updateChannel === 'beta' || o.updateChannel === 'dev') settings.updateChannel = o.updateChannel
+  if (typeof o.updateAutoCheck === 'boolean') settings.updateAutoCheck = o.updateAutoCheck
+  if (typeof o.updateAutoDownload === 'boolean') settings.updateAutoDownload = o.updateAutoDownload
+}
 
 let settings: AppSettings = { ...DEFAULTS }
 
@@ -74,6 +96,7 @@ export function loadSettings(): void {
     if (j.defaultMode === 'tui' || j.defaultMode === 'visual') settings.defaultMode = j.defaultMode
     const rh = saneHosts(j.remoteHosts)
     if (rh) settings.remoteHosts = rh
+    readUpdate(j)
   } catch {
     /* 文件不存在 / 损坏 → 用默认 */
   }
@@ -90,6 +113,7 @@ export function updateSettings(patch: Partial<AppSettings>): AppSettings {
   }
   const rh = saneHosts(patch.remoteHosts)
   if (rh) settings.remoteHosts = rh
+  readUpdate(patch as Record<string, unknown>)
   try {
     fs.writeFileSync(settingsFile(), JSON.stringify(settings, null, 2), 'utf8')
   } catch {

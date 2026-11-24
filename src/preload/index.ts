@@ -68,8 +68,28 @@ contextBridge.exposeInMainWorld('cc2desk', {
   wslHome: (user?: string) => ipcRenderer.invoke('wsl:home', user),
   // 应用设置：读（refreshMs + wslUsers）/ 改（合并写 + 落盘 + 应用）。
   settingsGet: () => ipcRenderer.invoke('settings:get'),
-  settingsSet: (patch: { refreshMs?: number; wslUsers?: string[]; defaultMode?: 'tui' | 'visual' }) =>
-    ipcRenderer.invoke('settings:set', patch),
+  settingsSet: (patch: {
+    refreshMs?: number
+    wslUsers?: string[]
+    defaultMode?: 'tui' | 'visual'
+    updateServer?: string
+    updateChannel?: string
+    updateAutoCheck?: boolean
+    updateAutoDownload?: boolean
+  }) => ipcRenderer.invoke('settings:set', patch),
+  // 自更新（DESIGN-UPDATE.md §5）：状态 / 检查 / 下载 / 重启并安装；状态变化由 main 推送。
+  // updateGet 在"验证实例"里兼作新版的存活信号（渲染层挂载了才会调到）。
+  updateGet: () => ipcRenderer.invoke('update:get'),
+  updateCheck: () => ipcRenderer.invoke('update:check'),
+  updateDownload: () => ipcRenderer.invoke('update:download'),
+  updateInstall: () => ipcRenderer.invoke('update:install'),
+  onUpdateState: (cb: (s: unknown) => void) => {
+    const listener = (_e: unknown, s: unknown) => cb(s)
+    ipcRenderer.on('update:state', listener)
+    return () => ipcRenderer.removeListener('update:state', listener)
+  },
+  // 用系统默认程序打开链接（手动更新时下载 zip）
+  openExternal: (url: string) => ipcRenderer.invoke('shell:openExternal', url),
   // 托管配置文件（<data>/settings-files/*.json）：会话可直接选一个当 settings
   settingsFilesList: () => ipcRenderer.invoke('settingsFiles:list'),
   settingsFilesRead: (name: string) => ipcRenderer.invoke('settingsFiles:read', name),

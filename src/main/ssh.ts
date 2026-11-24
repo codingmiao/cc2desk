@@ -12,6 +12,8 @@ import path from 'path'
 import os from 'os'
 import { getSettings, type RemoteHostCfg } from './settings'
 
+const sleep = (ms: number) => new Promise<void>((r) => setTimeout(r, ms))
+
 // ---- 密文（safeStorage；不可用时明文加前缀降级，保 dev/测试可用）----
 
 export function encryptSecret(s: string): string {
@@ -84,10 +86,12 @@ export function sshConnect(cfg: RemoteHostCfg, timeoutMs = 20000): Promise<Clien
 }
 
 // 跑一条远端命令（stdin 可喂数据，stdout 收结果）。code = 远端退出码。
+// stdin：字符串（utf8）或二进制 Buffer（远端包，百 MB 级）。Buffer 分块写并等通道
+// 缓冲排空（ssh2 窗口满时 write 只会无限排队），避免整包再拷一份堆在内存里。
 export function sshExec(
   c: Client,
   cmd: string,
-  stdin?: string,
+  stdin?: string | Buffer,
   timeoutMs = 600000
 ): Promise<{ code: number; stdout: string; stderr: string }> {
   return new Promise((resolve, reject) => {
@@ -95,6 +99,7 @@ export function sshExec(
       if (err) return reject(err instanceof Error ? err : new Error(String(err)))
       let out = ''
       let er = ''
+      let closed = false
       stream.setEncoding('utf8')
       stream.stderr.setEncoding('utf8')
       stream.on('data', (d: string) => (out += d))
@@ -107,12 +112,34 @@ export function sshExec(
         }
         reject(new Error(`ssh exec 超时（${Math.round(timeoutMs / 1000)}s）：${cmd.slice(0, 80)}`))
       }, timeoutMs)
+      stream.on('error', (e: Error) => {
+        clearTimeout(t)
+        reject(e)
+      })
       stream.on('close', (code: number | null) => {
+        closed = true
         clearTimeout(t)
         resolve({ code: code ?? 1, stdout: out, stderr: er })
       })
-      if (stdin !== undefined) stream.write(stdin)
-      stream.end()
+      void (async () => {
+        try {
+          if (typeof stdin === 'string') {
+            stream.write(stdin)
+          } else if (stdin) {
+            const CHUNK = 1 << 20
+            const LIMIT = 8 << 20
+            for (let i = 0; i < stdin.length; i += CHUNK) {
+              if (closed) break
+              stream.write(stdin.subarray(i, Math.min(i + CHUNK, stdin.length)))
+              while (!closed && stream.writableLength > LIMIT) await sleep(20)
+            }
+          }
+          stream.end()
+        } catch (e) {
+          // 远端提前退出（cat 失败等）：close 事件随后就到，结果以它的退出码为准
+          if (!closed) console.warn('[ssh] exec stdin 写入中断：', String(e))
+        }
+      })()
     })
   })
 }

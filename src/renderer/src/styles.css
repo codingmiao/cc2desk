@@ -4009,3 +4009,114 @@ body {
   border-color: var(--c2d-border-strong);
   background: var(--c2d-bg-hover);
 }
+
+/* ---- 应用更新（应用设置弹窗里的一节）---- */
+/* 顶栏"有新版本"入口 */
+.btn.upd-badge {
+  color: var(--c2d-accent);
+  border-color: var(--c2d-accent);
+  font-family: var(--c2d-font-mono);
+  font-size: 12px;
+}
+.upd-panel {
+  margin-top: 16px;
+  padding-top: 12px;
+  border-top: 1px solid var(--c2d-border);
+}
+.upd-title {
+  font-size: 13px;
+  font-weight: 600;
+  color: var(--c2d-text);
+  margin-bottom: 8px;
+}
+.upd-row {
+  display: flex;
+  align-items: center;
+  gap: 14px;
+  flex-wrap: wrap;
+  margin: 8px 0;
+}
+.upd-inline {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  margin: 0;
+}
+.upd-check {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  margin: 0;
+  font-size: 12px;
+  color: var(--c2d-text);
+  cursor: pointer;
+}
+.upd-status {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  font-size: 12px;
+  color: var(--c2d-text);
+  margin-top: 10px;
+}
+.upd-status.err {
+  color: var(--c2d-err);
+}
+.upd-dot {
+  width: 8px;
+  height: 8px;
+  border-radius: 50%;
+  flex: none;
+  background: var(--c2d-text-dim);
+}
+.upd-dot[data-phase='uptodate'],
+.upd-dot[data-phase='done'] {
+  background: #3fb950;
+}
+.upd-dot[data-phase='available'],
+.upd-dot[data-phase='ready'],
+.upd-dot[data-phase='manual'] {
+  background: var(--c2d-accent);
+}
+.upd-dot[data-phase='checking'],
+.upd-dot[data-phase='downloading'],
+.upd-dot[data-phase='applying'] {
+  background: var(--c2d-accent);
+  animation: upd-pulse 1s ease-in-out infinite;
+}
+.upd-dot[data-phase='rolledback'] {
+  background: var(--c2d-err);
+}
+@keyframes upd-pulse {
+  50% {
+    opacity: 0.35;
+  }
+}
+.upd-bar {
+  width: 100%;
+  height: 4px;
+  margin-top: 8px;
+  border-radius: 2px;
+  background: var(--c2d-border);
+  overflow: hidden;
+}
+.upd-bar-fill {
+  height: 100%;
+  background: var(--c2d-accent);
+  transition: width 0.2s;
+}
+.upd-notes {
+  margin: 8px 0 0;
+  padding: 8px 10px;
+  max-height: 160px;
+  overflow: auto;
+  font-family: var(--c2d-font-mono);
+  font-size: 12px;
+  line-height: 1.5;
+  color: var(--c2d-text-dim);
+  background: var(--c2d-bg);
+  border: 1px solid var(--c2d-border);
+  border-radius: var(--c2d-radius-xs);
+  white-space: pre-wrap;
+  word-break: break-word;
+}

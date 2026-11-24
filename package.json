@@ -1,6 +1,6 @@
 {
   "name": "cc2desk",
-  "version": "0.1.0",
+  "version": "0.2.0",
   "description": "A custom Claude Code desktop GUI: pretty frontend + thin backend driving the claude CLI",
   "main": "./out/main/index.js",
   "author": "cc2desk",
@@ -12,7 +12,10 @@
     "start": "electron-vite preview",
     "typecheck": "tsc --noEmit",
     "test:storage": "tsx phase0/test-storage.ts",
-    "postinstall": "node scripts/patch-node-pty.js"
+    "postinstall": "node scripts/patch-node-pty.js",
+    "release": "tsx scripts/release.mts",
+    "test:update": "tsx scripts/test-update.ts",
+    "serve:update": "node scripts/static-server.mjs"
   },
   "dependencies": {
     "@anthropic-ai/claude-agent-sdk": "^0.3.328",
@@ -36,6 +39,7 @@
     "electron": "^31.3.0",
     "electron-vite": "^2.3.0",
     "playwright-core": "^1.65.1",
+    "rcedit": "^5.0.2",
     "tsx": "^4.16.0",
     "typescript": "^5.5.3",
     "vite": "^5.4.0"

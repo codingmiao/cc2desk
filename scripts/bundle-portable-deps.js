@@ -1,5 +1,5 @@
-// 把内置模式（SDK 路径）运行时需要的依赖闭包，从项目根 node_modules 拷进便携包
-// resources/app/node_modules，让包真正自包含（不依赖项目根 node_modules 的向上解析）。
+// 把内置模式（SDK 路径）/ SSH 远端运行时需要的依赖闭包，从项目根 node_modules 拷进
+// 便携包 resources/app/node_modules，让包真正自包含（不依赖项目根 node_modules 的向上解析）。
 //
 // 背景：SDK 是 external 的（electron-vite externalizeDepsPlugin），main 进程运行时
 //   import('@anthropic-ai/claude-agent-sdk') 从 node_modules 解析。便携包原本只拷了
@@ -8,14 +8,14 @@
 //
 // 用法：node scripts/bundle-portable-deps.js [目标node_modules目录]
 //   默认目标 = dist/cc2desk-win2/resources/app/node_modules
+// 也被 scripts/release.ts 复用：const { copyClosure, TOP, closure } = require(此文件)
 const fs = require('fs')
 const path = require('path')
 
 const ROOT = path.join(__dirname, '..')
 const SRC_NM = path.join(ROOT, 'node_modules')
-const DST_NM = process.argv[2] || path.join(ROOT, 'dist', 'cc2desk-win2', 'resources', 'app', 'node_modules')
 
-// 内置模式（SDK 路径）main 进程运行时真正 import 的顶层包。
+// 内置模式（SDK 路径）与 SSH 远端 main 进程运行时真正 import 的顶层包。
 // node-pty 是 TUI 路径，已单独拷进包，这里不重复。
 const TOP = [
   '@anthropic-ai/claude-agent-sdk',
@@ -23,7 +23,8 @@ const TOP = [
   '@modelcontextprotocol/sdk',
   'zod',
   'ajv',
-  'ajv-formats'
+  'ajv-formats',
+  'ssh2'
 ]
 
 function depsOf(name) {
@@ -40,33 +41,17 @@ function depsOf(name) {
   }
 }
 
-// 递归算闭包（BFS）
-const seen = new Set()
-const queue = [...TOP]
-while (queue.length) {
-  const n = queue.shift()
-  if (seen.has(n)) continue
-  seen.add(n)
-  for (const d of depsOf(n)) if (!seen.has(d)) queue.push(d)
-}
-
-// 拷贝：scoped 包要建 @scope 父目录
-let copied = 0
-let totalBytes = 0
-for (const name of [...seen].sort()) {
-  const src = path.join(SRC_NM, name)
-  const dst = path.join(DST_NM, name)
-  if (!fs.existsSync(src)) {
-    console.warn('  跳过（源不存在）:', name)
-    continue
+// 递归算闭包（BFS），返回排序后的包名列表。
+function closure(top = TOP) {
+  const seen = new Set()
+  const queue = [...top]
+  while (queue.length) {
+    const n = queue.shift()
+    if (seen.has(n)) continue
+    seen.add(n)
+    for (const d of depsOf(n)) if (!seen.has(d)) queue.push(d)
   }
-  if (fs.existsSync(dst)) {
-    fs.rmSync(dst, { recursive: true, force: true })
-  }
-  fs.mkdirSync(path.dirname(dst), { recursive: true })
-  fs.cpSync(src, dst, { recursive: true, dereference: false })
-  copied++
-  totalBytes += dirSize(dst)
+  return [...seen].sort()
 }
 
 function dirSize(dir) {
@@ -80,6 +65,35 @@ function dirSize(dir) {
   return s
 }
 
-console.log(`已拷 ${copied} 个包 → ${DST_NM}`)
-console.log(`合计 ${(totalBytes / 1048576).toFixed(1)}MB`)
-console.log('顶层:', TOP.join(', '))
+// 把闭包拷进目标 node_modules（逐包先删后拷，幂等）。返回统计。
+function copyClosure(dstNm, top = TOP) {
+  let copied = 0
+  let totalBytes = 0
+  for (const name of closure(top)) {
+    const src = path.join(SRC_NM, name)
+    const dst = path.join(dstNm, name)
+    if (!fs.existsSync(src)) {
+      console.warn('  跳过（源不存在）:', name)
+      continue
+    }
+    if (fs.existsSync(dst)) {
+      fs.rmSync(dst, { recursive: true, force: true })
+    }
+    fs.mkdirSync(path.dirname(dst), { recursive: true })
+    fs.cpSync(src, dst, { recursive: true, dereference: false })
+    copied++
+    totalBytes += dirSize(dst)
+  }
+  return { copied, totalBytes }
+}
+
+module.exports = { ROOT, SRC_NM, TOP, closure, copyClosure }
+
+// 直接运行（node scripts/bundle-portable-deps.js [目标]）：拷进便携包。
+if (require.main === module) {
+  const DST_NM = process.argv[2] || path.join(ROOT, 'dist', 'cc2desk-win2', 'resources', 'app', 'node_modules')
+  const { copied, totalBytes } = copyClosure(DST_NM)
+  console.log(`已拷 ${copied} 个包 → ${DST_NM}`)
+  console.log(`合计 ${(totalBytes / 1048576).toFixed(1)}MB`)
+  console.log('顶层:', TOP.join(', '))
+}

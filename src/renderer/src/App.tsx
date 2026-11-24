@@ -23,6 +23,7 @@ import { disposeFileModel } from './fileModelCache'
 const FileViewer = lazy(() => import('./FileViewer').then((m) => ({ default: m.FileViewer })))
 import { FileTree } from './FileTree'
 import { SettingsFilesPanel, SettingsFilePicker } from './SettingsFiles'
+import { UpdatePanel, type UpdateState } from './UpdatePanel'
 import { SchedulerPanel } from './SchedulerPanel'
 import { mergeMessages } from './merge'
 
@@ -498,6 +499,46 @@ export default function App(): JSX.Element {
       setDefaultModeInput(dm)
     })
   }, [])
+
+  // 应用更新（DESIGN-UPDATE.md §5）：挂载即取一次，之后由 main 推送。
+  // updateGet 兼作"新版存活信号"——自更新后的验证实例里，这次调用让应用器知道新版能跑。
+  const [update, setUpdate] = useState<UpdateState | null>(null)
+  const updateMounted = useRef(false)
+  useEffect(() => {
+    if (!api.updateGet) return
+    api.updateGet().then((s: UpdateState | undefined) => {
+      if (s) setUpdate(s)
+    })
+    const off = api.onUpdateState((s: UpdateState) => setUpdate(s))
+    return () => {
+      off()
+    }
+  }, [])
+  // 阶段变化 → toast。首次加载（上次退出时更新的结果）只报 成功/回滚；每个 (阶段, 版本) 只报一次。
+  const updateToastKey = useRef('')
+  useEffect(() => {
+    const s = update
+    if (!s || !s.enabled) return
+    const first = !updateMounted.current
+    updateMounted.current = true
+    const ph = s.phase
+    const want =
+      ph === 'done' || ph === 'rolledback' || ph === 'ready' || ph === 'manual' || (ph === 'available' && (!first || !s.autoDownload || !!s.error))
+    if (!want) return
+    const key = `${ph}:${s.version ?? ''}`
+    if (updateToastKey.current === key) return
+    updateToastKey.current = key
+    const toast = (msg: string, ms: number) => {
+      setToast(msg)
+      setTimeout(() => setToast(''), ms)
+    }
+    if (ph === 'ready') toast(`新版本 ${s.version} 已下载，退出应用时自动安装（设置 → 应用更新 可立即重启）`, 8000)
+    else if (ph === 'done') toast(`已更新到 ${s.currentVersion}`, 6000)
+    else if (ph === 'rolledback') toast(`更新失败：${s.error ?? '新版本启动失败，已回滚'}`, 10000)
+    else if (ph === 'manual') toast(`发现新版本 ${s.version}，需要手动下载安装包（设置 → 应用更新）`, 8000)
+    else if (ph === 'available') toast(`发现新版本 ${s.version}${s.error ? ` · ${s.error}` : '（自动下载已关闭，可到 设置 → 应用更新 下载）'}`, 8000)
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [update])
 
   // 新会话 TUI 回填：onNewSession 已同步快照该 cwd 下已有 session id；之后每次 workspaces 更新，
   // 若该 cwd 出现快照外的新 id → 采纳（回填 selection + openTerminal 的 sessionId，ptyAdopt 点亮绿圆，
@@ -1390,6 +1431,12 @@ export default function App(): JSX.Element {
         <button className="btn" onClick={() => setShowScheduler(true)} title="定时任务">
           ⏰ 定时
         </button>
+        {/* 有可用/已就绪的更新：顶栏给个入口（点开设置） */}
+        {update?.enabled && (update.phase === 'available' || update.phase === 'ready' || update.phase === 'manual') && (
+          <button className="btn upd-badge" onClick={() => setShowSettings(true)} title="有可用的应用更新，点击查看">
+            ⬆ {update.version}
+          </button>
+        )}
         <button className="btn gear-btn" onClick={() => setShowSettings(true)} title="设置">
           ⚙
         </button>
@@ -1891,6 +1938,7 @@ export default function App(): JSX.Element {
               </button>
             </div>
             <SettingsFilesPanel />
+            <UpdatePanel state={update} onInstall={() => api.updateInstall()} />
             <div className="actions">
               <button className="btn" onClick={() => setShowSettings(false)}>
                 取消

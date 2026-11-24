@@ -9,6 +9,8 @@
 import { execFile, spawn } from 'child_process'
 import { promisify } from 'util'
 
+const sleep = (ms: number) => new Promise<void>((r) => setTimeout(r, ms))
+
 const execFileAsync = promisify(execFile)
 
 let distroCache: string | undefined
@@ -92,10 +94,13 @@ export function uncToLinux(unc: string): string {
 // 在 WSL 内以指定用户身份跑一条 bash 命令（stdin 喂数据，stdout 收结果）。
 // user 空 = 默认用户。用于"以目标用户身份写文件"：文件属主 = 该用户，claude 之后能原地重写。
 // 返回 { code, stdout, stderr }；wsl 不存在 / 无发行版 → code 非 0。
+// stdin：字符串（utf8，如 base64 上传）或二进制 Buffer（远端包，分块写、等 drain）。
+// 远端提前退出而 stdin 还没写完时，EPIPE 只记日志，结果仍按退出码返回。
 export function wslExecAsUser(
   user: string | undefined,
   bashCmd: string,
-  stdin?: string
+  stdin?: string | Buffer,
+  timeoutMs = 600000
 ): Promise<{ code: number; stdout: string; stderr: string }> {
   const d = wslDistro()
   return new Promise((resolve) => {
@@ -105,15 +110,50 @@ export function wslExecAsUser(
         return
       }
       const userArgs = user ? ['-u', user] : []
-      const p = spawn('wsl', ['-d', distro, ...userArgs, '--', 'bash', '-c', bashCmd], { stdio: ['pipe', 'pipe', 'pipe'] })
+      // 用 -e（--exec）而不是 --：`--` 会先经过发行版的默认 shell，命令串里的 $var / `cmd` 被外层
+      // 先展开掉（远端包安装的平台探测 `a=$(uname -m)` 因此拿到空串）。-e 不过外层 shell，
+      // bash -c 拿到的是原样脚本；stdin 管道、引号、退出码都实测不受影响。
+      const p = spawn('wsl', ['-d', distro, ...userArgs, '-e', 'bash', '-c', bashCmd], { stdio: ['pipe', 'pipe', 'pipe'] })
       let out = ''
       let err = ''
+      let done = false
+      const finish = (r: { code: number; stdout: string; stderr: string }) => {
+        if (done) return
+        done = true
+        clearTimeout(t)
+        resolve(r)
+      }
+      const t = setTimeout(() => {
+        try {
+          p.kill()
+        } catch {
+          /* ignore */
+        }
+        finish({ code: 1, stdout: out, stderr: err + `\nwsl exec 超时（${Math.round(timeoutMs / 1000)}s）` })
+      }, timeoutMs)
       p.stdout.on('data', (c: Buffer) => (out += c.toString('utf8')))
       p.stderr.on('data', (c: Buffer) => (err += c.toString('utf8')))
-      p.on('error', (e) => resolve({ code: 1, stdout: out, stderr: err + String(e.message) }))
-      p.on('close', (code) => resolve({ code: code ?? 1, stdout: out, stderr: err }))
-      if (stdin !== undefined) p.stdin?.write(stdin)
-      p.stdin?.end()
+      p.on('error', (e) => finish({ code: 1, stdout: out, stderr: err + String(e.message) }))
+      p.on('close', (code) => finish({ code: code ?? 1, stdout: out, stderr: err }))
+      const si = p.stdin
+      if (!si) return
+      si.on('error', (e: Error) => console.warn('[wsl] exec stdin 写入中断：', String(e)))
+      void (async () => {
+        try {
+          if (typeof stdin === 'string') {
+            si.write(stdin)
+          } else if (stdin) {
+            const CHUNK = 1 << 20
+            for (let i = 0; i < stdin.length; i += CHUNK) {
+              si.write(stdin.subarray(i, Math.min(i + CHUNK, stdin.length)))
+              while (si.writableLength > 8 << 20 && !done) await sleep(20)
+            }
+          }
+          si.end()
+        } catch (e) {
+          if (!done) console.warn('[wsl] exec stdin 写入失败：', String(e))
+        }
+      })()
     })
   })
 }

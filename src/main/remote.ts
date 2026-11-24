@@ -28,6 +28,9 @@ import { NdjsonReader, REMOTE_PROTOCOL_VERSION, type RemoteFrame } from '../shar
 import { wslDistro, wslHome, wslExecAsUser, shQuote } from './wsl'
 import { sshConnect, sshExec, sshShell, resolveHost } from './ssh'
 import { applyRemoteState } from './hooks'
+import { fetchText, fetchVerified, updateBaseUrl } from './updater'
+import { parseRemoteIndex } from './pure/update'
+import { UPDATE_PUBKEY_SPKI_B64 } from './update-pubkey'
 import type { RemoteHostCfg } from './settings'
 import type {
   ContextUsage,
@@ -47,7 +50,9 @@ interface Wire {
 }
 
 // 远端命令执行器（安装器用）：code = 退出码，stdin 可喂数据。
-type Runner = (cmd: string, stdin?: string) => Promise<{ code: number; stdout: string; stderr: string }>
+// stdin：字符串（utf8 文本，如 base64 上传）或二进制 Buffer（远端包，分块写、带背压）；
+// timeoutMs 缺省 600s。
+type Runner = (cmd: string, stdin?: string | Buffer, timeoutMs?: number) => Promise<{ code: number; stdout: string; stderr: string }>
 
 interface WireAttach {
   wire: Wire
@@ -200,7 +205,7 @@ function wslFactory(user: string | undefined): WireFactory {
     if (!distro) throw new Error('未找到 WSL 发行版（wsl -l -v 无默认发行版）')
     const home = await wslHome(user)
     if (!home) throw new Error('WSL home 探测失败（wsl.exe 无响应）')
-    await ensureInstalledRun((cmd, stdin) => wslExecAsUser(user, cmd, stdin), home)
+    await ensureInstalledRun((cmd, stdin, ms) => wslExecAsUser(user, cmd, stdin, ms), home)
 
     const userArgs = user ? ['-u', user] : []
     // bash -lc：登录 shell 才有 nvm 等注入的 PATH（node 不一定在 /usr/bin）。
@@ -252,7 +257,7 @@ function sshFactory(cfg: RemoteHostCfg): WireFactory {
 
     const home = (await sshExec(client, 'printf %s "$HOME"', undefined, 15000)).stdout.trim()
     if (!home || !home.startsWith('/')) throw new Error(`SSH home 探测失败（${cfg.host}）`)
-    await ensureInstalledRun((cmd, stdin) => sshExec(client, cmd, stdin), home)
+    await ensureInstalledRun((cmd, stdin, ms) => sshExec(client, cmd, stdin, ms), home)
 
     const shell: ClientChannel = await sshShell(client)
     shell.setEncoding('utf8')
@@ -568,11 +573,12 @@ async function ensureInstalledRun(run: Runner, home: string): Promise<void> {
 
   // 上传（base64 过 shell；WSL 场景经 wslExecAsUser 以目标用户身份写——UNC 直写
   // 属主固定 root，npm install 会 EACCES；SSH exec 天然以登录用户身份）
+  const sdk = sdkVersion()
   const pkg = {
     name: 'cc2desk-serve',
     private: true,
     type: 'module',
-    dependencies: { '@anthropic-ai/claude-agent-sdk': sdkVersion() || 'latest' }
+    dependencies: { '@anthropic-ai/claude-agent-sdk': sdk || 'latest' }
   }
   const up = async (name: string, content: string) => {
     const b64 = Buffer.from(content, 'utf8').toString('base64')
@@ -585,12 +591,117 @@ async function ensureInstalledRun(run: Runner, home: string): Promise<void> {
   await up('serve.mjs', fs.readFileSync(file, 'utf8'))
   await up('package.json', JSON.stringify(pkg, null, 2))
 
-  // npm install（首装较久：SDK 的 linux CLI 二进制数百 MB；依赖没变时 npm 秒过）
-  const inst = await run(`cd ${shQuote(dir)} && npm install --omit=dev --no-audit --no-fund 2>&1`)
-  if (inst.code !== 0) throw new Error(`远端 npm install 失败：${inst.stdout.slice(-500) || inst.stderr.slice(-500)}`)
+  // 首选：从更新服务器下预编译包推到远端解压（远端不需要能访问 npm registry）；
+  // 任何一步失败（没有服务器地址 / 服务器上没有这个平台或 SDK 版本 / 校验不过 /
+  // 包在该主机上跑不起来）→ 回落到远端 npm install。
+  let mode: 'server' | 'npm' = 'npm'
+  if (sdk) {
+    try {
+      await installFromServer(run, dir, sdk)
+      mode = 'server'
+    } catch (e) {
+      console.warn('[remote] 预编译远端包安装失败，回落 npm install：', errMsg(e))
+    }
+  }
+  if (mode === 'npm') {
+    // npm install（首装较久：SDK 的 linux CLI 二进制数百 MB；依赖没变时 npm 秒过）
+    const inst = await run(`cd ${shQuote(dir)} && npm install --omit=dev --no-audit --no-fund 2>&1`)
+    if (inst.code !== 0) {
+      throw new Error(`远端 npm install 失败：${inst.stdout.slice(-500) || inst.stderr.slice(-500)}`)
+    }
+  }
 
   await up(
     'version.json',
-    JSON.stringify({ protocolVersion: REMOTE_PROTOCOL_VERSION, bundleHash: hash, sdkVersion: sdkVersion() }, null, 2)
+    JSON.stringify({ protocolVersion: REMOTE_PROTOCOL_VERSION, bundleHash: hash, sdkVersion: sdk, installMode: mode }, null, 2)
   )
+}
+
+// ---- 预编译远端包（DESIGN-UPDATE.md §6 E 组）----
+// 发布时 SDK 的 linux 依赖闭包已经打好包放在更新服务器（remote/index.json 签名索引）：
+//   bin-<platform>-<sdk>.tgz   平台二进制包 node_modules/@anthropic-ai/claude-agent-sdk-<platform>/
+//   js-<sdk>.tgz               其余纯 JS 依赖
+// 这里：验签读索引 → 远端探平台 → cc2desk 下载并校验 → 经 stdin 推给远端 → 远端
+// sha256sum 复核 → 解压到 node_modules.new → 试跑二进制 → 原子换成 node_modules。
+// 目录形状与 npm install 完全一致，daemon 启动命令不用变；中途失败回落 npm install。
+
+// 远端平台标识（= SDK 平台包后缀，如 linux-x64 / linux-arm64-musl）。libc 的判据与 SDK 选包的判据
+// 完全一致：SDK 是 preferMusl = (glibcVersionRuntime === undefined)，再按 [优先, 次选] 找已装的包。
+// 用远端 node 自己报的 process.report 来判，而不是看 os-release / 有没有 ld-musl 文件——
+// 装了 musl 库的 glibc 主机，SDK 实际用 glibc 包，按文件猜会装错。（此前 node 已确认存在。）
+// 输出唯一一行平台名；不认识的架构会原样带出来，在索引里查不到 → 回落 npm。
+const DETECT_PLATFORM =
+  `node -e "const h=process.report.getReport().header;` +
+  `console.log('linux-'+process.arch+(h.glibcVersionRuntime===undefined?'-musl':''))"`
+
+function errMsg(e: unknown): string {
+  return e instanceof Error ? e.message : String(e)
+}
+
+async function installFromServer(run: Runner, dir: string, sdk: string): Promise<void> {
+  const base = updateBaseUrl()
+  if (!base) throw new Error('没有更新服务器地址')
+  const idx = parseRemoteIndex(await fetchText(`${base}/remote/index.json?t=${Date.now()}`), UPDATE_PUBKEY_SPKI_B64)
+  const det = await run(DETECT_PLATFORM)
+  const plat = det.stdout.trim().split(/\s+/).pop() || ''
+  const binHit = idx.bins.find((b) => b.platform === plat && b.sdkVersion === sdk)
+  const jsHit = idx.js.find((j) => j.sdkVersion === sdk)
+  if (!binHit || !jsHit) throw new Error(`更新服务器上没有 ${plat || '未知平台'} / SDK ${sdk} 的预编译包`)
+  // 判空后重新赋值成 const：下面 extract() 是内层函数，TS 不会把 if 里的收窄带进去
+  const bin = binHit
+  const js = jsHit
+
+  // 下到本机内存、校验、原样推给远端（远端只需要能连到 cc2desk，不需要出网）
+  const push = async (f: { file: string; size: number; sha256: string }) => {
+    const buf = await fetchVerified(`${base}/remote/${f.file}`, f.size, f.sha256, f.file)
+    const part = `${dir}/.dl/${f.file}.part`
+    const r = await run(
+      `mkdir -p ${shQuote(`${dir}/.dl`)} && cat > ${shQuote(part)} && echo ${shQuote(`${f.sha256}  ${part}`)} | sha256sum -c - >/dev/null && echo RECEIVED`,
+      buf
+    )
+    if (r.code !== 0 || !r.stdout.includes('RECEIVED')) {
+      throw new Error(`远端接收 ${f.file} 失败：${(r.stderr || r.stdout).trim().slice(-300)}`)
+    }
+  }
+  const nm = `${dir}/node_modules.new`
+  const binDir = `${nm}/@anthropic-ai/claude-agent-sdk-${plat}`
+  // 探针必须从新解压的树里加载：此时 node_modules 还是旧的（或不存在），按包名解析只会命中旧树。
+  // SDK 的 sdk.mjs 用 createRequire(import.meta.url) 定位平台包，所以从它的绝对路径 import 一次
+  // 就等于把"SDK 能否找到平台二进制包"真实走了一遍；再试跑一次二进制（架构/libc 不对会直接 exec 失败）。
+  const probe =
+    `import { pathToFileURL } from 'url'; ` +
+    `const u = pathToFileURL(${JSON.stringify(`${nm}/@anthropic-ai/claude-agent-sdk/sdk.mjs`)}).href; ` +
+    `const s = await import(u); if (typeof s.query !== 'function') throw new Error('sdk.mjs 没有 query')`
+  // 从往远端写第一个字节起，任何一步失败都要清掉 .dl / node_modules.new（后面的 npm install 不认它们）。
+  // 推送阶段失败（如 bin 在本机就校验不过）时 js 已经落在远端 .dl/ 里了，不算进来的话会留下垃圾。
+  try {
+    await push(js)
+    await push(bin)
+    await extract()
+  } catch (e) {
+    await run(`rm -rf ${shQuote(nm)} ${shQuote(`${dir}/.dl`)}`).catch(() => {})
+    throw e
+  }
+
+  async function extract(): Promise<void> {
+    const x = await run(
+      [
+        'set -e',
+        `cd ${shQuote(dir)}`,
+        `rm -rf ${shQuote(nm)} && mkdir -p ${shQuote(nm)}`,
+        `tar -xzf ${shQuote(`${dir}/.dl/${js.file}.part`)} -C ${shQuote(nm)}`,
+        `tar -xzf ${shQuote(`${dir}/.dl/${bin.file}.part`)} -C ${shQuote(nm)}`,
+        `chmod +x ${shQuote(`${binDir}/claude`)} ${shQuote(`${nm}/.bin`)}/*`,
+        `node --input-type=module -e ${shQuote(probe)}`,
+        `${shQuote(`${binDir}/claude`)} --version >/dev/null`,
+        `rm -rf ${shQuote(`${dir}/node_modules`)} && mv ${shQuote(nm)} ${shQuote(`${dir}/node_modules`)} && rm -rf ${shQuote(`${dir}/.dl`)}`,
+        'echo INSTALLED'
+      ].join('\n'),
+      undefined,
+      900000
+    )
+    if (x.code !== 0 || !x.stdout.includes('INSTALLED')) {
+      throw new Error(`远端解压/校验失败：${(x.stderr || x.stdout).trim().slice(-400)}`)
+    }
+  }
 }

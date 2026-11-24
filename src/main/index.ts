@@ -1,5 +1,5 @@
 // Electron main 进程入口：建窗口 + 接 IPC。
-import { app, BrowserWindow, clipboard, dialog, ipcMain, Menu } from 'electron'
+import { app, BrowserWindow, clipboard, dialog, ipcMain, Menu, shell } from 'electron'
 import path from 'path'
 import fs from 'fs'
 import {
@@ -56,6 +56,50 @@ import type { HostKind, StartSessionOpts, PermissionRespond } from '../shared/ty
 import type { PermissionUpdate } from '@anthropic-ai/claude-agent-sdk'
 import { listSettingsFiles, readSettingsFile, writeSettingsFile, deleteSettingsFile } from './settingsFiles'
 import { persistSuggestions } from './permRules'
+import {
+  initUpdater,
+  getState,
+  check,
+  download,
+  install,
+  cancelInstall,
+  onWillQuit,
+  startupApply,
+  setVerifyMarker,
+  markRendererAlive,
+  inVerifyMode,
+  scheduleAutoCheck,
+  onSettingsChanged
+} from './updater'
+import type { AppSettings } from './settings'
+
+type SettingsPatch = Partial<Omit<AppSettings, 'wslUsers'>> & { wslUsers?: string[] }
+
+// ---- 自更新验证模式（DESIGN-UPDATE.md §4）----
+// 应用器替换完文件后拉起本程序：cc2desk.exe --cc2desk-update-verify=<marker> [--cc2desk-update-hidden]
+// 渲染层挂载（发 update:get）= 新版能跑 → 写 marker。主脚本本身坏了（语法错误）走不到这里，
+// Electron 弹错误对话框挂着 → 应用器 60s 超时回滚。
+const VERIFY_PREFIX = '--cc2desk-update-verify='
+const verifyMode = process.argv.some((a) => a.startsWith(VERIFY_PREFIX))
+const hiddenVerify = process.argv.includes('--cc2desk-update-hidden')
+if (verifyMode) {
+  setVerifyMarker((process.argv.find((a) => a.startsWith(VERIFY_PREFIX)) as string).slice(VERIFY_PREFIX.length))
+  // 验证实例里主进程异常 = 新版不能跑：直接退出（应用器看到进程退出且没有 marker → 回滚），
+  // 不弹 "A JavaScript error occurred in the main process" 对话框干等 60s。
+  for (const ev of ['uncaughtException', 'unhandledRejection'] as const) {
+    process.on(ev, (e) => {
+      try {
+        console.error(`[update-verify] ${ev}:`, e)
+      } catch {}
+      app.exit(3)
+    })
+  }
+  // 兜底看门狗：挂着不动（没崩也没挂载）45s 就退，比应用器的 60s 早。
+  // 不能 unref：Electron 主进程里 unref 的定时器不会自己唤醒事件循环（实测 45s 看门狗从未触发）。
+  setTimeout(() => {
+    if (inVerifyMode()) app.exit(2)
+  }, 45000)
+}
 import {
   loadScheduler,
   getTasks,
@@ -123,12 +167,14 @@ function appIcon(): string {
   return path.join(app.getAppPath(), 'icon.png')
 }
 
-function createWindow(): void {
+// show=false：自更新的隐藏验证模式（DESIGN-UPDATE.md §4）——只验证新版能起、渲染层能挂载。
+function createWindow(show = true): void {
   win = new BrowserWindow({
     width: 1280,
     height: 820,
     minWidth: 900,
     minHeight: 600,
+    show,
     title: 'cc2desk',
     icon: appIcon(),
     backgroundColor: '#0d1117',
@@ -371,6 +417,11 @@ function registerIpc(): void {
   // 用户主目录（新建会话弹窗的默认 cwd）
   ipcMain.handle('app:home', () => app.getPath('home'))
 
+  // 用系统默认程序打开 http(s) 链接（手动更新时下载 zip）。其它协议一律拒绝。
+  ipcMain.handle('shell:openExternal', (_e, url: string) => {
+    if (typeof url === 'string' && /^https?:\/\//i.test(url)) return shell.openExternal(url)
+  })
+
   // 原生文件夹选择器（新建会话选 Windows 目录用）。取消 → null。
   ipcMain.handle('dialog:pickDir', async () => {
     const r = await dialog.showOpenDialog(win!, { properties: ['openDirectory'] })
@@ -390,11 +441,29 @@ function registerIpc(): void {
   )
   ipcMain.handle('settingsFiles:delete', (_e, name: string) => deleteSettingsFile(name))
   // 应用设置：改（合并写 + 落盘 + 应用）。返回新设置供 UI 回显。
-  ipcMain.handle(
-    'settings:set',
-    (_e, patch: { refreshMs?: number; wslUsers?: string[]; defaultMode?: 'tui' | 'visual'; remoteHosts?: RemoteHostCfg[] }) =>
-      updateSettings(patch)
-  )
+  ipcMain.handle('settings:set', (_e, patch: SettingsPatch) => {
+    const before = getSettings()
+    const key = (s: typeof before) => `${s.updateServer}|${s.updateChannel}`
+    const prevKey = key(before)
+    const prevAuto = before.updateAutoCheck
+    const r = updateSettings(patch)
+    // 更新服务器/通道变了 → 旧结论作废并重查；只是把自动检查打开 → 排一次延迟检查
+    onSettingsChanged(key(r) !== prevKey || (r.updateAutoCheck && !prevAuto))
+    return r
+  })
+
+  // 自更新（DESIGN-UPDATE.md §5）。
+  // update:get 兼作"验证信号"：应用器拉起的验证实例里，renderer 挂载后发来这条 = 新版能跑。
+  ipcMain.handle('update:get', () => {
+    const wasVerifying = inVerifyMode()
+    markRendererAlive()
+    // 隐藏验证模式：marker 已写，收工退出
+    if (hiddenVerify && wasVerifying) setTimeout(() => app.exit(0), 500)
+    return getState()
+  })
+  ipcMain.handle('update:check', () => check())
+  ipcMain.handle('update:download', () => download(true))
+  ipcMain.handle('update:install', () => install())
 
   // 列项目自定义斜杠命令（/ 补全菜单用）
   ipcMain.handle('commands:list', (_e, cwd: string) => listCommands(cwd))
@@ -520,13 +589,26 @@ function registerIpc(): void {
   ipcMain.on('pty:adopt', (_e, ptyId: string, sessionId: string) => adoptPty(ptyId, sessionId))
 }
 
-app.whenReady().then(() => {
+app.whenReady().then(async () => {
   // 隐藏左上角默认应用菜单（File / Edit / View…），目前用不上
   Menu.setApplicationMenu(null)
   registerIpc()
-  createWindow()
-  // 恢复应用设置（WSL 监听用户 + 轮询间隔）。setMonitoredUsers 在这里应用。
+  // 恢复应用设置（WSL 监听用户 + 轮询间隔 + 更新设置）。setMonitoredUsers 在这里应用。
   loadSettings()
+  // 自更新客户端。dev 模式（未打包）内部自动禁用。
+  initUpdater((s) => sendToWin('update:state', s))
+  if (hiddenVerify) {
+    // 隐藏验证：只起一个不显示的窗口，等渲染层挂载（update:get）写 marker 后退出。
+    // 不起钩子服务 / 定时任务 / 清扫——这个进程只活几秒，不能和真正的实例抢端口。
+    createWindow(false)
+    return
+  }
+  // 上次退出时没来得及应用的更新：本目录没有别的实例 → 交给应用器（它会拉起新版）后自己退出。
+  if (!verifyMode && (await startupApply())) {
+    app.exit(0)
+    return
+  }
+  createWindow()
   // 恢复定时任务（读盘 + 重排 enabled 任务的 timer）。
   loadScheduler()
   // 状态监测钩子：起 HTTP 服务 + 写 settings + 起 WSL 日志兜底轮询
@@ -548,6 +630,8 @@ app.whenReady().then(() => {
   app.on('activate', () => {
     if (BrowserWindow.getAllWindows().length === 0) createWindow()
   })
+  // 启动 15s 后自动检查更新（≤ 24h 一次；设置里可关）
+  scheduleAutoCheck()
 })
 
 app.on('window-all-closed', () => {
@@ -578,15 +662,24 @@ app.on('before-quit', (e) => {
   if (r === 0) {
     quitting = true
     app.quit() // 二次进入 before-quit 时 quitting=true → 放行 → will-quit 杀进程
+  } else {
+    cancelInstall() // "重启以更新"被取消：撤销 relaunch 标记，更新留着下次
   }
 })
 
 // 退出前同步销毁所有子进程，避免 ConPTY 控制台宿主（conhost.exe）/ wsl.exe 残留。
 // node-pty 的 _ptyNative.kill 是同步的，will-quit 里来得及；不显式 kill 的话
 // Windows 不会自动杀 electron 的子进程，conhost 就变孤儿（已实测累积到几十个）。
-app.on('will-quit', () => {
+app.on('will-quit', (e) => {
   stopAllPty()
   stopAllSessions()
   // 定时任务：清掉所有 timer（不再触发新运行）。正在跑的 headless query 随进程退出被杀。
   stopScheduler()
+  // 有就绪的更新 → detached 拉起应用器（等本进程退出后替换文件、隐藏验证、不重启）。
+  // 返回 Promise = 应用器还没确认启动：先挡住退出，确认后再 app.exit（不再走 will-quit）。
+  const pending = onWillQuit()
+  if (pending) {
+    e.preventDefault()
+    void pending.then(() => app.exit(0))
+  }
 })
