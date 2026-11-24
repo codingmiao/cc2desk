@@ -561,13 +561,25 @@ function makeCanUseTool(s: RemoteSess): CanUseTool {
 }
 
 // ---- 启动会话（发首条消息，等 init 回填真实 sessionId）----
+// cwd 不存在时 SDK 只会报 "native binary ... exists but failed to launch（libc 不匹配）"——
+// 实为 spawn ENOENT，用户会以为预编译包坏了。起进程前先查一句，给人话。
+async function checkCwd(cwd: string): Promise<void> {
+  try {
+    if (!(await fs.stat(cwd)).isDirectory()) throw new Error('not a directory')
+  } catch {
+    throw new Error(`工作目录不存在：${cwd}`)
+  }
+}
+
 function startSession(opts: StartSessionOpts, firstMessage: string, relayEnv?: Record<string, string>): Promise<string> {
   return new Promise<string>(async (resolve, reject) => {
     let sdkMod: typeof import('@anthropic-ai/claude-agent-sdk')
     try {
       sdkMod = await loadSdk()
+      await checkCwd(opts.cwd)
     } catch (e) {
-      push({ type: 'error', sessionId: 'pending', message: `SDK 加载失败：${e instanceof Error ? e.message : String(e)}` })
+      const msg = e instanceof Error ? e.message : String(e)
+      push({ type: 'error', sessionId: 'pending', message: msg.startsWith('工作目录') ? msg : `SDK 加载失败：${msg}` })
       reject(e instanceof Error ? e : new Error(String(e)))
       return
     }
@@ -603,8 +615,10 @@ function startSessionIdle(opts: StartSessionOpts, relayEnv?: Record<string, stri
       let sdkMod: typeof import('@anthropic-ai/claude-agent-sdk')
       try {
         sdkMod = await loadSdk()
+        await checkCwd(opts.cwd)
       } catch (e) {
-        push({ type: 'error', sessionId: opts.resumeId ?? 'pending', message: `SDK 加载失败：${e instanceof Error ? e.message : String(e)}` })
+        const msg = e instanceof Error ? e.message : String(e)
+        push({ type: 'error', sessionId: opts.resumeId ?? 'pending', message: msg.startsWith('工作目录') ? msg : `SDK 加载失败：${msg}` })
         reject(e instanceof Error ? e : new Error(String(e)))
         return
       }
