@@ -52,6 +52,8 @@ interface Props {
 // 三个选项卡：所有会话 / 打开的会话（有活进程）/ 最近使用（按 mtime 取前 N）
 type Tab = 'all' | 'open' | 'recent'
 const RECENT_N = 15
+// 当前会话定位后的"跟随意"窗口：列表异步到达期间（其它目录的会话陆续进来）保持它在可视区
+const LOCATE_FOLLOW_MS = 15000
 
 // P2B⑤：状态过滤条（会话树上方）。映射 TaskState：
 //   进行中=running / 需确认=needs-confirm / 已完成=completed / 全部=其余（idle+未知）
@@ -252,17 +254,30 @@ export function Sidebar({
   // 只在成功定位后记下，同一个会话只定位一次，用户手动折叠/滚动不会被拽回去）。
   const treeRef = useRef<HTMLDivElement>(null)
   const locatedRef = useRef('')
+  // 定位成功后的"跟随意"窗口（ms）：这段时间里列表再变（其它目录的会话陆续加载进来、把刚定位的
+  // 会话挤出可视区）就再滚一次。用户自己滚过 / 点过侧栏就停手，不跟他抢。
+  const locateUntilRef = useRef(0)
   const selId = selection?.sessionId ?? ''
   useEffect(() => {
-    if (!selId || locatedRef.current === selId) return
+    if (!selId) return
     const hit = shown.find((ws) => ws.sessions.some((s) => s.sessionId === selId))
     if (!hit) return
-    locatedRef.current = selId
-    setCollapsed((prev) => (prev.has(hit.id) ? new Set([...prev].filter((x) => x !== hit.id)) : prev))
+    if (locatedRef.current === selId) {
+      // 已定位过：只在跟随意窗口内补滚
+      if (Date.now() > locateUntilRef.current) return
+    } else {
+      locatedRef.current = selId
+      locateUntilRef.current = Date.now() + LOCATE_FOLLOW_MS
+      setCollapsed((prev) => (prev.has(hit.id) ? new Set([...prev].filter((x) => x !== hit.id)) : prev))
+    }
     const scroll = () => treeRef.current?.querySelector(`.sess[data-sid="${CSS.escape(selId)}"]`)?.scrollIntoView({ block: 'nearest' })
     requestAnimationFrame(scroll) // 目录原本是折叠的：等展开后的提交
     setTimeout(scroll, 300)
   }, [selId, shown])
+  // 用户主动滚动 / 点击侧栏树 → 结束跟随意（否则刚滚上去又被拽回来）
+  const onUserTreeAction = () => {
+    locateUntilRef.current = 0
+  }
 
   // 点会话（对齐常规文件管理器手感）：
   //   Ctrl/⌘+点 = 切换单个（选中加、已选减），并设为锚点
@@ -469,7 +484,7 @@ export function Sidebar({
           </button>
         </div>
       )}
-      <div className="tree" ref={treeRef}>
+      <div className="tree" ref={treeRef} onWheel={onUserTreeAction} onPointerDown={onUserTreeAction}>
         {shown.length === 0 && (
           <div style={{ padding: 16, color: 'var(--text-faint)', fontSize: 13 }}>
             {statusFilter !== 'all'

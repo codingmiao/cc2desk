@@ -210,7 +210,14 @@ function MetricsLine({ m, interrupted }: { m: TurnMetrics; interrupted?: boolean
   const detail = `输入 ${m.inTokens} · 输出 ${m.outTokens} · 缓存写 ${m.cacheWrite} · 缓存读 ${m.cacheRead} · API ${fmtMs(m.apiMs)}`
   return (
     <div className="result-line" title={detail}>
-      {interrupted ? '■ 已停止' : '✓ 完成'} · {parts.join(' · ')}
+      {/* 每个指标是一个不折行的小块：窄栏下整行可以折，但 "5 步" / "缓存命中 96%" 不会从中间断开 */}
+      {interrupted ? '■ 已停止' : '✓ 完成'}
+      {parts.map((p, i) => (
+        <span key={i}>
+          {' · '}
+          <span className="rp">{p}</span>
+        </span>
+      ))}
       {m.retries > 0 && <span className="retry-badge"> ↻ 重试×{m.retries}</span>}
     </div>
   )

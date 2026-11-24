@@ -608,10 +608,26 @@ async function ensureInstalledRun(
 ): Promise<void> {
   // node ≥ 18？
   prog({ stage: 'check', label: '检查远端环境' })
-  const nv = await run('node --version')
-  if (nv.code !== 0) throw new Error('远端未安装 Node.js（需要 ≥ 18），请先在远端安装 Node')
-  const m = nv.stdout.trim().match(/^v(\d+)/)
-  if (!m || Number(m[1]) < 18) throw new Error(`远端 Node 版本过旧：${nv.stdout.trim()}（需要 ≥ 18）`)
+  // 登录 shell 才有 nvm 等注入的 PATH（daemon 就是用登录 shell 起的，见 connectWsl/connectSsh）。
+  // 非登录 shell 里找不到 node 时按登录 shell 再查一次；仍然找不到才报"未安装"。
+  // 用正则取版本号而不是 trim 整段：登录 shell 的 profile 可能往 stdout 打横幅。
+  const verOf = (out: string) => /^v(\d+)\.\d+\.\d+/m.exec(out.trim())
+  let nv = await run('node --version')
+  let login = false
+  if (!verOf(nv.stdout)) {
+    const lv = await run(`bash -lc 'node --version'`)
+    if (verOf(lv.stdout)) {
+      nv = lv
+      login = true
+    }
+  }
+  const m = verOf(nv.stdout)
+  if (!m) throw new Error('远端未安装 Node.js（需要 ≥ 18），请先在远端安装 Node')
+  if (Number(m[1]) < 18) throw new Error(`远端 Node 版本过旧：${m[0].trim()}（需要 ≥ 18）`)
+  // 登录 shell 模式：后面每条命令都包一层 bash -lc（npm 等也只在 nvm 的 PATH 里）
+  const runL: Runner = login
+    ? async (cmd, stdin, ms) => run(`bash -lc ${shQuote(cmd)}`, stdin, ms)
+    : run
 
   const { file, hash } = daemonBundle()
   const dir = `${home}/.cc2desk`
@@ -619,10 +635,15 @@ async function ensureInstalledRun(
   // 已装且 bundle + SDK 版本都未变 → 秒过（cat 走 run：wsl/ssh 同一条路，不做
   // UNC 特例）。sdkVersion 也进指纹：只升级本地 SDK（daemon 代码没动、bundleHash
   // 不变）时也能触发重装，否则远端会一直用旧 SDK。
-  const vf = await run(`cat ${shQuote(`${dir}/version.json`)} 2>/dev/null || true`)
-  if (vf.code === 0 && vf.stdout.trim()) {
+  const vf = await runL(`cat ${shQuote(`${dir}/version.json`)} 2>/dev/null || true`)
+  // 截第一个 { 到最后一个 } 再 JSON.parse（文件本身是多行美化输出）：登录 shell 的
+  // profile 可能在前后打横幅，整段 parse 失败会被当成"损坏"→ 每次连接都重装。
+  const vfi = vf.stdout.indexOf('{')
+  const vfj = vf.stdout.lastIndexOf('}')
+  const vfJson = vf.code === 0 && vfi >= 0 && vfj > vfi ? vf.stdout.slice(vfi, vfj + 1) : ''
+  if (vfJson) {
     try {
-      const v = JSON.parse(vf.stdout) as { protocolVersion?: number; bundleHash?: string; sdkVersion?: string }
+      const v = JSON.parse(vfJson) as { protocolVersion?: number; bundleHash?: string; sdkVersion?: string }
       if (v.protocolVersion === REMOTE_PROTOCOL_VERSION && v.bundleHash === hash && v.sdkVersion === sdkVersion()) return
     } catch {
       /* 损坏 → 重装 */
@@ -640,7 +661,7 @@ async function ensureInstalledRun(
   }
   const up = async (name: string, content: string) => {
     const b64 = Buffer.from(content, 'utf8').toString('base64')
-    const r = await run(
+    const r = await runL(
       `mkdir -p ${shQuote(dir)} && base64 -d > ${shQuote(`${dir}/${name}`)}`,
       b64
     )
@@ -657,7 +678,7 @@ async function ensureInstalledRun(
   let lastServerErr: unknown = '未配置更新服务器'
   if (sdk) {
     try {
-      await installFromServer(run, dir, sdk, prog)
+      await installFromServer(runL, dir, sdk, prog)
       mode = 'server'
     } catch (e) {
       lastServerErr = e
@@ -668,7 +689,7 @@ async function ensureInstalledRun(
     // npm install（首装较久：SDK 的 linux CLI 二进制数百 MB；依赖没变时 npm 秒过）。
     // 横幅上带一句回落原因：用户得知道为什么这次特别慢（服务器不可达 / 没有这个平台的包）。
     prog({ stage: 'npm', label: '远端 npm install（首次需要几分钟）', detail: `预编译包不可用（${friendlyServerErr(lastServerErr).slice(0, 120)}），改为远端直接安装` })
-    const inst = await run(`cd ${shQuote(dir)} && npm install --omit=dev --no-audit --no-fund 2>&1`)
+    const inst = await runL(`cd ${shQuote(dir)} && npm install --omit=dev --no-audit --no-fund 2>&1`)
     if (inst.code !== 0) {
       throw new Error(`远端 npm install 失败：${inst.stdout.slice(-500) || inst.stderr.slice(-500)}`)
     }

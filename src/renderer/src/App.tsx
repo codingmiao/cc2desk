@@ -182,8 +182,11 @@ export default function App(): JSX.Element {
   const newIdleRef = useRef<Promise<string> | null>(null)
   // 会话标题跟着列表走：新建时是"新会话"，首条消息后列表给出真实标题（首条用户消息前
   // 60 字）。selection 里的标题是点开那一刻冻结的，不查列表页眉就一直显示"新会话"。
+  // "(无标题)" 同理：选中项可能是在会话刚落盘、还没标题时从列表回填进来的，
+  // 这两个占位值都不算"已有标题"，一律先查列表。
   const titleOf = (sel: Selection | null): string => {
-    if (!sel || !sel.sessionId || (sel.title && sel.title !== '新会话')) return sel?.title ?? ''
+    if (!sel || !sel.sessionId) return sel?.title ?? ''
+    if (sel.title && sel.title !== '新会话' && sel.title !== '(无标题)') return sel.title
     for (const w of workspacesRef.current) {
       const s = w.sessions.find((x) => x.sessionId === sel.sessionId)
       if (s && s.title && s.title !== '(无标题)') return s.title

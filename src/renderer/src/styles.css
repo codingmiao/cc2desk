@@ -1659,6 +1659,10 @@ body {
 }
 
 /* P3 预算上限：result subtype=error_max_budget_usd 时，明确提示（区别于普通"✓ 完成"） */
+.result-line .rp {
+  white-space: nowrap;
+}
+
 .result-line.budget-line {
   color: var(--c2d-err);
   border-top-color: var(--c2d-err);
