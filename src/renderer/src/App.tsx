@@ -71,6 +71,9 @@ export default function App(): JSX.Element {
   const [status, setStatus] = useState<SessionStatus>('idle')
   // 每会话任务状态（钩子驱动，四态）：sessionId → idle/running/completed/needs-confirm
   const [sessionState, setSessionState] = useState<Record<string, TaskState>>({})
+  // 上表的 ref 镜像：openSession（deps []，不随状态机事件重建）切会话时要读最新值
+  // 重 derive busy
+  const sessStateRef = useRef<Record<string, TaskState>>({})
   // 权限卡片（内置模式）：sessionId → 挂起的权限请求。按会话分桶，后台会话也存
   // （切过去卡片还在，E4）；会话被杀（status:stopped）或答复后清掉。
   const [pendingPerms, setPendingPerms] = useState<Record<string, PermissionRequest>>({})
@@ -174,6 +177,10 @@ export default function App(): JSX.Element {
   const selectionRef = useRef<Selection | null>(null)
   // P2.4 新内置会话的 idle 起进程 promise（打开即 priming）：send() 在 id 回填前的竞态守卫
   const newIdleRef = useRef<Promise<string> | null>(null)
+  // "别人的"会话 id：发过事件但不是当前选中会话的会话（含刚切走的那个）。
+  // 新会话回填 id 时只采纳从没见过的来源，防止把后台会话的事件认成新会话的（串台）。
+  const foreignIdsRef = useRef(new Set<string>())
+  const prevSelIdRef = useRef('')
   // 旁聊引用（事件接线里读，避免闭包旧值）
   const sideChatRef = useRef<{ baseSel: Selection; mode: SideChatMode; forkPoint: string | null; sessionId: string | null } | null>(null)
   useEffect(() => {
@@ -271,6 +278,12 @@ export default function App(): JSX.Element {
     // 终端保持挂载（不 delete openTerminal[pid]）—— 只停 pty，xterm 画面留在 renderer。
     setPausedPty((prev) => new Set(prev).add(pid))
     setErrMsg('')
+    // 视图级状态重置：切换瞬间该会话是 idle（旧回合已停、内置进程 idle 待命）。
+    // busy 若从上个视图残留（如别的会话生成中切过来），其 idle 事件会被 sid 守卫丢弃、
+    // 永远清不掉 → 停止按钮 + 思考气泡卡死。status 同理（TUI 新建时设过 running）。
+    setBusy(false)
+    setStatus('idle')
+    setStream(null)
     // 起内置 idle 进程（同一会话 内置/终端 互斥，pty 已停；P2.4 起带 priming）
     if (sel.sessionId) {
       void api
@@ -521,12 +534,15 @@ export default function App(): JSX.Element {
       if (!cur) return prev
       return { ...prev, [`tui-new-${tok}`]: { ...cur, sessionId: realId, wsDir } }
     })
-    // 存 extraArgs + settingsPath + fullPermissions + maxBudgetUsd 到 sidecar（下次开启带上）
-    if (sel.extraArgs?.length || sel.settingsPath || sel.fullPermissions || sel.maxBudgetUsd) {
+    // 存 extraArgs + settingsPath + fullPermissions + maxBudgetUsd 到 sidecar（下次开启带上）。
+    // mode 同理：新建后、id 回填前点过"内置"的会话也要把 visual 落盘，否则重开变回终端。
+    const wantVisual = sel.mode === 'visual'
+    if (wantVisual || sel.extraArgs?.length || sel.settingsPath || sel.fullPermissions || sel.maxBudgetUsd) {
       api.saveMeta(
         wsDir,
         realId,
         {
+          ...(wantVisual ? { mode: 'visual' } : {}),
           ...(sel.extraArgs?.length ? { extraArgs: sel.extraArgs } : {}),
           ...(sel.settingsPath ? { settingsPath: sel.settingsPath } : {}),
           ...(sel.fullPermissions ? { fullPermissions: true } : {}),
@@ -568,18 +584,27 @@ export default function App(): JSX.Element {
       }
       // mode 落到 selection 上 → 驱动 currentIsTerminal（显示模式）。WSL 强制 'tui'。
       setSelection({ ...sel, host, mode: effectiveMode })
-      setBusy(false)
+      // busy 是视图级全局态，切会话必须按目标会话重 derive：上个会话生成中的 busy
+      // 不能带过来（来源会话的 idle 事件会因 sid 守卫被丢弃，过来就永远清不掉）；
+      // 反之切到生成中的会话要立即亮"停止"。
+      const st = sessStateRef.current[sel.sessionId]
+      const generating = st === 'running' || st === 'needs-confirm'
+      setBusy(generating)
       setErrMsg('')
       // 打开模式 = effectiveMode。终端：非 SSH 且有 sessionId 的会话，进终端
       // （<Terminal> 挂载时幂等起 pty --resume）。内置：读历史；SSH 会话终端不支持 → 只读内置。
       const wantTerminal = effectiveMode === 'tui'
       if (wantTerminal && host !== 'ssh' && sel.sessionId) {
         setOpenTerminal((prev) => (prev[ptyIdOf(sel)] ? prev : { ...prev, [ptyIdOf(sel)]: sel }))
+        // 清掉上一个会话的残留消息/流气泡（终端视图不显示消息区，但别让旧状态漏到任何后续路径）
+        setMessages([])
+        setStream(null)
         setStatus('running')
         return
       }
-      setStatus('idle')
-      setMessages(await api.readHistory(sel.wsDir, sel.sessionId, host, sel.wslUser, HISTORY_RENDER_CAP))
+      setStatus(generating ? 'running' : 'idle')
+      const hist = await api.readHistory(sel.wsDir, sel.sessionId, host, sel.wslUser, HISTORY_RENDER_CAP)
+      setMessages(hist)
       // P2.4：重开的内置（Windows）会话立即 idle 起进程（priming /model）→ init 回填
       // settings → 状态栏三切换器/用量环打开即显示（幂等：活着就不重起）。失败静默，
       // 首条 send 仍可走 startSession 兜底。
@@ -608,6 +633,7 @@ export default function App(): JSX.Element {
       // 后台会话也要更新它的圆点（否则"需要确认"的蓝圆在没选中的会话上永远不亮）。
       // 所以 state 先于"是否选中会话"的守卫处理，无条件应用。
       if (ev.type === 'state') {
+        sessStateRef.current = { ...sessStateRef.current, [ev.sessionId]: ev.state }
         setSessionState((prev) => ({ ...prev, [ev.sessionId]: ev.state }))
         return
       }
@@ -675,15 +701,8 @@ export default function App(): JSX.Element {
         // subagent-delta / subagent-end：旁聊不显示子代理运行日志，直接吞掉。
         return
       }
-      // P2B①：主循环流式增量 → 流式气泡（累积，完整消息到达清空）。
-      if (ev.type === 'partial') {
-        setStream((prev) => ({
-          text: ev.text ?? prev?.text ?? '',
-          thinking: ev.thinking ?? prev?.thinking ?? ''
-        }))
-        return
-      }
       // P2B③：子代理内流增量 → 运行日志（尾部 ~4KB）。
+      // 按 toolUseId 分桶、与选中会话无关：切走再切回日志仍完整，故放在选中守卫之前。
       if (ev.type === 'subagent-delta') {
         setSubagentLog((prev) => {
           const cur = (prev[ev.toolUseId] ?? '') + (ev.text ?? '')
@@ -715,11 +734,30 @@ export default function App(): JSX.Element {
       // 新会话：sessionId 还没回填（空），采纳第一个带真实 id 的事件
       let curId = sel.sessionId
       if (!curId && ev.sessionId) {
+        // 只采纳"从没见过"的事件来源。A 在后台跑时新建 B，空窗期里 A 的事件会先到 ——
+        // 认成 B 的 id 后 B 永久串到 A，且 init 回填的 selectionRef===selObj 判断也随之失效。
+        if (foreignIdsRef.current.has(ev.sessionId)) {
+          return
+        }
         curId = ev.sessionId
         selectionRef.current = { ...sel, sessionId: curId }
         setSelection((p) => (p ? { ...p, sessionId: curId } : p))
       }
-      if (ev.sessionId !== curId) return
+      if (ev.sessionId !== curId) {
+        // 非选中会话的事件：记下它的 id（它属于"别人"，以后不能被新会话采纳）
+        if (ev.sessionId) foreignIdsRef.current.add(ev.sessionId)
+        return
+      }
+      // P2B①：主循环流式增量 → 流式气泡。必须在选中守卫之后：partial 是按会话发的，
+      // 不过滤的话后台会话 A 的思考/正文会流进当前显示的 B 的气泡（串台）。
+      // partial 是累积快照而非增量，切走期间丢掉的会在切回后的下一帧（~60ms）补全，无损。
+      if (ev.type === 'partial') {
+        setStream((prev) => ({
+          text: ev.text ?? prev?.text ?? '',
+          thinking: ev.thinking ?? prev?.thinking ?? ''
+        }))
+        return
+      }
       if (ev.type === 'event') {
         setMessages((prev) => [...prev, ev.event])
         // P2B①：完整 assistant 消息到达 → 清流式气泡（真实消息替换，无跳变）
@@ -753,6 +791,10 @@ export default function App(): JSX.Element {
   // P2B①：切会话清流式气泡（避免上个会话的流式文本串到新会话）。
   useEffect(() => {
     setStream(null)
+    // 刚切走的会话从现在起是"别人"：它的事件不能再被空 id 的新会话采纳
+    const prev = prevSelIdRef.current
+    if (prev && prev !== selection?.sessionId) foreignIdsRef.current.add(prev)
+    prevSelIdRef.current = selection?.sessionId ?? ''
   }, [selection?.sessionId])
 
   // P2：切会话时拉一次 settings（状态栏三切换器）+ 上下文用量（环）。
@@ -846,6 +888,9 @@ export default function App(): JSX.Element {
     (cwd: string, host: HostKind, extraArgs?: string[], settingsPath?: string, wslUser?: string, fullPermissions?: boolean, maxBudgetUsd?: number) => {
       setShowNew(false)
       setNewInDir(null)
+      // 新会话不可能在生成：清掉上个视图残留的 busy（别的会话生成中新建会话，busy
+      // 不清会带着"停止"按钮和思考气泡过来，且来源会话 idle 事件被 sid 守卫丢弃后卡死）
+      setBusy(false)
       if (host === 'ssh') {
         // SSH 暂不支持终端驱动：回落到内置（等首条消息才起进程）
         setSelection({ wsDir: '', cwd, sessionId: '', title: '新会话', host, extraArgs, settingsPath, fullPermissions, maxBudgetUsd, mode: 'visual' })
@@ -1147,12 +1192,19 @@ export default function App(): JSX.Element {
         // 新建会话（非 resume）：把 extraArgs + settingsPath + fullPermissions + maxBudgetUsd 落 sidecar。
         // 这是"首条消息触发 startSession"路径的兜底持久化——覆盖 TUI 建→切内置→首条消息 这类
         // 既不走 ptyAdopt（pty 已被停）也不走 idle 回填 的流程。resume 已有 sidecar，不重复写。
-        if (!sel.sessionId && (sel.extraArgs?.length || sel.settingsPath || sel.fullPermissions || sel.maxBudgetUsd)) {
+        // mode 也要落：新建时点过"内置"但 id 未回填（switchToBuiltin 里 saveMeta 被空 id 挡掉），
+        // 不落的话之后从侧栏重开会按默认模式当终端打开（起 pty、不读聊天历史）。
+        const wantVisual = sel.mode === 'visual'
+        if (
+          !sel.sessionId &&
+          (wantVisual || sel.extraArgs?.length || sel.settingsPath || sel.fullPermissions || sel.maxBudgetUsd)
+        ) {
           const wsDir = sel.cwd.replace(/[^a-zA-Z0-9]/g, '-')
           api.saveMeta(
             wsDir,
             id,
             {
+              ...(wantVisual ? { mode: 'visual' } : {}),
               ...(sel.extraArgs?.length ? { extraArgs: sel.extraArgs } : {}),
               ...(sel.settingsPath ? { settingsPath: sel.settingsPath } : {}),
               ...(sel.fullPermissions ? { fullPermissions: true } : {}),
