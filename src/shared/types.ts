@@ -183,6 +183,9 @@ export interface ChatMessage {
   timestamp?: number
   // result 事件的每轮性能指标（live 由 claude.ts 算、历史由 readHistory 后处理算）
   metrics?: TurnMetrics
+  // "已停止"：result = 用户点"停止"中止的那一轮（live 才标）；user = CLI 落的
+  // "[Request interrupted by user]" 标记消息（历史里也有）。都不画成常规样式。
+  interrupted?: boolean
 }
 
 // 每轮性能指标（相邻两条 result 的 usage 是累计值，做差得本轮）
@@ -286,6 +289,18 @@ export type LiveEvent =
   | { type: 'subagent-end'; sessionId: string; toolUseId: string } // P2B：子代理 tool_result 到达
   | { type: 'settings'; sessionId: string; settings: SessionSettings } // P2：状态栏数据同步（init 回填 / 切换后 / status 变更）
   | { type: 'background-tasks'; sessionId: string; tasks: BgTask[] } // P3：后台任务面板（REPLACE 语义，空 = 无后台任务）
+  // 远端（WSL/SSH）会话点开时的连接准备进度：首装远端包要几十秒，UI 显示"正在准备"。
+  // 没有 sessionId（会话还没起来），只发给"正在等这条连接起来"的那次 start/startIdle 的发起方窗口。
+  | { type: 'remote-progress'; progress: RemoteProgress } // 见下方 RemoteProgress
+
+// 远端连接准备阶段（remote.ts onRemoteProgress）。download 带 received/total 字节数。
+export interface RemoteProgress {
+  stage: 'check' | 'upload' | 'download' | 'push' | 'extract' | 'npm' | 'launch' | 'done'
+  label: string
+  received?: number
+  total?: number
+  detail?: string
+}
 
 export type SessionStatus = 'idle' | 'running' | 'waiting-permission' | 'error' | 'stopped'
 

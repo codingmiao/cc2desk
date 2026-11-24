@@ -6,6 +6,7 @@ import type {
   HostKind,
   LiveEvent,
   PermissionRequest,
+  RemoteProgress,
   SessionSettings,
   SessionStatus,
   TaskState,
@@ -13,7 +14,7 @@ import type {
 } from '../../shared/types'
 import { HISTORY_RENDER_CAP } from '../../shared/types'
 import { Sidebar, type SessionAction, type SessionSel } from './Sidebar'
-import { ChatView } from './ChatView'
+import { ChatView, type Preparing } from './ChatView'
 import { SideChat, type SideChatMode } from './SideChat'
 import { NewSessionModal } from './NewSessionModal'
 import { Terminal } from './Terminal'
@@ -179,6 +180,62 @@ export default function App(): JSX.Element {
   const selectionRef = useRef<Selection | null>(null)
   // P2.4 新内置会话的 idle 起进程 promise（打开即 priming）：send() 在 id 回填前的竞态守卫
   const newIdleRef = useRef<Promise<string> | null>(null)
+  // 会话标题跟着列表走：新建时是"新会话"，首条消息后列表给出真实标题（首条用户消息前
+  // 60 字）。selection 里的标题是点开那一刻冻结的，不查列表页眉就一直显示"新会话"。
+  const titleOf = (sel: Selection | null): string => {
+    if (!sel || !sel.sessionId || (sel.title && sel.title !== '新会话')) return sel?.title ?? ''
+    for (const w of workspacesRef.current) {
+      const s = w.sessions.find((x) => x.sessionId === sel.sessionId)
+      if (s && s.title && s.title !== '(无标题)') return s.title
+    }
+    return sel.title
+  }
+  // 远端（WSL/SSH）会话连接准备横幅：since = 开始时间，progress = 主进程最新阶段。
+  // 首装远端包要几十秒（下载 + 推送 + 解压），之前这段时间界面完全空白。
+  const [preparing, setPreparing] = useState<Preparing | null>(null)
+  const PREPARING0: RemoteProgress = { stage: 'check', label: '连接远端' }
+  const errText = (e: unknown): string =>
+    String((e && typeof e === 'object' && 'message' in e ? (e as { message?: unknown }).message : e) || e).replace(
+      /^Error invoking remote method '[^']+': (Error: )?/,
+      ''
+    )
+  // idle 起进程的进度/失败收尾。fatal = 新建的会话（进程起不来这个会话就没了，要红条 +
+  // 置 error）；非 fatal = 重开的已有会话（历史还能看，首条 send 仍走 startSession 兜底，
+  // 只提示不置 error）。以前两条路的失败都被静默吞掉：WSL 没装 Node 时界面什么都不显示。
+  // 新建会话的"还是当前选中"判断：idle 起进程期间 selectionRef.current 会被换成派生对象
+  // （init 事件回填 id、then 回填），不能用对象恒等——否则成功后横幅永远收不掉、发送一直
+  // 禁用。resolve 前看"还是这条空 id 的新会话"，resolve 后看 id。
+  const isNewSel =
+    (selObj: Selection) =>
+    (id?: string): boolean => {
+      const c = selectionRef.current
+      if (!c) return false
+      if (id) return c.sessionId === id
+      return c === selObj || (!c.sessionId && c.cwd === selObj.cwd && c.host === selObj.host && c.mode === selObj.mode)
+    }
+  // 正在被 track 的那条准备的归属判定。remote-progress 事件不带 sessionId（主进程按连接
+  // 上报），而 preparing 是视图级全局态：用户在远端首装期间切到别的会话后，后续进度事件
+  // 不能把横幅重新立到别人头上（会连带禁用发送）。
+  const prepOwnerRef = useRef<((id?: string) => boolean) | null>(null)
+  const trackIdle = useCallback((p: Promise<string>, fatal: boolean, isCurrent: (id?: string) => boolean) => {
+    prepOwnerRef.current = isCurrent
+    setPreparing({ since: Date.now(), progress: PREPARING0 })
+    void p.then(
+      (id: string) => {
+        if (prepOwnerRef.current === isCurrent) prepOwnerRef.current = null
+        if (isCurrent(id) && (newIdleRef.current === p || !newIdleRef.current)) setPreparing(null)
+      },
+      (e: unknown) => {
+        if (prepOwnerRef.current === isCurrent) prepOwnerRef.current = null
+        if (newIdleRef.current === p) newIdleRef.current = null
+        if (!isCurrent()) return // 用户已切走：别把错误挂到别的会话上
+        setPreparing(null)
+        setErrMsg(errText(e))
+        if (fatal) setStatus('error')
+      }
+    )
+    return p
+  }, [])
   // "别人的"会话 id：发过事件但不是当前选中会话的会话（含刚切走的那个）。
   // 新会话回填 id 时只采纳从没见过的来源，防止把后台会话的事件认成新会话的（串台）。
   const foreignIdsRef = useRef(new Set<string>())
@@ -617,6 +674,7 @@ export default function App(): JSX.Element {
       const generating = st === 'running' || st === 'needs-confirm'
       setBusy(generating)
       setErrMsg('')
+      setPreparing(null)
       // 打开模式 = effectiveMode。终端：非 SSH 且有 sessionId 的会话，进终端
       // （<Terminal> 挂载时幂等起 pty --resume）。内置：读历史；SSH 会话终端不支持 → 只读内置。
       const wantTerminal = effectiveMode === 'tui'
@@ -632,22 +690,26 @@ export default function App(): JSX.Element {
       const hist = await api.readHistory(sel.wsDir, sel.sessionId, host, sel.wslUser, HISTORY_RENDER_CAP)
       setMessages(hist)
       // P2.4：重开的内置（Windows）会话立即 idle 起进程（priming /model）→ init 回填
-      // settings → 状态栏三切换器/用量环打开即显示（幂等：活着就不重起）。失败静默，
-      // 首条 send 仍可走 startSession 兜底。WSL/SSH 同样处理——主进程会委托远端 daemon。
+      // settings → 状态栏三切换器/用量环打开即显示（幂等：活着就不重起）。失败给提示
+      // （不置 error），首条 send 仍可走 startSession 兜底。WSL/SSH 同样处理——主进程会
+      // 委托远端 daemon；远端首装期间显示"正在准备"横幅（remote-progress 事件）。
       if (sel.sessionId) {
-        void api
-          .startSessionIdle({
-            host,
-            cwd: sel.cwd,
-            resumeId: sel.sessionId,
-            extraArgs: sel.extraArgs,
-            settingsPath: sel.settingsPath,
-            wslUser: sel.wslUser,
-            sshHost: sel.sshHost,
-            fullPermissions: sel.fullPermissions,
-            maxBudgetUsd: sel.maxBudgetUsd
-          })
-          .catch(() => {})
+        const p = api.startSessionIdle({
+          host,
+          cwd: sel.cwd,
+          resumeId: sel.sessionId,
+          extraArgs: sel.extraArgs,
+          settingsPath: sel.settingsPath,
+          wslUser: sel.wslUser,
+          sshHost: sel.sshHost,
+          fullPermissions: sel.fullPermissions,
+          maxBudgetUsd: sel.maxBudgetUsd
+        }) as Promise<string>
+        if (host === 'windows') {
+          void p.catch(() => {})
+        } else {
+          void trackIdle(p, false, () => selectionRef.current?.sessionId === sel.sessionId).catch(() => {})
+        }
       }
     },
     []
@@ -656,6 +718,20 @@ export default function App(): JSX.Element {
   // 实时事件接线（只建一次）
   useEffect(() => {
     const off = api.onEvent((ev: LiveEvent) => {
+      // 远端连接准备进度（没有 sessionId：只发给正在等这条连接的 start/startIdle 发起方）。
+      // done 之后会话 init 还要一两秒，横幅换成"启动会话"，等 promise 落定才收。
+      if (ev.type === 'remote-progress') {
+        // 只有当前选中的还是发起这次准备的那条会话才更新横幅（切走了就当没看见）。
+        // 注意不传 id：isCurrent(id) 的语义是"这个 id 是不是当前选中的"，把当前选中的 id 传进去恒真。
+        const owner = prepOwnerRef.current
+        if (!owner || !owner()) return
+        const progress = ev.progress
+        setPreparing((prev) => {
+          if (progress.stage === 'done') return prev ? { ...prev, progress: { stage: 'launch', label: '启动会话' } } : null
+          return { since: prev?.since ?? Date.now(), progress }
+        })
+        return
+      }
       // state 事件是"每会话"的（驱动侧边栏圆点），跟"当前选中谁"无关 ——
       // 后台会话也要更新它的圆点（否则"需要确认"的蓝圆在没选中的会话上永远不亮）。
       // 所以 state 先于"是否选中会话"的守卫处理，无条件应用。
@@ -927,6 +1003,7 @@ export default function App(): JSX.Element {
         setMessages([])
         setStatus('idle')
         setErrMsg('')
+        setPreparing({ since: Date.now(), progress: PREPARING0 })
         const p = api.startSessionIdle({ host, cwd, extraArgs, settingsPath, wslUser: wslUser || undefined, sshHost, fullPermissions, maxBudgetUsd }) as Promise<string>
         newIdleRef.current = p
         void p
@@ -941,6 +1018,7 @@ export default function App(): JSX.Element {
           .catch(() => {
             newIdleRef.current = null
           })
+        trackIdle(p, true, isNewSel(selObj))
         return
       }
       // 默认可视化：不起 pty。P2.4：Windows / WSL 立即 idle 起进程（priming /model，
@@ -953,6 +1031,7 @@ export default function App(): JSX.Element {
         setMessages([])
         setStatus('idle')
         setErrMsg('')
+        setPreparing(null)
         if (host === 'windows' || host === 'wsl') {
           const p = api.startSessionIdle({ host, cwd, extraArgs, settingsPath, wslUser: wslUser || undefined, fullPermissions, maxBudgetUsd }) as Promise<string>
           newIdleRef.current = p
@@ -986,6 +1065,8 @@ export default function App(): JSX.Element {
             .catch(() => {
               newIdleRef.current = null
             })
+          if (host === 'wsl') trackIdle(p, true, isNewSel(selObj))
+          else void p.catch(() => {})
         }
         return
       }
@@ -1014,6 +1095,7 @@ export default function App(): JSX.Element {
       setMessages([])
       setStatus('running')
       setErrMsg('')
+      setPreparing(null)
       // 新目录首次起 claude 会问「是否信任此目录」：给一条瞬时提示（用户在终端里确认即可）
       setTrustHint(true)
     },
@@ -1463,6 +1545,7 @@ export default function App(): JSX.Element {
               status={status}
               busy={busy}
               errMsg={errMsg}
+              preparing={preparing}
               input={input}
               setInput={setInput}
               onSend={send}
@@ -1472,7 +1555,7 @@ export default function App(): JSX.Element {
               hasSelection={!!selection}
               readOnly={false}
               visible={!currentIsTerminal}
-              title={selection?.title ?? ''}
+              title={titleOf(selection)}
               cwd={selection?.cwd ?? ''}
               host={selection?.host ?? 'windows'}
               wslUser={selection?.wslUser}
@@ -1523,11 +1606,12 @@ export default function App(): JSX.Element {
             return (
               <div key={key} className={`pane tui-wrap ${isCur ? '' : 'hidden'}`}>
                 <div className="chat-head">
-                  <span className="title">{sel.title || '新会话'}</span>
+                  <span className="title">{titleOf(sel) || '新会话'}</span>
                 </div>
                 {trustHint && isCur && (
                   <div className="trust-hint">
-                    新目录首次使用：若终端提示「是否信任此目录」，请在终端里按 1 / Enter 确认。
+                    新目录首次使用：终端里会问「Do you trust the files in this folder?」—— 默认选中的是「No,
+                    exit」，直接按 Enter 会退出；请先按 ↓ 选中「Yes, I trust this folder」再按 Enter。
                     <button className="trust-hint-x" onClick={() => setTrustHint(false)}>
                       知道了
                     </button>

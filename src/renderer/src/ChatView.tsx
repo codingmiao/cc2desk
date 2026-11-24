@@ -7,6 +7,7 @@ import type {
   HostKind,
   McpServerInfo,
   PermissionRequest,
+  RemoteProgress,
   RoundChange,
   SessionSettings,
   SessionStatus,
@@ -28,11 +29,54 @@ import { detectTrigger } from './trigger'
 import { ContextMenu } from './ContextMenu'
 import { copyText, pasteText } from './clipboard'
 
+// 远端会话连接准备中（since = 开始时间戳；progress = 主进程最新上报的阶段）
+export interface Preparing {
+  since: number
+  progress: RemoteProgress
+}
+
+// 准备横幅：阶段文字 + 已用秒数；下载阶段带进度条（received/total 字节）。
+// 已用秒数自己计时（1s tick），不依赖主进程上报频率。
+function PreparingBanner({ since, progress }: Preparing) {
+  const [, tick] = useState(0)
+  useEffect(() => {
+    const t = setInterval(() => tick((n) => n + 1), 1000)
+    return () => clearInterval(t)
+  }, [])
+  const elapsed = Math.max(0, Math.round((Date.now() - since) / 1000))
+  const dl = progress.stage === 'download' && progress.total
+  const pct = dl && progress.received ? Math.min(100, Math.floor((progress.received / progress.total!) * 100)) : null
+  const mb = (n: number) => (n / 1048576).toFixed(1)
+  // 文件名去掉 "-<sdk 版本>.tgz"（bin-linux-x64-0.3.328.tgz → bin-linux-x64），给进度数字留位置
+  const fname = (progress.detail ?? '').replace(/-[\d.]+\.tgz$/, '')
+  const detail = dl
+    ? `${fname} ${progress.received ? mb(progress.received) : '0.0'} / ${mb(progress.total!)} MB`
+    : fname // push 阶段的 detail 是完整包名，同样去掉版本后缀
+  const slow = elapsed >= 30 && progress.stage === 'npm'
+  return (
+    <div className="preparing-banner" data-stage={progress.stage}>
+      <span className="preparing-spin" />
+      <span className="preparing-label">
+        {progress.stage === 'npm' ? '远端安装依赖（首次需要几分钟，远端需能访问 npm）' : progress.label}
+        {detail && <span className="preparing-detail"> · {detail}</span>}
+        {slow && '，请耐心等待'}
+      </span>
+      <span className="preparing-elapsed">{elapsed}s</span>
+      {dl && (
+        <span className="preparing-bar">
+          <span className="preparing-bar-fill" style={{ width: `${pct ?? 0}%` }} />
+        </span>
+      )}
+    </div>
+  )
+}
+
 interface Props {
   messages: ChatMessage[]
   status: SessionStatus
   busy: boolean
   errMsg: string
+  preparing?: Preparing | null
   input: string
   setInput: (s: string) => void
   onSend: (override?: string) => void
@@ -157,7 +201,7 @@ function ctxColor(c: { id?: string; name: string; color?: string }): string {
 }
 
 // 每轮指标角标（替换原 $cost）
-function MetricsLine({ m }: { m: TurnMetrics }): JSX.Element {
+function MetricsLine({ m, interrupted }: { m: TurnMetrics; interrupted?: boolean }): JSX.Element {
   const parts: string[] = [fmtMs(m.durationMs), `↑${fmtTokens(m.inTokens)} ↓${fmtTokens(m.outTokens)}`]
   if (m.cacheHitRate != null) parts.push(`缓存命中 ${Math.round(m.cacheHitRate * 100)}%`)
   if (m.tps != null) parts.push(`${Math.round(m.tps)} tok/s`)
@@ -166,7 +210,7 @@ function MetricsLine({ m }: { m: TurnMetrics }): JSX.Element {
   const detail = `输入 ${m.inTokens} · 输出 ${m.outTokens} · 缓存写 ${m.cacheWrite} · 缓存读 ${m.cacheRead} · API ${fmtMs(m.apiMs)}`
   return (
     <div className="result-line" title={detail}>
-      ✓ 完成 · {parts.join(' · ')}
+      {interrupted ? '■ 已停止' : '✓ 完成'} · {parts.join(' · ')}
       {m.retries > 0 && <span className="retry-badge"> ↻ 重试×{m.retries}</span>}
     </div>
   )
@@ -909,9 +953,24 @@ function ctxWarn(u: ContextUsage): boolean {
 // 迷你环（28px，百分比居中；点击展开明细）
 function ContextRingMini({ usage, onClick }: { usage: ContextUsage | null; onClick: () => void }): JSX.Element {
   if (!usage || usage.maxTokens <= 0) {
+    // 还没有用量数据（刚打开的历史会话，要等一轮回复）：画空环。此前用 "◔ —" 字符，
+    // 这个字形在界面上渲染得像个 "0"，容易被读成 0%。
     return (
-      <button className="ctx-mini ctx-none" onClick={onClick} title="上下文用量不可用">
-        ◔ —
+      <button className="ctx-mini ctx-none" onClick={onClick} title="上下文用量：下一轮回复后显示">
+        <svg width="28" height="28" viewBox="0 0 28 28">
+          <circle cx={14} cy={14} r={11} fill="none" stroke="var(--c2d-border)" strokeWidth={3} />
+          <circle
+            cx={14}
+            cy={14}
+            r={11}
+            fill="none"
+            stroke="var(--c2d-border-strong)"
+            strokeWidth={3}
+            strokeDasharray="7 62.2"
+            strokeLinecap="round"
+            transform="rotate(-90 14 14)"
+          />
+        </svg>
       </button>
     )
   }
@@ -1292,9 +1351,12 @@ export const Message = memo(function Message({
   onOpenFile,
   subagentLog,
   latestTodoId,
-  roundChange
+  roundChange,
+  stopDup
 }: {
   m: ChatMessage
+  // 本条是"已停止"标记且紧跟一条 interrupted 的 result → 本条不画（避免两个"已停止"）
+  stopDup?: boolean
   onOpenFile?: (p: string, l?: number) => void
   // 该消息自己 toolUseId 对应的子代理日志（原始字符串，memo 友好）
   subagentLog?: string
@@ -1317,7 +1379,11 @@ export const Message = memo(function Message({
       return <BudgetLine cost={m.cost} />
     }
     // P2：每轮指标角标（无 metrics 的旧消息回落纯"✓ 完成"；$cost 永久丢弃）
-    const metrics = m.metrics ? <MetricsLine m={m.metrics} /> : <div className="result-line">✓ 完成</div>
+    const metrics = m.metrics ? (
+      <MetricsLine m={m.metrics} interrupted={m.interrupted} />
+    ) : (
+      <div className="result-line">{m.interrupted ? '■ 已停止' : '✓ 完成'}</div>
+    )
     // P3：本轮有 Edit/Write → 变更摘要卡（在指标行上方）
     if (roundChange) return (
       <>
@@ -1336,6 +1402,13 @@ export const Message = memo(function Message({
         latestTodo={m.id === latestTodoId}
       />
     )
+  }
+  // 用户点"停止"后 CLI 落的标记（"[Request interrupted by user]"）：不是用户打的话，不画成"你"气泡，
+  // 而是和结果行同款的细线"已停止"。live 路径紧跟其后还有一条带 interrupted 的 result（"已停止 · 指标"），
+  // 那就只留结果行，不重复。
+  if (m.kind === 'user' && m.interrupted) {
+    if (stopDup) return null
+    return <div className="result-line">■ 已停止</div>
   }
   const isUser = m.kind === 'user'
   return (
@@ -1441,6 +1514,7 @@ export function ChatView({
   bottomRef,
   hasSelection,
   readOnly,
+  preparing,
   visible,
   title,
   cwd,
@@ -1851,6 +1925,8 @@ export function ChatView({
     // busy 中不发送（与按钮一致：生成中按钮已换成"停止"）。保留输入不清空。
     // 键盘 Enter 若不拦，会在运行中的回合里再压一条消息进泵（与 UI 意图相悖）。
     if (busy) return
+    // 远端环境准备中：进程还没起来，发了也没人接（与按钮 disabled 一致）
+    if (preparing) return
     const t = input.trim()
     if (t) setHistory((h) => [t, ...h])
     onSend()
@@ -1980,7 +2056,9 @@ export function ChatView({
 
   const placeholder = readOnly
     ? '只读模式 · 暂不能继续对话'
-    : busy
+    : preparing
+      ? '正在准备远端运行环境… 可以先输入，就绪后再发送'
+      : busy
       ? '正在生成… 点停止可中断'
       : hasSelection
         ? '输入消息，/ 命令，Enter 发送，Shift+Enter 换行'
@@ -2071,6 +2149,7 @@ export function ChatView({
           ⚠ {errMsg}
         </div>
       )}
+      {preparing && <PreparingBanner {...preparing} />}
       {/* P3 会话摘要面板（顶部抽屉，受控展开；有文件操作时显示） */}
       {sessionSummary && summaryOpen && (
         <SessionSummaryPanel
@@ -2136,11 +2215,14 @@ export function ChatView({
             <div>从左侧选一个会话，或点"+ 新建会话"开始。</div>
           </div>
         )}
-        {messages.map((m) => (
+        {messages.map((m, i) => (
           <Message
             key={m.id}
             m={m}
             onOpenFile={onOpenFile}
+            stopDup={
+              m.kind === 'user' && !!m.interrupted && messages[i + 1]?.kind === 'result' && !!messages[i + 1].interrupted
+            }
             // 只传该消息自己 toolUseId 对应的日志字符串（原始值）：别的子代理流式时
             // 本条引用不变 → memo 跳过，不再整列历史重渲染。
             subagentLog={m.kind === 'tool' && m.tool?.toolUseId ? subagentLog?.[m.tool.toolUseId] : undefined}
@@ -2344,7 +2426,7 @@ export function ChatView({
                 ⏹ 停止
               </button>
             ) : (
-              <button onClick={doSend} disabled={!hasSelection || readOnly || !input.trim()}>
+              <button onClick={doSend} disabled={!hasSelection || readOnly || !!preparing || !input.trim()}>
                 发送
               </button>
             )}

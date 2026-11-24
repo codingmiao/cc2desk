@@ -45,10 +45,15 @@ export function computeTurnMetrics(ev: any, retries: number, prevApiMs?: number)
 // user 消息落 jsonl。live 路径在 runMessageLoop 的 priming 分支整体吞掉（不 emit），但
 // 历史回放（readHistory）会把它渲染成"你"气泡——用户没打这些字，纯干扰。这里识别并丢弃。
 // 真实用户消息不会以这两个标记开头，故按前缀匹配安全。
-function isLocalCommandWrapper(c: unknown): boolean {
+export function isLocalCommandWrapper(c: unknown): boolean {
   if (typeof c === 'string') return c.startsWith('<local-command-caveat>') || c.startsWith('<command-name>')
   if (Array.isArray(c)) return c.some((b) => typeof b?.text === 'string' && (b.text.startsWith('<local-command-caveat>') || b.text.startsWith('<command-name>')))
   return false
+}
+
+// 用户点"停止"后 CLI 落的标记消息（render 成"已停止"细线，不是"你"气泡）
+export function isInterruptMarker(c: unknown): boolean {
+  return typeof c === 'string' && /^\[Request interrupted by user/.test(c)
 }
 
 // 把一条 jsonl 事件归一化成 0..n 条 ChatMessage（实时事件也复用这个）
@@ -62,7 +67,7 @@ export function parseEvent(ev: any): ChatMessage[] {
       // 本地命令包装（/model priming 等）：不渲染成"你"气泡
       if (isLocalCommandWrapper(c)) return []
       if (typeof c === 'string') {
-        return [{ id: uid, kind: 'user', text: c, timestamp: ts }]
+        return [{ id: uid, kind: 'user', text: c, timestamp: ts, interrupted: isInterruptMarker(c) ? true : undefined }]
       }
       if (Array.isArray(c)) {
         const out: ChatMessage[] = []
@@ -92,7 +97,13 @@ export function parseEvent(ev: any): ChatMessage[] {
               timestamp: ts
             })
           } else if (b?.type === 'text' && b.text) {
-            out.push({ id: `${uid}-t`, kind: 'user', text: String(b.text), timestamp: ts })
+            out.push({
+              id: `${uid}-t`,
+              kind: 'user',
+              text: String(b.text),
+              timestamp: ts,
+              interrupted: isInterruptMarker(b.text) ? true : undefined
+            })
           }
         }
         return out
@@ -142,6 +153,7 @@ export function parseEvent(ev: any): ChatMessage[] {
           id: `r${Math.random().toString(36).slice(2)}`,
           kind: 'result',
           subtype: ev.subtype,
+          interrupted: ev.interrupted === true ? true : undefined,
           cost: ev.total_cost_usd,
           usage: ev.usage,
           timestamp: ts

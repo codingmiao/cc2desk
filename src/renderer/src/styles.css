@@ -556,6 +556,57 @@ body {
   overflow: hidden;
   text-overflow: ellipsis;
 }
+/* 远端（WSL/SSH）会话连接准备横幅：composer 上方，阶段 + 已用秒数 + 下载进度条 */
+.chat .preparing-banner {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  padding: 8px 16px;
+  font-size: 12px;
+  color: var(--c2d-text);
+  background: var(--c2d-accent-soft);
+  border-bottom: 1px solid var(--c2d-border);
+  font-family: var(--c2d-font-mono);
+  white-space: nowrap;
+  overflow: hidden;
+}
+.preparing-spin {
+  flex: none;
+  width: 12px;
+  height: 12px;
+  border: 2px solid var(--c2d-border);
+  border-top-color: var(--c2d-accent, #58a6ff);
+  border-radius: 50%;
+  animation: spin 0.9s linear infinite;
+}
+.preparing-label {
+  /* 文字优先：窄窗口时让进度条收缩（见 .preparing-bar），不要把 "61.9 / 162.3 MB" 截成 "162.3 ..." */
+  flex: 0 0 auto;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+.preparing-detail {
+  color: var(--c2d-text-dim);
+}
+.preparing-elapsed {
+  flex: none;
+  margin-left: auto;
+  color: var(--c2d-text-dim);
+}
+.preparing-bar {
+  flex: 0 1 140px;
+  min-width: 48px;
+  height: 4px;
+  border-radius: 2px;
+  background: var(--c2d-border);
+  overflow: hidden;
+}
+.preparing-bar-fill {
+  display: block;
+  height: 100%;
+  background: var(--c2d-accent, #58a6ff);
+  transition: width 0.2s linear;
+}
 /* 权限卡片（内置模式）：composer 上方，工具名 + 说明 + input 摘要 + 三按钮 */
 .chat .perm-card {
   padding: 10px 16px;
@@ -3600,11 +3651,6 @@ body {
 .ctx-mini.warn .ctx-mini-num {
   color: var(--c2d-warn);
   font-weight: 700;
-}
-.ctx-mini.ctx-none {
-  font-size: 10px;
-  color: var(--c2d-text-faint);
-  font-family: var(--c2d-font-mono);
 }
 
 /* 用量明细浮层（迷你环点击展开；绝对定位挂在 sb-right 下） */

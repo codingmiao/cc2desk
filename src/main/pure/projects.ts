@@ -8,7 +8,7 @@ import os from 'os'
 import path from 'path'
 import { HISTORY_RENDER_CAP } from '../../shared/types'
 import type { ChatMessage, HostKind, SessionMeta, Workspace } from '../../shared/types'
-import { parseEvent, computeTurnMetrics } from './parse'
+import { parseEvent, computeTurnMetrics, isLocalCommandWrapper } from './parse'
 
 // projects 根：~/.claude/projects（daemon 在远端就是远端 home；主进程在 Windows 是
 // Windows home）。支持 CC2DESK_HOME 覆盖（纯 node 测试时绕开 electron）。
@@ -16,6 +16,19 @@ export function projectsRoot(override?: string): string {
   if (override) return override
   const home = process.env['CC2DESK_HOME'] || os.homedir()
   return path.join(home, '.claude', 'projects')
+}
+
+// 一条 user 消息能不能当标题（能 → 归一化空白后的前 60 字；不能 → null）。
+// 内置模式 idle 起进程会先发一条本地 /model 预热命令，CLI 把它落成
+// <local-command-caveat>… / <command-name>… 两条 user 消息——此前标题取"第一条 user 消息"，
+// 每个内置新建的会话在列表里都叫"<local-command-caveat>The command below was run directly in…"。
+// meta（isMeta）、后台任务通知、中断标记同理都不是用户打的话。
+function titleText(c: unknown): string | null {
+  const raw = typeof c === 'string' ? c : Array.isArray(c) ? String((c.find((b: any) => b?.type === 'text') || {}).text ?? '') : ''
+  const s = raw.replace(/\s+/g, ' ').trim()
+  if (!s || isLocalCommandWrapper(c)) return null
+  if (/^(<task-notification>|<local-command-stdout>|<system-reminder>|\[Request interrupted)/.test(s)) return null
+  return s.slice(0, 60)
 }
 
 // 从 jsonl 头部一次读出 title + cwd。
@@ -38,14 +51,9 @@ export async function readHead(file: string): Promise<{ title: string; cwd?: str
         continue
       }
       if (!cwd && typeof ev.cwd === 'string' && ev.cwd) cwd = ev.cwd
-      if (title === '(无标题)' && ev.type === 'user' && ev.message?.role === 'user') {
-        const c = ev.message.content
-        if (typeof c === 'string' && c) {
-          title = c.slice(0, 60)
-        } else if (Array.isArray(c)) {
-          const t = c.find((b: any) => b?.type === 'text')
-          if (t?.text) title = String(t.text).slice(0, 60)
-        }
+      if (title === '(无标题)' && ev.type === 'user' && ev.message?.role === 'user' && !ev.isMeta) {
+        const t = titleText(ev.message.content)
+        if (t) title = t
       }
       if (cwd && title !== '(无标题)') break // 两个都拿到，提前停
     }

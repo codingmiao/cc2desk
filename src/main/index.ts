@@ -40,7 +40,7 @@ import {
   stopBackgroundTask,
   getContextUsage
 } from './claude'
-import { remotePermRespond } from './remote'
+import { onRemoteProgress, remotePermRespond } from './remote'
 import { startPty, writePty, resizePty, stopPty, stopPtyBySession, stopAllPty, isPtyLive, livePtyIds, ptySessionId, adoptPty, sweepOrphanConhosts, sweepDeadParentConhosts } from './pty'
 import { readFile, statFile, isDir, completeFiles, writeFile, listDir, savePastedImage } from './files'
 import {
@@ -255,14 +255,25 @@ function registerIpc(): void {
     return readUserInputs(dir)
   })
 
+  // 远端（WSL/SSH）会话起进程期间，把连接准备进度（检查 → 下载远端包 → 推送 → 解压 →
+  // 启动）转给 renderer。进度按连接 key 上报，这里不区分：一次 start/startIdle 只会等一条
+  // 连接；起完（成功或失败）即退订，不会把别的窗口/会话的进度串进来。
+  const withRemoteProgress = <T>(opts: StartSessionOpts, fn: () => Promise<T>): Promise<T> => {
+    if (opts.host !== 'wsl' && opts.host !== 'ssh') return fn()
+    const off = onRemoteProgress((_key, progress) => sendToWin('session:event', { type: 'remote-progress', progress }))
+    return fn().finally(off)
+  }
+
   // 新建 / resume 会话（带第一条消息，等 init 拿到真实 session_id）
   ipcMain.handle('session:start', async (_e, opts: StartSessionOpts, firstMessage: string) => {
     console.log('[cc2desk] startSession', JSON.stringify(opts))
     try {
-      return await startSession(opts, firstMessage, (ev) => {
-        if (ev.type === 'error') console.log('[cc2desk] event-error', ev.message)
-        sendToWin('session:event', ev)
-      })
+      return await withRemoteProgress(opts, () =>
+        startSession(opts, firstMessage, (ev) => {
+          if (ev.type === 'error') console.log('[cc2desk] event-error', ev.message)
+          sendToWin('session:event', ev)
+        })
+      )
     } catch (e: any) {
       console.log('[cc2desk] startSession REJECT', e?.message)
       throw e
@@ -271,12 +282,14 @@ function registerIpc(): void {
 
   // 点开即起：resume 已有会话或全新会话（priming /model，不落 jsonl）。
   // 返回 session id：resume 立即回，新会话在 init 回填后回（renderer 拿它回填 selection）。
-  ipcMain.handle('session:startIdle', (_e, opts: StartSessionOpts) => {
-    return startSessionIdle(opts, (ev) => {
-      if (ev.type === 'error') console.log('[cc2desk] idle-error', ev.message)
-      sendToWin('session:event', ev)
-    })
-  })
+  ipcMain.handle('session:startIdle', (_e, opts: StartSessionOpts) =>
+    withRemoteProgress(opts, () =>
+      startSessionIdle(opts, (ev) => {
+        if (ev.type === 'error') console.log('[cc2desk] idle-error', ev.message)
+        sendToWin('session:event', ev)
+      })
+    )
+  )
 
   // 发送消息
   ipcMain.on('session:send', (_e, sessionId: string, text: string) => {

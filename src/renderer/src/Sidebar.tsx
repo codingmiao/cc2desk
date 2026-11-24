@@ -63,6 +63,18 @@ const STATUS_FILTERS: { key: StatusFilter; label: string }[] = [
   { key: 'completed', label: '已完成' }
 ]
 const STATUS_FILTER_KEY = 'cc2desk.sidebar.statusFilter'
+// 侧栏目录折叠状态：记"折叠了哪些目录"（目录 id = 项目目录名）。只增不减地持久化，
+// 目录被删掉后残留的 id 不碍事（查不到就当没折叠）。
+const COLLAPSED_KEY = 'cc2desk.sidebar.collapsed'
+function readCollapsed(): Set<string> {
+  try {
+    const a: unknown = JSON.parse(localStorage.getItem(COLLAPSED_KEY) || '[]')
+    return new Set(Array.isArray(a) ? a.filter((x): x is string => typeof x === 'string') : [])
+  } catch {
+    return new Set()
+  }
+}
+
 function readStatusFilter(): StatusFilter {
   try {
     const v = localStorage.getItem(STATUS_FILTER_KEY)
@@ -187,7 +199,11 @@ export function Sidebar({
       /* localStorage 不可用 → 仅本次会话生效 */
     }
   }
-  const [open, setOpen] = useState<Set<string>>(() => new Set(workspaces.map((w) => w.id)))
+  // 目录折叠状态记"用户折叠了哪些"（持久化到 localStorage），没记的一律展开。
+  // 以前是挂载时把当时已有的目录全塞进"展开集合"：列表是异步来的，本机目录先到、
+  // WSL 目录后到，后到的永远不在集合里 —— 重启后 WSL 目录组总是折叠着，刚建的会话
+  // 在侧栏里像是丢了。现在新目录默认展开，用户手动折叠过的跨重启保留。
+  const [collapsed, setCollapsed] = useState<Set<string>>(readCollapsed)
   // 右键菜单：multi = 打开菜单时是否处于多选态（决定菜单操作"这一个"还是"选中的 N 个"）
   const [menu, setMenu] = useState<{ x: number; y: number; sel: SessionSel; multi: boolean } | null>(null)
   const [dirMenu, setDirMenu] = useState<{ x: number; y: number; ws: Workspace } | null>(null)
@@ -207,13 +223,20 @@ export function Sidebar({
   )
 
   const toggle = (id: string) => {
-    setOpen((prev) => {
+    setCollapsed((prev) => {
       const n = new Set(prev)
       if (n.has(id)) n.delete(id)
       else n.add(id)
       return n
     })
   }
+  useEffect(() => {
+    try {
+      localStorage.setItem(COLLAPSED_KEY, JSON.stringify([...collapsed]))
+    } catch {
+      /* localStorage 不可用 → 仅本次会话生效 */
+    }
+  }, [collapsed])
 
   // 当前视图里所有可见会话（按显示顺序，跨目录展平）——Shift 范围选要用。
   const flatSessions = useMemo(() => {
@@ -221,6 +244,25 @@ export function Sidebar({
     for (const ws of shown) for (const s of ws.sessions) out.push({ ws, s })
     return out
   }, [shown])
+
+  // 当前会话自动定位：选中会话变化（新建 / 点开 / 通知跳转）时，确保它所在目录是展开的，
+  // 并把它滚进可视区。以前新建的 WSL 会话排在几十个本机目录下面，不展开也不滚，
+  // 新建完在侧栏里找不到 —— 像是会话丢了。
+  // 新会话要等首条消息落盘、列表刷新后才出现：没找到就等下次 shown 变化再找（locatedRef
+  // 只在成功定位后记下，同一个会话只定位一次，用户手动折叠/滚动不会被拽回去）。
+  const treeRef = useRef<HTMLDivElement>(null)
+  const locatedRef = useRef('')
+  const selId = selection?.sessionId ?? ''
+  useEffect(() => {
+    if (!selId || locatedRef.current === selId) return
+    const hit = shown.find((ws) => ws.sessions.some((s) => s.sessionId === selId))
+    if (!hit) return
+    locatedRef.current = selId
+    setCollapsed((prev) => (prev.has(hit.id) ? new Set([...prev].filter((x) => x !== hit.id)) : prev))
+    const scroll = () => treeRef.current?.querySelector(`.sess[data-sid="${CSS.escape(selId)}"]`)?.scrollIntoView({ block: 'nearest' })
+    requestAnimationFrame(scroll) // 目录原本是折叠的：等展开后的提交
+    setTimeout(scroll, 300)
+  }, [selId, shown])
 
   // 点会话（对齐常规文件管理器手感）：
   //   Ctrl/⌘+点 = 切换单个（选中加、已选减），并设为锚点
@@ -427,7 +469,7 @@ export function Sidebar({
           </button>
         </div>
       )}
-      <div className="tree">
+      <div className="tree" ref={treeRef}>
         {shown.length === 0 && (
           <div style={{ padding: 16, color: 'var(--text-faint)', fontSize: 13 }}>
             {statusFilter !== 'all'
@@ -440,7 +482,7 @@ export function Sidebar({
           </div>
         )}
         {shown.map((ws) => {
-          const isOpen = open.has(ws.id)
+          const isOpen = !collapsed.has(ws.id)
           return (
             <div key={ws.id} className={`ws ${isOpen ? 'open' : ''}`}>
               <div

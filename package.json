@@ -7,7 +7,7 @@
   "license": "MIT",
   "scripts": {
     "dev": "electron-vite dev",
-    "build": "electron-vite build",
+    "build": "electron-vite build && node scripts/build-daemon.mjs",
     "build:daemon": "node scripts/build-daemon.mjs",
     "start": "electron-vite preview",
     "typecheck": "tsc --noEmit",

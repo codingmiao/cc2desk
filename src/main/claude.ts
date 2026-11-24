@@ -72,6 +72,7 @@ interface LiveSession {
   settings?: { model: string; permissionMode: string; effort: string | null } // init 回填，切换后更新
   prevApiMs?: number // 上一条 result 的累计 duration_api_ms（做差得单轮 API 时间）
   retriesSinceResult: number // 两条 result 之间的 api_retry 次数
+  interruptedAt?: number // 点"停止"的时刻：其后第一条 result 标记成"已停止"（发新消息时清）
   // P2.4 priming：idle 起进程后推一条本地 /model 命令（零 API 成本、不落 jsonl）触发 init，
   // 让状态栏三切换器/用量环打开即显示。priming 轮的输出在 runMessageLoop 里整体吞掉。
   priming?: boolean
@@ -506,11 +507,16 @@ async function runMessageLoop(
       }
       // P2：result → 每轮指标（usage 单轮直用，duration_api_ms 累计做差）；api_retry 计数
       if (msg.type === 'result') {
+        // 用户点"停止"之后的第一条 result = 被中止的那一轮：标成"已停止"（SDK 照常给
+        // result + usage，不标的话 UI 显示"✓ 完成 · ↑0 ↓0"，像正常跑完）。
+        const interrupted = !!s.interruptedAt && Date.now() - s.interruptedAt < 60000
+        s.interruptedAt = 0
         const metrics = computeTurnMetrics(msg, s.retriesSinceResult, s.prevApiMs)
-        if (metrics) {
+        if (metrics || interrupted) {
           for (let i = msgs.length - 1; i >= 0; i--) {
             if (msgs[i].kind === 'result') {
-              msgs[i].metrics = metrics
+              if (metrics) msgs[i].metrics = metrics
+              if (interrupted) msgs[i].interrupted = true
               break
             }
           }
@@ -725,6 +731,7 @@ export function sendUserMessage(sessionId: string, text: string): void {
     return
   }
   if (s.status === 'idle' || s.status === 'running') setStatus(s, 'running')
+  s.interruptedAt = 0 // 新回合开始：上一轮没等到 result 的"停止"不再算数
   s.pump.push({ type: 'user', message: { role: 'user', content: text }, parent_tool_use_id: null })
   applyStreamEvent(s.id, 'UserPromptSubmit')
 }
@@ -744,6 +751,7 @@ export function stopSession(sessionId: string): void {
     remoteStop(sessionId) // 远端会话：daemon 侧同样先 deny 再 interrupt
     return
   }
+  s.interruptedAt = Date.now()
   const pending = s.pendingPerms
   if (pending.size) {
     for (const resolve of pending.values()) {

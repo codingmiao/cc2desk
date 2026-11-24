@@ -36,9 +36,12 @@ import type {
   ContextUsage,
   LiveEvent,
   PermissionRespond,
+  RemoteProgress,
   SessionSettings,
   StartSessionOpts
 } from '../shared/types'
+
+export type { RemoteProgress }
 
 // ---- 载体抽象（wsl.exe 子进程 / ssh2 shell 通道同构）----
 
@@ -62,8 +65,51 @@ interface WireAttach {
 type WireFactory = (
   onData: (chunk: string) => void,
   onExit: () => void,
-  onStderr: (chunk: string) => void
+  onStderr: (chunk: string) => void,
+  onProgress: (p: RemoteProgress) => void
 ) => Promise<WireAttach>
+
+// ---- 连接准备进度（首装远端包要几十秒到几分钟，UI 要有反馈）----
+
+const progressListeners = new Set<(key: string, p: RemoteProgress) => void>()
+
+// 订阅"某条连接（key = wsl:<user> / ssh:<name>）准备进度"。返回退订函数。
+export function onRemoteProgress(fn: (key: string, p: RemoteProgress) => void): () => void {
+  progressListeners.add(fn)
+  return () => {
+    progressListeners.delete(fn)
+  }
+}
+
+// 同阶段内的字节进度最多每 interval ms 报一次（下载是按 chunk 回调的，不节流会刷上千条 IPC）；
+// 阶段变化立即上报。
+function throttleProgress(fn: (p: RemoteProgress) => void, interval = 200): (p: RemoteProgress) => void {
+  let last = 0
+  let lastStage = ''
+  let timer: NodeJS.Timeout | null = null
+  const flush = () => {
+    timer = null
+    if (!pending) return
+    last = Date.now()
+    lastStage = pending.stage
+    const p = pending
+    pending = null
+    fn(p)
+  }
+  let pending: RemoteProgress | null = null
+  return (p) => {
+    pending = p
+    if (p.stage !== lastStage || p.stage === 'done' || Date.now() - last >= interval) {
+      if (timer) {
+        clearTimeout(timer)
+        timer = null
+      }
+      flush()
+    } else if (!timer) {
+      timer = setTimeout(flush, interval)
+    }
+  }
+}
 
 // ---- 连接（一台 host 一条）----
 
@@ -105,6 +151,7 @@ class RemoteConn {
         this.bindEmit(ev.sessionId)
         return
       }
+      if (ev.type === 'remote-progress') return // 只在本地产生，daemon 不该推；真推了也无处投递
       this.bindEmit(ev.sessionId)
       this.emitFor(ev.sessionId)?.(ev)
       return
@@ -144,15 +191,20 @@ class RemoteConn {
 
   private async doStart(): Promise<void> {
     this.dead = false
+    const report = (p: RemoteProgress) => {
+      for (const l of progressListeners) l(this.key, p)
+    }
     const att = await this.factory(
       (c) => this.reader.feed(c),
       () => this.onExit(),
-      (c) => process.stderr.write(`[remote:${this.key}] ${c}`)
+      (c) => process.stderr.write(`[remote:${this.key}] ${c}`),
+      throttleProgress(report)
     )
     this.attach = att
     this.wire = att.wire
 
     try {
+      report({ stage: 'launch', label: '启动远端守护进程' })
       const hello = await withTimeout(this.rpc('hello', { protocolVersion: REMOTE_PROTOCOL_VERSION }), 30000, 'hello 握手超时')
       const v = (hello as { version?: unknown })?.version
       if (typeof v !== 'string') throw new Error('hello 应答缺 version')
@@ -161,6 +213,7 @@ class RemoteConn {
       throw e instanceof Error ? e : new Error(String(e))
     }
     this.alive = true
+    report({ stage: 'done', label: '' })
   }
 
   private onExit(): void {
@@ -200,12 +253,12 @@ class RemoteConn {
 
 // WSL：安装器走 wslExecAsUser，daemon = wsl.exe 子进程。
 function wslFactory(user: string | undefined): WireFactory {
-  return async (onData, onExit, onStderr) => {
+  return async (onData, onExit, onStderr, onProgress) => {
     const distro = await wslDistro()
     if (!distro) throw new Error('未找到 WSL 发行版（wsl -l -v 无默认发行版）')
     const home = await wslHome(user)
     if (!home) throw new Error('WSL home 探测失败（wsl.exe 无响应）')
-    await ensureInstalledRun((cmd, stdin, ms) => wslExecAsUser(user, cmd, stdin, ms), home)
+    await ensureInstalledRun((cmd, stdin, ms) => wslExecAsUser(user, cmd, stdin, ms), home, onProgress)
 
     const userArgs = user ? ['-u', user] : []
     // bash -lc：登录 shell 才有 nvm 等注入的 PATH（node 不一定在 /usr/bin）。
@@ -239,7 +292,7 @@ function wslFactory(user: string | undefined): WireFactory {
 // SSH：一条 Client 连接承载全部——exec 跑安装器（run 留给后续读远端文件）+
 // shell 通道承载 NDJSON。断线（shell close / client error|close）→ onExit。
 function sshFactory(cfg: RemoteHostCfg): WireFactory {
-  return async (onData, onExit, onStderr) => {
+  return async (onData, onExit, onStderr, onProgress) => {
     const client = await sshConnect(cfg)
     let exited = false
     const fireExit = () => {
@@ -257,7 +310,7 @@ function sshFactory(cfg: RemoteHostCfg): WireFactory {
 
     const home = (await sshExec(client, 'printf %s "$HOME"', undefined, 15000)).stdout.trim()
     if (!home || !home.startsWith('/')) throw new Error(`SSH home 探测失败（${cfg.host}）`)
-    await ensureInstalledRun((cmd, stdin, ms) => sshExec(client, cmd, stdin, ms), home)
+    await ensureInstalledRun((cmd, stdin, ms) => sshExec(client, cmd, stdin, ms), home, onProgress)
 
     const shell: ClientChannel = await sshShell(client)
     shell.setEncoding('utf8')
@@ -548,8 +601,13 @@ function sdkVersion(): string {
 // 安装器（一次性，自动；bundle + SDK 版本都未变则秒过）。run = 目标主机的
 // 命令执行器（WSL = wslExecAsUser；SSH = 同一条 Client 上的 exec 通道），
 // home = 远端 $HOME。
-async function ensureInstalledRun(run: Runner, home: string): Promise<void> {
+async function ensureInstalledRun(
+  run: Runner,
+  home: string,
+  prog: (p: RemoteProgress) => void = () => {}
+): Promise<void> {
   // node ≥ 18？
+  prog({ stage: 'check', label: '检查远端环境' })
   const nv = await run('node --version')
   if (nv.code !== 0) throw new Error('远端未安装 Node.js（需要 ≥ 18），请先在远端安装 Node')
   const m = nv.stdout.trim().match(/^v(\d+)/)
@@ -588,6 +646,7 @@ async function ensureInstalledRun(run: Runner, home: string): Promise<void> {
     )
     if (r.code !== 0) throw new Error(`上传 ${name} 失败：${r.stderr.slice(-300)}`)
   }
+  prog({ stage: 'upload', label: '上传 cc2desk-serve' })
   await up('serve.mjs', fs.readFileSync(file, 'utf8'))
   await up('package.json', JSON.stringify(pkg, null, 2))
 
@@ -595,16 +654,20 @@ async function ensureInstalledRun(run: Runner, home: string): Promise<void> {
   // 任何一步失败（没有服务器地址 / 服务器上没有这个平台或 SDK 版本 / 校验不过 /
   // 包在该主机上跑不起来）→ 回落到远端 npm install。
   let mode: 'server' | 'npm' = 'npm'
+  let lastServerErr: unknown = '未配置更新服务器'
   if (sdk) {
     try {
-      await installFromServer(run, dir, sdk)
+      await installFromServer(run, dir, sdk, prog)
       mode = 'server'
     } catch (e) {
+      lastServerErr = e
       console.warn('[remote] 预编译远端包安装失败，回落 npm install：', errMsg(e))
     }
   }
   if (mode === 'npm') {
-    // npm install（首装较久：SDK 的 linux CLI 二进制数百 MB；依赖没变时 npm 秒过）
+    // npm install（首装较久：SDK 的 linux CLI 二进制数百 MB；依赖没变时 npm 秒过）。
+    // 横幅上带一句回落原因：用户得知道为什么这次特别慢（服务器不可达 / 没有这个平台的包）。
+    prog({ stage: 'npm', label: '远端 npm install（首次需要几分钟）', detail: `预编译包不可用（${friendlyServerErr(lastServerErr).slice(0, 120)}），改为远端直接安装` })
     const inst = await run(`cd ${shQuote(dir)} && npm install --omit=dev --no-audit --no-fund 2>&1`)
     if (inst.code !== 0) {
       throw new Error(`远端 npm install 失败：${inst.stdout.slice(-500) || inst.stderr.slice(-500)}`)
@@ -638,9 +701,30 @@ function errMsg(e: unknown): string {
   return e instanceof Error ? e.message : String(e)
 }
 
-async function installFromServer(run: Runner, dir: string, sdk: string): Promise<void> {
+// 回落到 npm 时横幅上显示的原因。errMsg 出来的是 Node 的裸错误串
+// （"connect ECONNREFUSED 127.0.0.1:20080"），用户看不懂 → 按常见错误码换成中文。
+export function friendlyServerErr(e: unknown): string {
+  const raw = errMsg(e)
+  const target = (raw.match(/(?:ECONNREFUSED|ETIMEDOUT|EHOSTUNREACH)\s+(\S+)/) || [])[1]
+  if (/ECONNREFUSED/.test(raw)) return `连不上更新服务器${target ? `（${target}）` : ''}`
+  if (/ETIMEDOUT|ESOCKETTIMEDOUT/.test(raw)) return `连接更新服务器超时${target ? `（${target}）` : ''}`
+  if (/EHOSTUNREACH|ENETUNREACH/.test(raw)) return `更新服务器不可达${target ? `（${target}）` : ''}`
+  if (/ENOTFOUND|EAI_AGAIN|getaddrinfo/.test(raw)) return '更新服务器域名解析失败'
+  if (/ECONNRESET|socket hang up|aborted/.test(raw)) return '更新服务器连接中断'
+  const st = raw.match(/HTTP\s*(\d{3})/)
+  if (st) return `更新服务器返回 HTTP ${st[1]}`
+  return raw
+}
+
+async function installFromServer(
+  run: Runner,
+  dir: string,
+  sdk: string,
+  prog: (p: RemoteProgress) => void = () => {}
+): Promise<void> {
   const base = updateBaseUrl()
   if (!base) throw new Error('没有更新服务器地址')
+  prog({ stage: 'download', label: '读取远端包索引', detail: 'index.json' })
   const idx = parseRemoteIndex(await fetchText(`${base}/remote/index.json?t=${Date.now()}`), UPDATE_PUBKEY_SPKI_B64)
   const det = await run(DETECT_PLATFORM)
   const plat = det.stdout.trim().split(/\s+/).pop() || ''
@@ -653,8 +737,13 @@ async function installFromServer(run: Runner, dir: string, sdk: string): Promise
 
   // 下到本机内存、校验、原样推给远端（远端只需要能连到 cc2desk，不需要出网）
   const push = async (f: { file: string; size: number; sha256: string }) => {
-    const buf = await fetchVerified(`${base}/remote/${f.file}`, f.size, f.sha256, f.file)
+    const mb = (n: number) => (n / 1048576).toFixed(1)
+    const buf = await fetchVerified(`${base}/remote/${f.file}`, f.size, f.sha256, f.file, (n) =>
+      prog({ stage: 'download', label: '下载远端运行包', detail: f.file, received: n, total: f.size })
+    )
+    prog({ stage: 'download', label: '下载远端运行包', detail: f.file, received: buf.length, total: f.size })
     const part = `${dir}/.dl/${f.file}.part`
+    prog({ stage: 'push', label: `推送到远端 ${mb(buf.length)} MB`, detail: f.file })
     const r = await run(
       `mkdir -p ${shQuote(`${dir}/.dl`)} && cat > ${shQuote(part)} && echo ${shQuote(`${f.sha256}  ${part}`)} | sha256sum -c - >/dev/null && echo RECEIVED`,
       buf
@@ -684,6 +773,7 @@ async function installFromServer(run: Runner, dir: string, sdk: string): Promise
   }
 
   async function extract(): Promise<void> {
+    prog({ stage: 'extract', label: '远端解压并校验运行包' })
     const x = await run(
       [
         'set -e',

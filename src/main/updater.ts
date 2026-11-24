@@ -395,15 +395,24 @@ export function updateBaseUrl(): string {
 
 // 整个下到内存并校验 sha256（远端包：百 MB 级 tar.gz，由 cc2desk 下完再推给远端，
 // 所以不落盘）。任何一处不对抛 UpdateError。
-export async function fetchVerified(url: string, size: number, sha256: string, label: string): Promise<Buffer> {
+export async function fetchVerified(
+  url: string,
+  size: number,
+  sha256: string,
+  label: string,
+  onBytes?: (n: number) => void
+): Promise<Buffer> {
   const ac = new AbortController()
   const res = await request(url, ac.signal)
   const chunks: Buffer[] = []
   const h = crypto.createHash('sha256')
+  let n = 0
   for await (const c of res) {
     const b = c as Buffer
     h.update(b)
     chunks.push(b)
+    n += b.length
+    onBytes?.(n)
   }
   const buf = Buffer.concat(chunks)
   if (buf.length !== size || h.digest('hex') !== sha256) throw new UpdateError(`远端包校验失败：${label}`)
