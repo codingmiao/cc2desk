@@ -540,8 +540,9 @@ function sdkVersion(): string {
   }
 }
 
-// 安装器（一次性，自动；bundleHash 未变则秒过）。run = 目标主机的命令执行器
-// （WSL = wslExecAsUser；SSH = 同一条 Client 上的 exec 通道），home = 远端 $HOME。
+// 安装器（一次性，自动；bundle + SDK 版本都未变则秒过）。run = 目标主机的
+// 命令执行器（WSL = wslExecAsUser；SSH = 同一条 Client 上的 exec 通道），
+// home = 远端 $HOME。
 async function ensureInstalledRun(run: Runner, home: string): Promise<void> {
   // node ≥ 18？
   const nv = await run('node --version')
@@ -552,12 +553,14 @@ async function ensureInstalledRun(run: Runner, home: string): Promise<void> {
   const { file, hash } = daemonBundle()
   const dir = `${home}/.cc2desk`
 
-  // 已装且 bundle 未变 → 秒过（cat 走 run：wsl/ssh 同一条路，不做 UNC 特例）
+  // 已装且 bundle + SDK 版本都未变 → 秒过（cat 走 run：wsl/ssh 同一条路，不做
+  // UNC 特例）。sdkVersion 也进指纹：只升级本地 SDK（daemon 代码没动、bundleHash
+  // 不变）时也能触发重装，否则远端会一直用旧 SDK。
   const vf = await run(`cat ${shQuote(`${dir}/version.json`)} 2>/dev/null || true`)
   if (vf.code === 0 && vf.stdout.trim()) {
     try {
-      const v = JSON.parse(vf.stdout) as { protocolVersion?: number; bundleHash?: string }
-      if (v.protocolVersion === REMOTE_PROTOCOL_VERSION && v.bundleHash === hash) return
+      const v = JSON.parse(vf.stdout) as { protocolVersion?: number; bundleHash?: string; sdkVersion?: string }
+      if (v.protocolVersion === REMOTE_PROTOCOL_VERSION && v.bundleHash === hash && v.sdkVersion === sdkVersion()) return
     } catch {
       /* 损坏 → 重装 */
     }
