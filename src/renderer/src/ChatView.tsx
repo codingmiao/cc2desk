@@ -1979,7 +1979,7 @@ export function ChatView({
   }
 
   const placeholder = readOnly
-    ? 'SSH 远程会话 · 暂不能继续对话'
+    ? '只读模式 · 暂不能继续对话'
     : busy
       ? '正在生成… 点停止可中断'
       : hasSelection
@@ -2352,8 +2352,8 @@ export function ChatView({
         </div>
         <div className="hint">
           {readOnly
-            ? '该会话在 SSH 远程上 · 暂仅可查看历史'
-            : 'Windows / WSL 会话 · 工具卡片 + 代码高亮 + / 命令 + @ 引用文件'}
+            ? '只读模式 · 暂仅可查看历史'
+            : 'Windows / WSL / SSH 会话 · 工具卡片 + 代码高亮 + / 命令 + @ 引用文件'}
         </div>
       </div>
     </div>

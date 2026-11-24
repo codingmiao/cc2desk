@@ -36,6 +36,7 @@ interface Selection {
   title: string
   host: HostKind
   wslUser?: string // WSL 会话的用户（空 = 默认用户）；起 pty / 读历史时带上
+  sshHost?: string // SSH 会话对应 settings.remoteHosts 的主机名（空 = 第一台）
   extraArgs?: string[] // 该会话的额外参数（sidecar 持久化，开启时带上）
   settingsPath?: string // 该会话的 settings 文件路径（sidecar 持久化，开启时带上）
   fullPermissions?: boolean // 完全权限（--dangerously-skip-permissions，sidecar 持久化，开启时带上）
@@ -206,8 +207,8 @@ export default function App(): JSX.Element {
   // 会话当前是否有活进程（可视化进程 或 TUI pty）—— 即侧边栏绿点亮的"打开"状态。
   // 切换模式会杀掉它并重启 → 切换前先据此提示用户。
   const isSessionLive = useCallback(async (sel: Selection): Promise<boolean> => {
-    if (sel.host === 'ssh') return false
     if (sel.sessionId && (await api.isLive(sel.sessionId))) return true
+    if (sel.host === 'ssh') return false // ssh 无 pty；daemon 断开时主进程自会推 stopped
     const pid = ptyIdOf(sel)
     if (pid && (await api.ptyIsLive(pid))) return true
     return false
@@ -257,11 +258,7 @@ export default function App(): JSX.Element {
   const switchToBuiltin = useCallback(async () => {
     const sel = selectionRef.current
     if (!sel) return
-    // WSL 已解禁：内置走远端 daemon（remote.ts，DESIGN-REMOTE batch C）。
-    if (sel.host === 'ssh') {
-      setErrMsg('该会话在 SSH 远程上，内置模式暂不支持。')
-      return
-    }
+    // WSL/SSH 已解禁：内置走远端 daemon（remote.ts，DESIGN-REMOTE batch C/D）。
     const st = sessionState[sel.sessionId]
     const running = (st === 'running' || st === 'needs-confirm') && (await isSessionLive(sel))
     if (running && !window.confirm('切换到内置会中断并重启该会话的进程，继续？')) return
@@ -558,6 +555,7 @@ export default function App(): JSX.Element {
       title: string
       host: HostKind
       wslUser?: string
+      sshHost?: string
       extraArgs?: string[]
       settingsPath?: string
       fullPermissions?: boolean
@@ -566,7 +564,7 @@ export default function App(): JSX.Element {
     }) => {
       // 多会话并发：切走不停上一个会话的进程。不同会话各写各的 jsonl，互不冲突。
       const host = sel.host
-      // WSL 内置已解禁（远端 daemon，DESIGN-REMOTE batch C）；SSH 只读内置（终端不支持）。
+      // WSL 内置已解禁（远端 daemon，DESIGN-REMOTE batch C）；SSH 内置同路（batch D，终端不支持）。
       const effectiveMode: 'tui' | 'visual' =
         host === 'ssh' ? 'visual' : (sel.mode ?? defaultModeRef.current)
       // mode 落到 selection 上 → 驱动 currentIsTerminal（显示模式）。
@@ -594,8 +592,8 @@ export default function App(): JSX.Element {
       setMessages(hist)
       // P2.4：重开的内置（Windows）会话立即 idle 起进程（priming /model）→ init 回填
       // settings → 状态栏三切换器/用量环打开即显示（幂等：活着就不重起）。失败静默，
-      // 首条 send 仍可走 startSession 兜底。WSL 同样处理——主进程会委托远端 daemon。
-      if (host !== 'ssh' && sel.sessionId) {
+      // 首条 send 仍可走 startSession 兜底。WSL/SSH 同样处理——主进程会委托远端 daemon。
+      if (sel.sessionId) {
         void api
           .startSessionIdle({
             host,
@@ -604,6 +602,7 @@ export default function App(): JSX.Element {
             extraArgs: sel.extraArgs,
             settingsPath: sel.settingsPath,
             wslUser: sel.wslUser,
+            sshHost: sel.sshHost,
             fullPermissions: sel.fullPermissions,
             maxBudgetUsd: sel.maxBudgetUsd
           })
@@ -872,18 +871,35 @@ export default function App(): JSX.Element {
   //   内置：不起 pty，等首条消息才起进程（send → startSession 回填 id）。
   //   WSL 内置已解禁（远端 daemon）：与 Windows 同路径，仅 idle 启动多一步远端连接。
   const onNewSession = useCallback(
-    (cwd: string, host: HostKind, extraArgs?: string[], settingsPath?: string, wslUser?: string, fullPermissions?: boolean, maxBudgetUsd?: number) => {
+    (cwd: string, host: HostKind, extraArgs?: string[], settingsPath?: string, wslUser?: string, fullPermissions?: boolean, maxBudgetUsd?: number, sshHost?: string) => {
       setShowNew(false)
       setNewInDir(null)
       // 新会话不可能在生成：清掉上个视图残留的 busy（别的会话生成中新建会话，busy
       // 不清会带着"停止"按钮和思考气泡过来，且来源会话 idle 事件被 sid 守卫丢弃后卡死）
       setBusy(false)
       if (host === 'ssh') {
-        // SSH 暂不支持终端驱动：回落到内置（等首条消息才起进程）
-        setSelection({ wsDir: '', cwd, sessionId: '', title: '新会话', host, extraArgs, settingsPath, fullPermissions, maxBudgetUsd, mode: 'visual' })
+        // SSH 无终端驱动：固定内置。与 Windows/WSL 可视化新建同构（idle 起进程 →
+        // init 回填 id），仅远端连接多一步（主进程 remote.ts 按 sshHost 选主机）。
+        const selObj: Selection = { wsDir: '', cwd, sessionId: '', title: '新会话', host, extraArgs, settingsPath, wslUser: wslUser || undefined, sshHost, fullPermissions, maxBudgetUsd, mode: 'visual' }
+        setSelection(selObj)
+        selectionRef.current = selObj
         setMessages([])
         setStatus('idle')
         setErrMsg('')
+        const p = api.startSessionIdle({ host, cwd, extraArgs, settingsPath, wslUser: wslUser || undefined, sshHost, fullPermissions, maxBudgetUsd }) as Promise<string>
+        newIdleRef.current = p
+        void p
+          .then((id: string) => {
+            newIdleRef.current = null
+            if (selectionRef.current === selObj && !selObj.sessionId) {
+              const upd = { ...selObj, sessionId: id }
+              selectionRef.current = upd
+              setSelection(upd)
+            }
+          })
+          .catch(() => {
+            newIdleRef.current = null
+          })
         return
       }
       // 默认可视化：不起 pty。P2.4：Windows / WSL 立即 idle 起进程（priming /model，
@@ -1128,11 +1144,6 @@ export default function App(): JSX.Element {
     const text = (override ?? input).trim()
     const sel = selectionRef.current
     if (!text || !sel) return
-    // SSH 暂不支持驱动（WSL 已支持）
-    if (sel.host === 'ssh') {
-      setErrMsg('该会话在 SSH 远程上，暂不支持继续对话，仅可查看历史。')
-      return
-    }
     setInput('')
     setBusy(true)
     setStatus('running')
@@ -1168,6 +1179,7 @@ export default function App(): JSX.Element {
             extraArgs: sel.extraArgs,
             settingsPath: sel.settingsPath,
             wslUser: sel.wslUser,
+            sshHost: sel.sshHost,
             fullPermissions: sel.fullPermissions,
             maxBudgetUsd: sel.maxBudgetUsd
           },
@@ -1411,7 +1423,7 @@ export default function App(): JSX.Element {
               onOpenFile={onOpenFile}
               bottomRef={bottomRef}
               hasSelection={!!selection}
-              readOnly={selection ? selection.host === 'ssh' : false}
+              readOnly={false}
               visible={!currentIsTerminal}
               title={selection?.title ?? ''}
               cwd={selection?.cwd ?? ''}

@@ -1,10 +1,14 @@
 // 远端会话连接层（DESIGN-REMOTE.md §4/§5）：cc2desk 主进程 ↔ cc2desk-serve daemon。
 //
-// P1 承载 = WSL（wsl.exe 子进程的 stdin/stdout 管道承载 NDJSON，不出本机）；
-// SSH 承载（ssh2）在 batch D 加。连接按 host 键缓存（wsl:<user>），首个远端会话
-// 开启时懒建：ensureInstalled（上传 bundle + npm install，秒级缓存命中跳过）→
-// 起 daemon → hello 握手。daemon 断开 → 对该连接上每个会话 emit stopped 收尾，
-// UI 回落"重新打开即 resume"。
+// 两种承载，协议帧完全一致（NDJSON over stdio 通道）：
+//   WSL：wsl.exe 子进程的 stdin/stdout 管道（不出本机）；
+//   SSH：ssh2 库（密码/密钥）的 shell 通道（主机配置 settings.remoteHosts，密码
+//        safeStorage 加密，见 ssh.ts）。一条 Client 连接承载全部动作：
+//        exec 跑安装器 → shell 承载协议流。
+// 连接按 host 键缓存（wsl:<user> / ssh:<name>），首个远端会话开启时懒建：
+// ensureInstalled（上传 bundle + npm install，秒级缓存命中跳过）→ 起 daemon →
+// hello 握手。daemon 断开 → 对该连接上每个会话 emit stopped 收尾，UI 回落
+// "重新打开即 resume"。
 //
 // push 路由：daemon 的 push（event/partial/status/settings/permission…）按
 // sessionId 路由到发起会话时注册的 emit（与本地 SDK 会话同一 session:event 通道）；
@@ -14,14 +18,17 @@
 // env 中继（§2.5）：远端 shell 没有 Windows 侧的网关变量（ANTHROPIC_BASE_URL
 // 等）；settings 文件里的 env 段在 client 侧读出来，随 start/startIdle 传给
 // daemon 注入 CLI 子进程。
-import { spawn, type ChildProcess } from 'child_process'
+import { spawn } from 'child_process'
 import { app } from 'electron'
 import fs from 'fs'
 import path from 'path'
 import crypto from 'crypto'
+import type { Client, ClientChannel } from 'ssh2'
 import { NdjsonReader, REMOTE_PROTOCOL_VERSION, type RemoteFrame } from '../shared/remote-protocol'
 import { wslDistro, wslHome, wslExecAsUser, shQuote } from './wsl'
+import { sshConnect, sshExec, sshShell, resolveHost } from './ssh'
 import { applyRemoteState } from './hooks'
+import type { RemoteHostCfg } from './settings'
 import type {
   ContextUsage,
   LiveEvent,
@@ -30,10 +37,34 @@ import type {
   StartSessionOpts
 } from '../shared/types'
 
+// ---- 载体抽象（wsl.exe 子进程 / ssh2 shell 通道同构）----
+
+// 承载 NDJSON 的单向写端 + 拆除。daemon 的 stdout 由 factory 直接灌 reader。
+interface Wire {
+  write(s: string): void
+  end(): void
+  kill(): void
+}
+
+// 远端命令执行器（安装器用）：code = 退出码，stdin 可喂数据。
+type Runner = (cmd: string, stdin?: string) => Promise<{ code: number; stdout: string; stderr: string }>
+
+interface WireAttach {
+  wire: Wire
+  run?: Runner // 存活期间的 exec 通道（ssh 有；wsl 走 wslExecAsUser 不需要）
+}
+
+type WireFactory = (
+  onData: (chunk: string) => void,
+  onExit: () => void,
+  onStderr: (chunk: string) => void
+) => Promise<WireAttach>
+
 // ---- 连接（一台 host 一条）----
 
 class RemoteConn {
-  private proc: ChildProcess | null = null
+  private wire: Wire | null = null
+  private attach: WireAttach | null = null
   private reader = new NdjsonReader((f) => this.onFrame(f))
   private nextId = 1
   private pending = new Map<number, { resolve: (v: unknown) => void; reject: (e: Error) => void }>()
@@ -44,10 +75,11 @@ class RemoteConn {
   starting: Promise<void> | null = null
 
   constructor(
-    readonly kind: 'wsl',
-    readonly user: string | undefined
+    readonly kind: 'wsl' | 'ssh',
+    readonly label: string, // wsl:user / ssh 主机名（日志与排障用）
+    private factory: WireFactory
   ) {
-    this.key = `wsl:${user ?? ''}`
+    this.key = kind === 'wsl' ? `wsl:${label}` : `ssh:${label}`
   }
 
   private emitFor(sessionId: string): ((e: LiveEvent) => void) | undefined {
@@ -81,12 +113,17 @@ class RemoteConn {
   }
 
   rpc<T = unknown>(op: string, args?: Record<string, unknown>): Promise<T> {
-    if (this.dead || !this.proc?.stdin) return Promise.reject(new Error('远端连接已断开'))
+    if (this.dead || !this.wire) return Promise.reject(new Error('远端连接已断开'))
     const id = this.nextId++
     return new Promise<T>((resolve, reject) => {
       this.pending.set(id, { resolve: resolve as (v: unknown) => void, reject })
-      this.proc!.stdin!.write(JSON.stringify({ id, op, args }) + '\n')
+      this.wire!.write(JSON.stringify({ id, op, args }) + '\n')
     })
+  }
+
+  // 存活期间的远端 exec（ssh 载体才有；settings 文件读取用）。wsl → undefined。
+  run(cmd: string, stdin?: string): Promise<{ code: number; stdout: string; stderr: string }> | undefined {
+    return this.attach?.run?.(cmd, stdin)
   }
 
   // ensureInstalled + 起 daemon + hello。并发调只跑一次（starting 复用）。
@@ -102,23 +139,13 @@ class RemoteConn {
 
   private async doStart(): Promise<void> {
     this.dead = false
-    const distro = await wslDistro()
-    if (!distro) throw new Error('未找到 WSL 发行版（wsl -l -v 无默认发行版）')
-    await ensureInstalled(distro, this.user)
-
-    const userArgs = this.user ? ['-u', this.user] : []
-    // bash -lc：登录 shell 才有 nvm 等注入的 PATH（node 不一定在 /usr/bin）。
-    // profile 若往 stdout echo 横幅，NdjsonReader 会丢弃解析失败的行，不炸协议。
-    this.proc = spawn(
-      'wsl',
-      ['-d', distro, ...userArgs, '--', 'bash', '-lc', 'exec node "$HOME/.cc2desk/serve.mjs"'],
-      { stdio: ['pipe', 'pipe', 'pipe'] }
+    const att = await this.factory(
+      (c) => this.reader.feed(c),
+      () => this.onExit(),
+      (c) => process.stderr.write(`[remote:${this.key}] ${c}`)
     )
-    this.proc.stdout?.setEncoding('utf8')
-    this.proc.stdout?.on('data', (c: string) => this.reader.feed(c))
-    this.proc.stderr?.setEncoding('utf8')
-    this.proc.stderr?.on('data', (c: string) => process.stderr.write(`[remote:${this.key}] ${c}`))
-    this.proc.on('exit', () => this.onExit())
+    this.attach = att
+    this.wire = att.wire
 
     try {
       const hello = await withTimeout(this.rpc('hello', { protocolVersion: REMOTE_PROTOCOL_VERSION }), 30000, 'hello 握手超时')
@@ -134,6 +161,8 @@ class RemoteConn {
   private onExit(): void {
     this.alive = false
     this.dead = true
+    this.wire = null
+    this.attach = null
     const err = new Error('远端连接已断开')
     for (const p of this.pending.values()) p.reject(err)
     this.pending.clear()
@@ -152,12 +181,104 @@ class RemoteConn {
     this.alive = false
     this.dead = true
     try {
-      this.proc?.kill()
+      this.wire?.kill()
     } catch {
       /* ignore */
     }
-    this.proc = null
+    this.wire = null
+    this.attach = null
     conns.delete(this.key)
+  }
+}
+
+// ---- 两种载体工厂 ----
+
+// WSL：安装器走 wslExecAsUser，daemon = wsl.exe 子进程。
+function wslFactory(user: string | undefined): WireFactory {
+  return async (onData, onExit, onStderr) => {
+    const distro = await wslDistro()
+    if (!distro) throw new Error('未找到 WSL 发行版（wsl -l -v 无默认发行版）')
+    const home = await wslHome(user)
+    if (!home) throw new Error('WSL home 探测失败（wsl.exe 无响应）')
+    await ensureInstalledRun((cmd, stdin) => wslExecAsUser(user, cmd, stdin), home)
+
+    const userArgs = user ? ['-u', user] : []
+    // bash -lc：登录 shell 才有 nvm 等注入的 PATH（node 不一定在 /usr/bin）。
+    // profile 若往 stdout echo 横幅，NdjsonReader 会丢弃解析失败的行，不炸协议。
+    const proc = spawn(
+      'wsl',
+      ['-d', distro, ...userArgs, '--', 'bash', '-lc', 'exec node "$HOME/.cc2desk/serve.mjs"'],
+      { stdio: ['pipe', 'pipe', 'pipe'] }
+    )
+    proc.stdout?.setEncoding('utf8')
+    proc.stdout?.on('data', onData)
+    proc.stderr?.setEncoding('utf8')
+    proc.stderr?.on('data', onStderr)
+    proc.on('exit', () => onExit())
+    return {
+      wire: {
+        write: (s) => proc.stdin?.write(s),
+        end: () => proc.stdin?.end(),
+        kill: () => {
+          try {
+            proc.kill()
+          } catch {
+            /* ignore */
+          }
+        }
+      }
+    }
+  }
+}
+
+// SSH：一条 Client 连接承载全部——exec 跑安装器（run 留给后续读远端文件）+
+// shell 通道承载 NDJSON。断线（shell close / client error|close）→ onExit。
+function sshFactory(cfg: RemoteHostCfg): WireFactory {
+  return async (onData, onExit, onStderr) => {
+    const client = await sshConnect(cfg)
+    let exited = false
+    const fireExit = () => {
+      if (exited) return
+      exited = true
+      try {
+        client.end()
+      } catch {
+        /* ignore */
+      }
+      onExit()
+    }
+    client.on('error', (e: Error) => onStderr(`ssh error: ${e.message}\n`))
+    client.on('close', () => fireExit())
+
+    const home = (await sshExec(client, 'printf %s "$HOME"', undefined, 15000)).stdout.trim()
+    if (!home || !home.startsWith('/')) throw new Error(`SSH home 探测失败（${cfg.host}）`)
+    await ensureInstalledRun((cmd, stdin) => sshExec(client, cmd, stdin), home)
+
+    const shell: ClientChannel = await sshShell(client)
+    shell.setEncoding('utf8')
+    shell.on('data', (c: string) => onData(c))
+    shell.stderr.setEncoding('utf8')
+    shell.stderr.on('data', (c: string) => onStderr(c))
+    shell.on('close', () => fireExit())
+    // 先喂 daemon 启动命令（bash -lc 语义：登录 shell 的 PATH/node 环境）；
+    // exec 替换进程后，后续写进通道的就是 daemon 的 stdin（顺序天然保持）。
+    // 无 PTY → 无回显，stdout 起来即纯 NDJSON。
+    shell.write('exec bash -lc \'exec node "$HOME/.cc2desk/serve.mjs"\'\n')
+    return {
+      wire: {
+        write: (s) => shell.write(s),
+        end: () => shell.end(),
+        kill: () => {
+          try {
+            shell.close()
+          } catch {
+            /* ignore */
+          }
+          fireExit()
+        }
+      },
+      run: (cmd, stdin) => sshExec(client, cmd, stdin)
+    }
   }
 }
 
@@ -184,12 +305,26 @@ const sessionOwner = new Map<string, RemoteConn>()
 const sessionEmits = new Map<string, ((e: LiveEvent) => void)>()
 
 async function getConn(opts: StartSessionOpts): Promise<RemoteConn> {
-  const user = opts.wslUser || undefined
-  const key = `wsl:${user ?? ''}`
-  let conn = conns.get(key)
-  if (!conn) {
-    conn = new RemoteConn('wsl', user)
-    conns.set(key, conn)
+  let key: string
+  let conn: RemoteConn
+  if (opts.host === 'ssh') {
+    const cfg = resolveHost(opts.sshHost) // 未配置/找不到 → 抛错（UI 转提示）
+    key = `ssh:${cfg.name}`
+    let c = conns.get(key)
+    if (!c) {
+      c = new RemoteConn('ssh', cfg.name, sshFactory(cfg))
+      conns.set(key, c)
+    }
+    conn = c
+  } else {
+    const user = opts.wslUser || undefined
+    key = `wsl:${user ?? ''}`
+    let c = conns.get(key)
+    if (!c) {
+      c = new RemoteConn('wsl', user ?? '', wslFactory(user))
+      conns.set(key, c)
+    }
+    conn = c
   }
   await conn.start()
   return conn
@@ -198,18 +333,20 @@ async function getConn(opts: StartSessionOpts): Promise<RemoteConn> {
 // ---- 会话出入口（claude.ts 本地 sessions 未命中时走这里）----
 
 function remoteOpts(opts: StartSessionOpts): StartSessionOpts {
-  // settingsPath 原样透传（wsl 会话本来就是 Linux 路径；Windows 路径转 /mnt 形态
-  // daemon 也读得到）。不传 hooks 合并副本——远端状态机由 daemon 消息流驱动，
-  // HTTP 钩子回 Windows 反而会双驱动。
-  const settingsPath = opts.settingsPath?.match(/^[A-Za-z]:[\\/]/)
-    ? opts.settingsPath.replace(/\\/g, '/').replace(/^([A-Za-z]):/, (_m, d: string) => `/mnt/${d.toLowerCase()}`)
-    : opts.settingsPath
+  // settingsPath 原样透传。wsl 会话的 Windows 路径转 /mnt 形态 daemon 才读得到
+  // （SSH 远端没有 /mnt 挂载，Windows 路径本来就不该出现在 ssh 会话上）。
+  // 不传 hooks 合并副本——远端状态机由 daemon 消息流驱动，HTTP 钩子回 Windows
+  // 反而会双驱动。
+  const settingsPath =
+    opts.host !== 'ssh' && opts.settingsPath?.match(/^[A-Za-z]:[\\/]/)
+      ? opts.settingsPath.replace(/\\/g, '/').replace(/^([A-Za-z]):/, (_m, d: string) => `/mnt/${d.toLowerCase()}`)
+      : opts.settingsPath
   return { ...opts, settingsPath }
 }
 
-async function relayEnv(opts: StartSessionOpts): Promise<Record<string, string> | undefined> {
+async function relayEnv(opts: StartSessionOpts, conn?: RemoteConn): Promise<Record<string, string> | undefined> {
   if (!opts.settingsPath) return undefined
-  const raw = await readSettingsRaw(opts.settingsPath)
+  const raw = await readSettingsRaw(opts.settingsPath, conn)
   if (!raw) return undefined
   try {
     const env = (JSON.parse(raw) as { env?: unknown }).env
@@ -224,8 +361,9 @@ async function relayEnv(opts: StartSessionOpts): Promise<Record<string, string> 
   }
 }
 
-// settings 文件读取：Linux 路径走 UNC（daemon 同款数据，Windows 侧也能读）；Windows 路径直读。
-async function readSettingsRaw(p: string): Promise<string | null> {
+// settings 文件读取：Windows 路径直读；Linux 路径——ssh 会话走该连接的 exec
+// （真远端文件系统），wsl 会话走 UNC（daemon 同款数据，Windows 侧也能读）。
+async function readSettingsRaw(p: string, conn?: RemoteConn): Promise<string | null> {
   if (/^[A-Za-z]:[\\/]/.test(p)) {
     try {
       return await fs.promises.readFile(p, 'utf8')
@@ -234,6 +372,17 @@ async function readSettingsRaw(p: string): Promise<string | null> {
     }
   }
   if (p.startsWith('/')) {
+    if (conn?.kind === 'ssh') {
+      const r = conn.run(`cat ${shQuote(p)} 2>/dev/null || true`, undefined)
+      if (r) {
+        try {
+          const { code, stdout } = await r
+          return code === 0 ? stdout : null
+        } catch {
+          return null
+        }
+      }
+    }
     const d = await wslDistro()
     if (d) {
       try {
@@ -257,7 +406,7 @@ export async function remoteStartSession(
     const sid = await conn.rpc<string>('start', {
       opts: remoteOpts(opts),
       firstMessage,
-      env: await relayEnv(opts)
+      env: await relayEnv(opts, conn)
     })
     if (typeof sid !== 'string' || !sid) throw new Error('daemon start 未返回 sessionId')
     sessionOwner.set(sid, conn)
@@ -275,7 +424,7 @@ export async function remoteStartSessionIdle(opts: StartSessionOpts, emit: (e: L
   try {
     const sid = await conn.rpc<string>('startIdle', {
       opts: remoteOpts(opts),
-      env: await relayEnv(opts)
+      env: await relayEnv(opts, conn)
     })
     if (typeof sid !== 'string' || !sid) throw new Error('daemon startIdle 未返回 sessionId')
     sessionOwner.set(sid, conn)
@@ -391,31 +540,31 @@ function sdkVersion(): string {
   }
 }
 
-async function ensureInstalled(distro: string, user: string | undefined): Promise<void> {
-  const home = await wslHome(user)
-  if (!home) throw new Error('WSL home 探测失败（wsl.exe 无响应）')
-
+// 安装器（一次性，自动；bundleHash 未变则秒过）。run = 目标主机的命令执行器
+// （WSL = wslExecAsUser；SSH = 同一条 Client 上的 exec 通道），home = 远端 $HOME。
+async function ensureInstalledRun(run: Runner, home: string): Promise<void> {
   // node ≥ 18？
-  const nv = await wslExecAsUser(user, 'node --version')
-  if (nv.code !== 0) throw new Error('WSL 里未安装 Node.js（需要 ≥ 18），请先在 WSL 中安装 Node')
+  const nv = await run('node --version')
+  if (nv.code !== 0) throw new Error('远端未安装 Node.js（需要 ≥ 18），请先在远端安装 Node')
   const m = nv.stdout.trim().match(/^v(\d+)/)
-  if (!m || Number(m[1]) < 18) throw new Error(`WSL Node 版本过旧：${nv.stdout.trim()}（需要 ≥ 18）`)
+  if (!m || Number(m[1]) < 18) throw new Error(`远端 Node 版本过旧：${nv.stdout.trim()}（需要 ≥ 18）`)
 
   const { file, hash } = daemonBundle()
-  const uncRoot = `//wsl.localhost/${distro}${home}/.cc2desk`
+  const dir = `${home}/.cc2desk`
 
-  // 已装且 bundle 未变 → 秒过
-  try {
-    const v = JSON.parse(await fs.promises.readFile(`${uncRoot}/version.json`, 'utf8')) as {
-      protocolVersion?: number
-      bundleHash?: string
+  // 已装且 bundle 未变 → 秒过（cat 走 run：wsl/ssh 同一条路，不做 UNC 特例）
+  const vf = await run(`cat ${shQuote(`${dir}/version.json`)} 2>/dev/null || true`)
+  if (vf.code === 0 && vf.stdout.trim()) {
+    try {
+      const v = JSON.parse(vf.stdout) as { protocolVersion?: number; bundleHash?: string }
+      if (v.protocolVersion === REMOTE_PROTOCOL_VERSION && v.bundleHash === hash) return
+    } catch {
+      /* 损坏 → 重装 */
     }
-    if (v.protocolVersion === REMOTE_PROTOCOL_VERSION && v.bundleHash === hash) return
-  } catch {
-    /* 没装过 / 读失败 → 装 */
   }
 
-  // 上传（经 wslExecAsUser 以目标用户身份写：UNC 直写属主固定 root，npm install 会 EACCES）
+  // 上传（base64 过 shell；WSL 场景经 wslExecAsUser 以目标用户身份写——UNC 直写
+  // 属主固定 root，npm install 会 EACCES；SSH exec 天然以登录用户身份）
   const pkg = {
     name: 'cc2desk-serve',
     private: true,
@@ -424,9 +573,8 @@ async function ensureInstalled(distro: string, user: string | undefined): Promis
   }
   const up = async (name: string, content: string) => {
     const b64 = Buffer.from(content, 'utf8').toString('base64')
-    const r = await wslExecAsUser(
-      user,
-      `mkdir -p ${shQuote(`${home}/.cc2desk`)} && base64 -d > ${shQuote(`${home}/.cc2desk/${name}`)}`,
+    const r = await run(
+      `mkdir -p ${shQuote(dir)} && base64 -d > ${shQuote(`${dir}/${name}`)}`,
       b64
     )
     if (r.code !== 0) throw new Error(`上传 ${name} 失败：${r.stderr.slice(-300)}`)
@@ -435,10 +583,7 @@ async function ensureInstalled(distro: string, user: string | undefined): Promis
   await up('package.json', JSON.stringify(pkg, null, 2))
 
   // npm install（首装较久：SDK 的 linux CLI 二进制数百 MB；依赖没变时 npm 秒过）
-  const inst = await wslExecAsUser(
-    user,
-    `cd ${shQuote(`${home}/.cc2desk`)} && npm install --omit=dev --no-audit --no-fund 2>&1`
-  )
+  const inst = await run(`cd ${shQuote(dir)} && npm install --omit=dev --no-audit --no-fund 2>&1`)
   if (inst.code !== 0) throw new Error(`远端 npm install 失败：${inst.stdout.slice(-500) || inst.stderr.slice(-500)}`)
 
   await up(

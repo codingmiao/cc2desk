@@ -10,13 +10,49 @@ import path from 'path'
 import fs from 'fs'
 import { setMonitoredUsers } from './wsl'
 
+// SSH 远程主机配置（DESIGN-REMOTE.md §7）。passwordEnc/keyPassEnc 是
+// encryptSecret 的产物（safeStorage 密文或降级前缀），绝不存明文。
+export interface RemoteHostCfg {
+  name: string
+  host: string
+  port?: number
+  user: string
+  auth: 'password' | 'key'
+  passwordEnc?: string
+  keyPath?: string
+  keyPassEnc?: string
+}
+
+function saneHosts(v: unknown): RemoteHostCfg[] | null {
+  if (!Array.isArray(v)) return null
+  const out: RemoteHostCfg[] = []
+  for (const h of v) {
+    if (!h || typeof h !== 'object') continue
+    const o = h as Record<string, unknown>
+    if (typeof o.name !== 'string' || typeof o.host !== 'string' || typeof o.user !== 'string') continue
+    if (o.auth !== 'password' && o.auth !== 'key') continue
+    out.push({
+      name: o.name,
+      host: o.host,
+      port: typeof o.port === 'number' ? o.port : undefined,
+      user: o.user,
+      auth: o.auth,
+      passwordEnc: typeof o.passwordEnc === 'string' ? o.passwordEnc : undefined,
+      keyPath: typeof o.keyPath === 'string' ? o.keyPath : undefined,
+      keyPassEnc: typeof o.keyPassEnc === 'string' ? o.keyPassEnc : undefined
+    })
+  }
+  return out
+}
+
 export interface AppSettings {
   refreshMs: number
   wslUsers: string[]
   defaultMode: 'tui' | 'visual'
+  remoteHosts: RemoteHostCfg[]
 }
 
-const DEFAULTS: AppSettings = { refreshMs: 5000, wslUsers: [], defaultMode: 'tui' }
+const DEFAULTS: AppSettings = { refreshMs: 5000, wslUsers: [], defaultMode: 'tui', remoteHosts: [] }
 
 let settings: AppSettings = { ...DEFAULTS }
 
@@ -36,6 +72,8 @@ export function loadSettings(): void {
     if (typeof j.refreshMs === 'number' && j.refreshMs >= 1000) settings.refreshMs = j.refreshMs
     if (Array.isArray(j.wslUsers)) settings.wslUsers = j.wslUsers.filter((x: unknown) => typeof x === 'string')
     if (j.defaultMode === 'tui' || j.defaultMode === 'visual') settings.defaultMode = j.defaultMode
+    const rh = saneHosts(j.remoteHosts)
+    if (rh) settings.remoteHosts = rh
   } catch {
     /* 文件不存在 / 损坏 → 用默认 */
   }
@@ -50,6 +88,8 @@ export function updateSettings(patch: Partial<AppSettings>): AppSettings {
     settings.wslUsers = patch.wslUsers.filter((x: unknown) => typeof x === 'string')
     setMonitoredUsers(settings.wslUsers)
   }
+  const rh = saneHosts(patch.remoteHosts)
+  if (rh) settings.remoteHosts = rh
   try {
     fs.writeFileSync(settingsFile(), JSON.stringify(settings, null, 2), 'utf8')
   } catch {

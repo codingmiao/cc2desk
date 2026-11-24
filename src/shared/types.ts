@@ -12,6 +12,7 @@ export interface SessionMeta {
   cwd?: string // 真实工作目录（从 jsonl 事件里读，resume 时 spawn 用）
   host: HostKind // 会话所在宿主（windows / wsl / ssh）
   wslUser?: string // WSL 会话所属用户（空 = 默认用户）。起 claude / 定位文件都按它。
+  sshHost?: string // SSH 会话对应 settings.remoteHosts 的主机名（空 = 第一台）
   extraArgs?: string[] // 用户为该会话设置的额外参数（sidecar 持久化，下次开启带上）
   settingsPath?: string // 用户为该会话指定的 settings 文件路径（sidecar 持久化，下次开启带上）
   fullPermissions?: boolean // 完全权限（--dangerously-skip-permissions，sidecar 持久化，下次开启带上）
@@ -298,6 +299,8 @@ export interface StartSessionOpts {
   settingsPath?: string
   // WSL 会话所属用户（空 = 默认用户）。resume / 起 claude 都按它，修掉"resume 用错用户"。
   wslUser?: string
+  // SSH 会话对应 settings.remoteHosts 的主机名（空 = 第一台）。daemon 路由用。
+  sshHost?: string
   // 完全权限：起 claude 时附加 --dangerously-skip-permissions（bypass permissions）。
   fullPermissions?: boolean
   // 预算上限（USD）：内置模式 query 累计花费超过即停（返回 error_max_budget_usd）。

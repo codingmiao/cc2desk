@@ -21,7 +21,7 @@ import { listSkills } from './skills'
 import { listMcpServers } from './mcp'
 import { listAgents } from './agents'
 import { wslProjectsRoot, wslHome } from './wsl'
-import { getSettings, loadSettings, updateSettings } from './settings'
+import { getSettings, loadSettings, updateSettings, type RemoteHostCfg } from './settings'
 import {
   startSession,
   startSessionIdle,
@@ -392,7 +392,8 @@ function registerIpc(): void {
   // 应用设置：改（合并写 + 落盘 + 应用）。返回新设置供 UI 回显。
   ipcMain.handle(
     'settings:set',
-    (_e, patch: { refreshMs?: number; wslUsers?: string[]; defaultMode?: 'tui' | 'visual' }) => updateSettings(patch)
+    (_e, patch: { refreshMs?: number; wslUsers?: string[]; defaultMode?: 'tui' | 'visual'; remoteHosts?: RemoteHostCfg[] }) =>
+      updateSettings(patch)
   )
 
   // 列项目自定义斜杠命令（/ 补全菜单用）
