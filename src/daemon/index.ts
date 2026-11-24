@@ -60,7 +60,6 @@ import type {
 declare const __DAEMON_VERSION__: string
 
 // ---- stdout 是协议通道：所有 console.log（含共享纯代码里的）重定向到 stderr ----
-const rawLog = console.log.bind(console)
 console.log = (...a: unknown[]) => console.error('[daemon]', ...a)
 
 // ---- SDK 动态加载（ESM-only，bundle external，运行时解析）----
@@ -864,7 +863,7 @@ function shutdown(code: number): void {
   // 给 finally 里的 q.return()/SDK 清理 + 最后一帧写出留一个窗口再退
   //（不 unref：stdout 管道写是异步的，立刻 exit 可能截断最后的响应帧）
   setTimeout(() => process.exit(code), 200)
-  rawLog('[daemon] shutting down')
+  console.error('[daemon] shutting down')
 }
 
 // ---- stdio 主循环 ----
@@ -893,4 +892,4 @@ process.on('unhandledRejection', (e) => {
   console.error('[daemon] unhandledRejection', e)
 })
 
-rawLog(`[daemon] cc2desk-serve started (pid=${process.pid}, node=${process.version}, protocol=${REMOTE_PROTOCOL_VERSION})`)
+console.error(`[daemon] cc2desk-serve started (pid=${process.pid}, node=${process.version}, protocol=${REMOTE_PROTOCOL_VERSION})`)

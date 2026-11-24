@@ -40,6 +40,7 @@ import {
   stopBackgroundTask,
   getContextUsage
 } from './claude'
+import { remotePermRespond } from './remote'
 import { startPty, writePty, resizePty, stopPty, stopPtyBySession, stopAllPty, isPtyLive, livePtyIds, ptySessionId, adoptPty, sweepOrphanConhosts, sweepDeadParentConhosts } from './pty'
 import { readFile, statFile, isDir, completeFiles, writeFile, listDir, savePastedImage } from './files'
 import {
@@ -249,10 +250,11 @@ function registerIpc(): void {
   })
 
   // 权限卡片答复（内置模式）：renderer 点 允许/拒绝/总是允许 → 解 canUseTool 的挂起。
+  // 远端（daemon）会话本地无 resolver → 整包转发 remote.ts（persist 落盘在远端做）。
   // 幂等：resolver 取出即删，重复提交（双击）第二次返回 false，不炸。
-  ipcMain.handle('session:permRespond', (_e, r: PermissionRespond) => {
+  ipcMain.handle('session:permRespond', async (_e, r: PermissionRespond) => {
     const resolve = pendingResolver(r.sessionId, r.toolUseID)
-    if (!resolve) return false // 已被兜底 resolve（会话关闭）或从未存在
+    if (!resolve) return remotePermRespond(r) // 远端会话（permission-resolved 由 daemon 回推）
     resolve(
       r.behavior === 'allow'
         ? { behavior: 'allow', updatedPermissions: r.updatedPermissions as PermissionUpdate[] | undefined }

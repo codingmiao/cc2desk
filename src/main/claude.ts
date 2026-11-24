@@ -1,5 +1,6 @@
 // 内置模式引擎：用 @anthropic-ai/claude-agent-sdk 的 query() 驱动 claude。
-// 只服务 Windows 会话（WSL/SSH 的内置已砍掉，终端模式不经过本模块）。
+// Windows 会话进程内跑（本模块）；WSL/SSH 会话委托 remote.ts 的远端 daemon
+// （cc2desk-serve，协议同构 DESIGN-REMOTE.md）——本模块的会话表未命中即转发。
 //
 // 与旧版（spawn claude --input-format stream-json）的区别：
 //   - 权限请求从"CLI 在 stdin 上干等"变成进程内回调 canUseTool → 弹权限卡片；
@@ -11,7 +12,23 @@
 // 新增：pendingResolver（permRespond 用）、isRunning（退出警告用）。
 import { parseEvent, computeTurnMetrics } from './storage'
 import { InputPump, StreamAssembler } from './pure/stream'
-import { extractSettingsArg, applyStreamEvent } from './hooks'
+import { extractSettingsArg, applyStreamEvent, runningSessionIds } from './hooks'
+import {
+  remoteStartSession,
+  remoteStartSessionIdle,
+  remoteSend,
+  remoteStop,
+  remoteKill,
+  remoteStopAll,
+  remoteIsLive,
+  remoteLiveIds,
+  remoteGetSettings,
+  remoteSetModel,
+  remoteSetPermissionMode,
+  remoteSetEffort,
+  remoteStopBackgroundTask,
+  remoteGetContextUsage
+} from './remote'
 import type {
   BgTask,
   ContextUsage,
@@ -70,17 +87,21 @@ const sessions = new Map<string, LiveSession>()
 const pendingSessions = new Set<LiveSession>()
 
 export function liveSessionIds(): Set<string> {
-  return new Set(sessions.keys())
+  const ids = new Set(sessions.keys())
+  for (const id of remoteLiveIds()) ids.add(id) // 远端（daemon）会话
+  return ids
 }
 
 export function isLive(sessionId: string): boolean {
-  return sessions.has(sessionId)
+  return sessions.has(sessionId) || remoteIsLive(sessionId)
 }
 
 // 退出警告用：内置会话是否"在跑"（running / 等权限）。
+// 远端会话本地无句柄 → 查共享状态机（applyRemoteState 也在里面）。
 export function isRunning(sessionId: string): boolean {
   const s = sessions.get(sessionId)
-  return !!s && (s.status === 'running' || s.status === 'waiting-permission')
+  if (s) return s.status === 'running' || s.status === 'waiting-permission'
+  return remoteIsLive(sessionId) && runningSessionIds().has(sessionId)
 }
 
 function setStatus(s: LiveSession, status: SessionStatus): void {
@@ -163,7 +184,8 @@ async function fetchSupportedCommands(s: LiveSession): Promise<void> {
 // 查询当前设置（含模型列表 + 斜杠命令；还没缓存就现场拉一次）
 export async function getSessionSettings(sessionId: string): Promise<SessionSettings | null> {
   const s = sessions.get(sessionId)
-  if (!s || !s.settings) return null
+  if (!s) return remoteGetSettings(sessionId) // 远端会话（daemon 已投影好）
+  if (!s.settings) return null
   if (!s.supportedModels) await fetchSupportedModels(s)
   if (!s.supportedCommands) await fetchSupportedCommands(s)
   return {
@@ -177,7 +199,8 @@ export async function getSessionSettings(sessionId: string): Promise<SessionSett
 // reject（如 applyFlagSettings 拒绝非法值）→ 向上抛，settings 不更新（UI 下拉回弹）。
 export async function setSessionModel(sessionId: string, model: string): Promise<void> {
   const s = sessions.get(sessionId)
-  if (!s?.q || !s.settings) throw new Error('会话不在线')
+  if (!s) return remoteSetModel(sessionId, model) // 远端：daemon 切完自己推 settings
+  if (!s.q || !s.settings) throw new Error('会话不在线')
   await s.q.setModel(model)
   s.settings.model = model
   emitSettings(s)
@@ -185,7 +208,8 @@ export async function setSessionModel(sessionId: string, model: string): Promise
 
 export async function setSessionPermissionMode(sessionId: string, mode: string): Promise<void> {
   const s = sessions.get(sessionId)
-  if (!s?.q || !s.settings) throw new Error('会话不在线')
+  if (!s) return remoteSetPermissionMode(sessionId, mode)
+  if (!s.q || !s.settings) throw new Error('会话不在线')
   await s.q.setPermissionMode(mode as Parameters<Query['setPermissionMode']>[0])
   s.settings.permissionMode = mode
   emitSettings(s)
@@ -195,7 +219,8 @@ const EFFORT_LEVELS = ['low', 'medium', 'high', 'xhigh', 'max'] as const
 
 export async function setSessionEffort(sessionId: string, effort: string | null): Promise<void> {
   const s = sessions.get(sessionId)
-  if (!s?.q || !s.settings) throw new Error('会话不在线')
+  if (!s) return remoteSetEffort(sessionId, effort)
+  if (!s.q || !s.settings) throw new Error('会话不在线')
   if (effort !== null && !(EFFORT_LEVELS as readonly string[]).includes(effort)) {
     throw new Error(`非法思考强度：${effort}`)
   }
@@ -210,7 +235,8 @@ export async function setSessionEffort(sessionId: string, effort: string | null)
 // 把它从列表移除 → 面板自动更新，无需本地维护任务态。
 export async function stopBackgroundTask(sessionId: string, taskId: string): Promise<void> {
   const s = sessions.get(sessionId)
-  if (!s?.q) throw new Error('会话不在线')
+  if (!s) return remoteStopBackgroundTask(sessionId, taskId)
+  if (!s.q) throw new Error('会话不在线')
   await s.q.stopTask(taskId)
 }
 
@@ -276,7 +302,8 @@ function projectContextUsage(r: any): ContextUsage {
 // 上下文用量：full 失败 → 降级 summary（总数/百分比仍准，下钻字段空）→ 再失败 null（环显示 —）
 export async function getContextUsage(sessionId: string): Promise<ContextUsage | null> {
   const s = sessions.get(sessionId)
-  if (!s?.q) return null
+  if (!s) return remoteGetContextUsage(sessionId) // 远端会话（daemon 已投影好）
+  if (!s.q) return null
   try {
     return projectContextUsage(await s.q.getContextUsage({ detail: 'full' }))
   } catch {
@@ -579,18 +606,19 @@ function makeCanUseTool(s: LiveSession): CanUseTool {
 }
 
 // ---- 启动会话并发出第一条消息，等 system/init 拿到真实 session_id 后 resolve ----
-// host 兜底：非 windows → 立即 emit error + reject（UI 已挡，这是双保险）。
+// host 路由：非 windows（wsl，ssh 由 remote.ts 判断是否可达）→ 委托远端 daemon。
 export function startSession(
   opts: StartSessionOpts,
   firstMessage: string,
   emit: (e: LiveEvent) => void
 ): Promise<string> {
+  if (opts.host !== 'windows') {
+    return remoteStartSession(opts, firstMessage, emit).catch((e) => {
+      emit({ type: 'error', sessionId: opts.resumeId ?? 'pending', message: e instanceof Error ? e.message : String(e) })
+      throw e
+    })
+  }
   return new Promise<string>(async (resolve, reject) => {
-    if (opts.host !== 'windows') {
-      emit({ type: 'error', sessionId: opts.resumeId ?? 'pending', message: 'WSL/SSH 会话只提供终端模式' })
-      reject(new Error('WSL/SSH 会话只提供终端模式'))
-      return
-    }
     let sdkMod: typeof import('@anthropic-ai/claude-agent-sdk')
     try {
       sdkMod = await loadSdk()
@@ -636,8 +664,10 @@ export function startSession(
 export function startSessionIdle(opts: StartSessionOpts, emit: (e: LiveEvent) => void): Promise<string> {
   if (opts.resumeId && sessions.has(opts.resumeId)) return Promise.resolve(opts.resumeId)
   if (opts.host !== 'windows') {
-    emit({ type: 'error', sessionId: opts.resumeId ?? 'pending', message: 'WSL/SSH 会话只提供终端模式' })
-    return Promise.reject(new Error('WSL/SSH 会话只提供终端模式'))
+    return remoteStartSessionIdle(opts, emit).catch((e) => {
+      emit({ type: 'error', sessionId: opts.resumeId ?? 'pending', message: e instanceof Error ? e.message : String(e) })
+      throw e
+    })
   }
   return new Promise<string>((resolve, reject) => {
     void (async () => {
@@ -690,7 +720,10 @@ export function startSessionIdle(opts: StartSessionOpts, emit: (e: LiveEvent) =>
 // ---- 发送一条 user 消息 ----
 export function sendUserMessage(sessionId: string, text: string): void {
   const s = sessions.get(sessionId)
-  if (!s) return
+  if (!s) {
+    remoteSend(sessionId, text) // 远端会话（状态机由 daemon 的 state push 驱动）
+    return
+  }
   if (s.status === 'idle' || s.status === 'running') setStatus(s, 'running')
   s.pump.push({ type: 'user', message: { role: 'user', content: text }, parent_tool_use_id: null })
   applyStreamEvent(s.id, 'UserPromptSubmit')
@@ -707,7 +740,10 @@ export function sendUserMessage(sessionId: string, text: string): void {
 //   interrupt 的 control_request 同步写 → 不延后就会先于 deny 到达 CLI，复现上面的崩溃。
 export function stopSession(sessionId: string): void {
   const s = sessions.get(sessionId)
-  if (!s) return
+  if (!s) {
+    remoteStop(sessionId) // 远端会话：daemon 侧同样先 deny 再 interrupt
+    return
+  }
   const pending = s.pendingPerms
   if (pending.size) {
     for (const resolve of pending.values()) {
@@ -735,7 +771,10 @@ export function stopSession(sessionId: string): void {
 //   ② pump.end() ③ q.return()（触发 SDK cleanup → 杀子进程）④ sessions.delete → 绿点灭。
 export function killSession(sessionId: string): void {
   const s = sessions.get(sessionId)
-  if (!s) return
+  if (!s) {
+    remoteKill(sessionId) // 远端会话：daemon 侧 kill + stopped push
+    return
+  }
   // ① 兜底 deny 所有挂起的权限请求
   for (const resolve of s.pendingPerms.values()) {
     resolve({ behavior: 'deny', message: '会话已关闭' })
@@ -771,4 +810,5 @@ export function stopAllSessions(): void {
     }
     pendingSessions.delete(s)
   }
+  remoteStopAll() // 远端 daemon 连接全拆（daemon 自杀清理会话）
 }

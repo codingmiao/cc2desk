@@ -193,9 +193,6 @@ export default function App(): JSX.Element {
   // "刚因切模式而停的 pty"，onExit 见到就跳过卸载（只清标记）。真实退出（用户 Ctrl+D /
   // claude 退出）不在此集合里 → 正常卸载。
   const ptyStoppedRef = useRef<Set<string>>(new Set())
-  // WSL 老会话（sidecar 存 mode:'visual'）打开时一次性提示"已切到终端"。按 sessionId 记，
-  // 避免每次打开都弹（F4）。sidecar 本身不改写。
-  const wslMigratedRef = useRef<Set<string>>(new Set())
   useEffect(() => {
     selectionRef.current = selection
   }, [selection])
@@ -260,10 +257,7 @@ export default function App(): JSX.Element {
   const switchToBuiltin = useCallback(async () => {
     const sel = selectionRef.current
     if (!sel) return
-    if (sel.host === 'wsl') {
-      setErrMsg('WSL 会话只提供终端模式。')
-      return
-    }
+    // WSL 已解禁：内置走远端 daemon（remote.ts，DESIGN-REMOTE batch C）。
     if (sel.host === 'ssh') {
       setErrMsg('该会话在 SSH 远程上，内置模式暂不支持。')
       return
@@ -391,11 +385,10 @@ export default function App(): JSX.Element {
   const currentIsTerminal = !!selection && (selection.mode ?? defaultModeRef.current) === 'tui'
 
   // Ctrl+` 切换当前会话模式（§3.4 / F9）。disabled 条件与 titlebar 一致：
-  // WSL 禁内置、SSH 禁终端 → 这两种会话上快捷键无效。
+  // SSH 禁终端 → 该会话上快捷键无效（WSL 内置已解禁，走远端 daemon）。
   const toggleMode = useCallback(() => {
     const sel = selectionRef.current
     if (!sel) return
-    if (sel.host === 'wsl') return // 内置 tab disabled
     if (sel.host === 'ssh') return // 终端 tab disabled
     if (currentIsTerminal) void switchToBuiltin()
     else void switchToTerminal()
@@ -573,16 +566,10 @@ export default function App(): JSX.Element {
     }) => {
       // 多会话并发：切走不停上一个会话的进程。不同会话各写各的 jsonl，互不冲突。
       const host = sel.host
-      // WSL 会话只提供终端模式（内置已砍，§2.7-3）。老会话 sidecar 可能存 mode:'visual'
-      // → 按终端打开 + 一次性提示（F4），sidecar 本身不改写。
-      const isWsl = host === 'wsl'
-      const effectiveMode: 'tui' | 'visual' = isWsl ? 'tui' : (sel.mode ?? defaultModeRef.current)
-      if (isWsl && sel.mode === 'visual' && sel.sessionId && !wslMigratedRef.current.has(sel.sessionId)) {
-        wslMigratedRef.current.add(sel.sessionId)
-        setToast('该会话原为内置模式，WSL 现仅支持终端，已切换')
-        setTimeout(() => setToast(''), 4000)
-      }
-      // mode 落到 selection 上 → 驱动 currentIsTerminal（显示模式）。WSL 强制 'tui'。
+      // WSL 内置已解禁（远端 daemon，DESIGN-REMOTE batch C）；SSH 只读内置（终端不支持）。
+      const effectiveMode: 'tui' | 'visual' =
+        host === 'ssh' ? 'visual' : (sel.mode ?? defaultModeRef.current)
+      // mode 落到 selection 上 → 驱动 currentIsTerminal（显示模式）。
       setSelection({ ...sel, host, mode: effectiveMode })
       // busy 是视图级全局态，切会话必须按目标会话重 derive：上个会话生成中的 busy
       // 不能带过来（来源会话的 idle 事件会因 sid 守卫被丢弃，过来就永远清不掉）；
@@ -607,8 +594,8 @@ export default function App(): JSX.Element {
       setMessages(hist)
       // P2.4：重开的内置（Windows）会话立即 idle 起进程（priming /model）→ init 回填
       // settings → 状态栏三切换器/用量环打开即显示（幂等：活着就不重起）。失败静默，
-      // 首条 send 仍可走 startSession 兜底。
-      if (host === 'windows' && sel.sessionId) {
+      // 首条 send 仍可走 startSession 兜底。WSL 同样处理——主进程会委托远端 daemon。
+      if (host !== 'ssh' && sel.sessionId) {
         void api
           .startSessionIdle({
             host,
@@ -883,7 +870,7 @@ export default function App(): JSX.Element {
   //   终端（默认）：起一个无 resume 的交互 claude，轮询 projects 回填真实 session id。
   //     新会话没有 id，用 tok 当稳定身份（ptyId = tui-new-<tok>），回填后 ptyId 不变。
   //   内置：不起 pty，等首条消息才起进程（send → startSession 回填 id）。
-  //   WSL 只提供终端模式（内置已砍，§2.7-3）→ 强制走终端路径，无视默认模式。
+  //   WSL 内置已解禁（远端 daemon）：与 Windows 同路径，仅 idle 启动多一步远端连接。
   const onNewSession = useCallback(
     (cwd: string, host: HostKind, extraArgs?: string[], settingsPath?: string, wslUser?: string, fullPermissions?: boolean, maxBudgetUsd?: number) => {
       setShowNew(false)
@@ -899,17 +886,17 @@ export default function App(): JSX.Element {
         setErrMsg('')
         return
       }
-      // 默认可视化（且非 WSL）：不起 pty。P2.4：Windows 立即 idle 起进程（priming /model，
-      // 零 API 成本、不落 jsonl）→ init 回填 id + settings → 状态栏/用量球打开即显示；
-      // SSH 仍懒启动（main 不支持 SSH idle）。
-      if (defaultModeRef.current === 'visual' && host !== 'wsl') {
+      // 默认可视化：不起 pty。P2.4：Windows / WSL 立即 idle 起进程（priming /model，
+      // 零 API 成本、不落 jsonl）→ init 回填 id + settings → 状态栏/用量球打开即显示。
+      // （WSL 走远端 daemon，主进程 remote.ts 透明转发。）
+      if (defaultModeRef.current === 'visual') {
         const selObj: Selection = { wsDir: '', cwd, sessionId: '', title: '新会话', host, extraArgs, settingsPath, wslUser: wslUser || undefined, fullPermissions, maxBudgetUsd, mode: 'visual' }
         setSelection(selObj)
         selectionRef.current = selObj
         setMessages([])
         setStatus('idle')
         setErrMsg('')
-        if (host === 'windows') {
+        if (host === 'windows' || host === 'wsl') {
           const p = api.startSessionIdle({ host, cwd, extraArgs, settingsPath, wslUser: wslUser || undefined, fullPermissions, maxBudgetUsd }) as Promise<string>
           newIdleRef.current = p
           void p
@@ -1372,8 +1359,6 @@ export default function App(): JSX.Element {
             <button
               className={`mode-btn ${!currentIsTerminal ? 'active' : ''}`}
               onClick={() => currentIsTerminal && switchToBuiltin()}
-              disabled={selection.host === 'wsl'}
-              title={selection.host === 'wsl' ? 'WSL 会话只提供终端模式' : undefined}
             >
               内置
             </button>

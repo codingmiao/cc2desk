@@ -366,6 +366,16 @@ export function applyStreamEvent(sessionId: string, event: string, notificationT
   applyEvent(sessionId, event, Date.now(), notificationType)
 }
 
+// 远端（daemon）会话的驱动入口：daemon 的状态机已算出四态转移，这里映射回
+// 同一 applyEvent 核心以复用前台过滤 + 系统通知（daemon 不发通知，见 DESIGN-REMOTE §3.2）。
+// 映射用 UserPromptSubmit 而非 PreToolUse——settled 会话续聊时 PreToolUse 会被守卫丢弃。
+export function applyRemoteState(sessionId: string, state: string): void {
+  if (state === 'running') applyEvent(sessionId, 'UserPromptSubmit', Date.now())
+  else if (state === 'completed') applyEvent(sessionId, 'Stop', Date.now())
+  else if (state === 'needs-confirm') applyEvent(sessionId, 'Notification', Date.now(), 'permission_prompt')
+  else if (state === 'idle') markIdle(sessionId)
+}
+
 // 退出警告用（G 组）：当前处于 running / needs-confirm 的会话 id 集合（两模式共用状态机）。
 // 只读查询，不改状态机逻辑。调用方再与 live 集合求交，滤掉已关闭会话的陈旧状态。
 export function runningSessionIds(): Set<string> {
