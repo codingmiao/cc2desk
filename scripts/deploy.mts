@@ -12,7 +12,7 @@
 //
 //   发布     npx tsx scripts/deploy.mts release [--bump] [--notes-file <f>] [--channel stable]
 //                                     [--allow-dirty] [--force]
-//            发到静态服务器（地址和登录信息在 _pw/release-server.json，不进 git）。步骤：
+//            发到静态服务器（地址在 _pw/release-server.json，公钥登录，都不进 git）。步骤：
 //            工作区必须干净 → 和服务器上的版本比一下（不比它高就用 --bump 自动升一个补丁号并提交
 //            "chore: vX.Y.Z"）→ release.mts --upload → 只读校验线上 → 顺手用同一个包刷新
 //            dist/cc2desk-win2.zip。发布说明：--notes-file，否则 _pw/release-notes.md，否则按提交记录生成。

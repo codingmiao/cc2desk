@@ -4,8 +4,8 @@
 > 触发，只拉变化的文件）；远端包（cc2desk-serve）随 cc2desk 版本自动推到 WSL / SSH 主机。
 >
 > 约束：凭据/服务器信息/签名私钥只放本地（`_pw/`，gitignored），绝不进 git。本文不含任何
-> 机密。发布机配置：`_pw/release-server.json`（host/port/user/password/remoteDir/baseUrl）；
-> 签名私钥：`_pw/update-signing-key.pem`。
+> 机密。发布机配置：`_pw/release-server.json`（host/port/user/key/remoteDir/baseUrl，不含密码）；
+> 登录只用公钥（私钥 `~/.ssh/cc2desk-release`，公钥在服务器 authorized_keys 里）；签名私钥：`_pw/update-signing-key.pem`。
 
 ## 0. 结论
 
@@ -233,7 +233,7 @@ npx tsx scripts/verify-site.mts <baseUrl> [--full] [--remote-full]  只读校验
 
 （`package.json` 里是 `npm run release -- …`。）
 
-文件分工：`release.mts`（主流程）+ `release-server.mts`（ssh2 连服务器 / 上传 / 原子改名）
+文件分工：`release.mts`（主流程）+ `release-server.mts`（系统 ssh 公钥登录连服务器 / 上传 / 原子改名）
 + `remote-bundle.mts`（远端包构建与上传）。
 
 1. **构建**：`electron-vite build` + `build-daemon.mjs`（`--skip-build` 用现成 `out/`）。
@@ -244,7 +244,7 @@ npx tsx scripts/verify-site.mts <baseUrl> [--full] [--remote-full]  只读校验
 3. **清单**：全量文件 sha256 → 写包内 `cc2desk-manifest.json`。
 4. **站点树** `dist/release/site/`：`files/`（gzip 或原样）+ 全量 zip + 签名 channel
    （发布机用内置公钥自检一遍）。`--from-stage` = 跳过组包，从现成 pkg 重新生成清单和站点。
-5. **`--upload`**：读 `_pw/release-server.json`，ssh2 连发布机。
+5. **`--upload`**：读 `_pw/release-server.json`，系统 ssh 公钥登录连发布机（`BatchMode`，密钥不通直接失败，不会卡在密码提示）。
    - 防误覆盖：服务器同通道已是同版或更高版 → 拒绝（`--force` 才覆盖）；服务器上的
      channel 验签失败也拒绝。
    - 只打本次发布的版本目录成 tar 上传到 `/tmp`，远端在 `.incoming-<version>` 解包后
