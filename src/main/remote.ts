@@ -24,7 +24,7 @@ import fs from 'fs'
 import path from 'path'
 import crypto from 'crypto'
 import type { Client, ClientChannel } from 'ssh2'
-import { NdjsonReader, REMOTE_PROTOCOL_VERSION, type RemoteFrame } from '../shared/remote-protocol'
+import { NdjsonReader, REMOTE_PROTOCOL_VERSION, MAX_FRAME_BYTES, type RemoteFrame } from '../shared/remote-protocol'
 import { wslDistro, wslHome, wslExecAsUser, shQuote } from './wsl'
 import { sshConnect, sshExec, sshShell, resolveHost } from './ssh'
 import { applyRemoteState } from './hooks'
@@ -32,13 +32,17 @@ import { fetchText, fetchVerified, updateBaseUrl } from './updater'
 import { parseRemoteIndex } from './pure/update'
 import { UPDATE_PUBKEY_SPKI_B64 } from './update-pubkey'
 import type { RemoteHostCfg } from './settings'
+import type { SessionMetaPatch } from './pure/session-meta'
 import type {
+  AgentInfo,
   ChatMessage,
   ContextUsage,
   LiveEvent,
+  McpServerInfo,
   PermissionRespond,
   RemoteProgress,
   SessionSettings,
+  SkillInfo,
   StartSessionOpts
 } from '../shared/types'
 
@@ -112,19 +116,69 @@ function throttleProgress(fn: (p: RemoteProgress) => void, interval = 200): (p: 
   }
 }
 
+// ---- RPC 超时（毫秒）。没有超时的话 daemon 卡住/网络半开时调用方永远挂着 ----
+// hello 30s；起会话要 spawn CLI + init（远端机器慢时久）180s；大文件/图片写 120–180s；
+// 用量查询 60s；其余（读文件、设置、列表）缺省 30s。
+const RPC_TIMEOUTS: Record<string, number> = {
+  hello: 30000,
+  start: 180000,
+  startIdle: 180000,
+  writeFile: 180000,
+  writeText: 120000,
+  getContextUsage: 60000
+}
+const RPC_TIMEOUT_DEFAULT = 30000
+
+// ---- 意外掉线后的重连退避（毫秒，有上限）。重试次数 = 数组长度；全部失败 → 会话回落 stopped ----
+const RECONNECT_DELAYS_MS = [1000, 2000, 4000, 8000, 15000, 30000]
+const RECONNECT_MAX = RECONNECT_DELAYS_MS.length
+// 连接存活超过这个时长才算"稳定"：之后再断从头退避；不到就断视为抖动，接着上次的序号退避
+const RECONNECT_STABLE_MS = 30000
+
+function sleep(ms: number): Promise<void> {
+  return new Promise((r) => setTimeout(r, ms)) // 不 unref：主进程里 unref 的定时器不会触发
+}
+
+function connMessage(state: 'reconnecting' | 'reconnected' | 'failed', attempt: number, max: number): string {
+  if (state === 'reconnecting') return `连接已断开，正在重连（${attempt}/${max}）…`
+  if (state === 'reconnected') return '连接已恢复'
+  return `连接已断开，重连 ${max} 次均失败；请重新打开会话`
+}
+
 // ---- 连接（一台 host 一条）----
+
+interface PendingRpc {
+  resolve: (v: unknown) => void
+  reject: (e: Error) => void
+  timer: ReturnType<typeof setTimeout>
+}
 
 class RemoteConn {
   private wire: Wire | null = null
   private attach: WireAttach | null = null
-  private reader = new NdjsonReader((f) => this.onFrame(f))
+  private reader = this.newReader()
   private nextId = 1
-  private pending = new Map<number, { resolve: (v: unknown) => void; reject: (e: Error) => void }>()
+  private pending = new Map<number, PendingRpc>()
   private pendingEmits: ((e: LiveEvent) => void)[] = [] // start 未回 id 前的 emit（首 push 到达即绑定）
   alive = false
   private dead = false // kill/退出后拒绝 rpc；hello 握手阶段 alive 尚未置位，不能用 alive 当守卫
   readonly key: string
   starting: Promise<void> | null = null
+  // closing：用户侧主动断开（kill / 退出应用）——之后不再重连
+  private closing = false
+  // reconnecting：意外掉线后重连循环在跑（期间 join() 立即报错，不排队等）
+  private reconnecting = false
+  // reconnectFailed：重试耗尽。之后的 start() 报"重连失败"而不是"未连接"
+  private reconnectFailed = false
+  private attempt = 0
+  // 抖动防护：上次连上时的重试序号 + 连接存活起点。连上后 STABLE_MS 内又断 → 下次从同一个
+  // 序号继续退避（而不是每次成功都清零、永远 1s 间隔空转）；稳定超过 STABLE_MS 才算真正恢复。
+  private lastAttempt = 0
+  private aliveAt = 0
+  // 恢复会话期间（resumeAll）又掉线：循环结束后再起一轮重连，而不是把剩下的会话判"恢复失败"
+  private reexit = false
+  // 重连后要在远端重新拉起的会话：sessionId → 首次 start/startIdle 的参数（resume 用）
+  private sessionOpts = new Map<string, StartSessionOpts>()
 
   constructor(
     readonly kind: 'wsl' | 'ssh',
@@ -132,6 +186,13 @@ class RemoteConn {
     private factory: WireFactory
   ) {
     this.key = kind === 'wsl' ? `wsl:${label}` : `ssh:${label}`
+  }
+
+  private newReader(): NdjsonReader {
+    return new NdjsonReader(
+      (f) => this.onFrame(f),
+      (n) => process.stderr.write(`[remote:${this.key}] dropped oversize frame buffer (${n} bytes)\n`)
+    )
   }
 
   private emitFor(sessionId: string): ((e: LiveEvent) => void) | undefined {
@@ -160,17 +221,34 @@ class RemoteConn {
     if ('ok' in f && this.pending.has(f.id)) {
       const p = this.pending.get(f.id)!
       this.pending.delete(f.id)
+      clearTimeout(p.timer)
       if (f.ok) p.resolve(f.result)
       else p.reject(new Error(f.error ?? 'daemon 错误'))
     }
   }
 
+  // 一次 RPC：带超时（见 RPC_TIMEOUTS），超时/断线时 pending 必清（否则 Map 只增不减）。
   rpc<T = unknown>(op: string, args?: Record<string, unknown>): Promise<T> {
     if (this.dead || !this.wire) return Promise.reject(new Error('远端连接已断开'))
     const id = this.nextId++
+    const line = JSON.stringify({ id, op, args }) + '\n'
+    if (line.length > MAX_FRAME_BYTES) {
+      return Promise.reject(new Error(`请求过大（${op}，${Math.round(line.length / 1048576)}MB），超过单帧上限`))
+    }
+    const ms = RPC_TIMEOUTS[op] ?? RPC_TIMEOUT_DEFAULT
     return new Promise<T>((resolve, reject) => {
-      this.pending.set(id, { resolve: resolve as (v: unknown) => void, reject })
-      this.wire!.write(JSON.stringify({ id, op, args }) + '\n')
+      const timer = setTimeout(() => {
+        this.pending.delete(id)
+        reject(new Error(`远端响应超时（${op}，${Math.round(ms / 1000)}s）`))
+      }, ms)
+      this.pending.set(id, { resolve: resolve as (v: unknown) => void, reject, timer })
+      try {
+        this.wire!.write(line)
+      } catch (e) {
+        clearTimeout(timer)
+        this.pending.delete(id)
+        reject(e instanceof Error ? e : new Error(String(e)))
+      }
     })
   }
 
@@ -179,33 +257,63 @@ class RemoteConn {
     return this.attach?.run?.(cmd, stdin)
   }
 
+  // 记住"这个会话是用什么参数起的"——意外掉线重连后据此在远端重新拉起（resume 同一 sessionId）。
+  rememberSession(sessionId: string, opts: StartSessionOpts): void {
+    this.sessionOpts.set(sessionId, opts)
+  }
+  // 会话被用户关闭：不再参与重连恢复。
+  forgetSession(sessionId: string): void {
+    this.sessionOpts.delete(sessionId)
+  }
+
   // ensureInstalled + 起 daemon + hello。并发调只跑一次（starting 复用）。
+  // 重连进行中调它 → 等重连结束（成功即返回；失败报"重连失败"）。
   async start(): Promise<void> {
     if (this.alive) return
-    if (!this.starting) this.starting = this.doStart()
+    if (!this.starting) this.starting = this.boot()
+    const p = this.starting
     try {
-      await this.starting
+      await p
     } finally {
-      this.starting = null
+      // 可能是重连循环的 promise（循环自己清），只清自己这一次的
+      if (this.starting === p) this.starting = null
     }
+    if (!this.alive) throw new Error(this.reconnectFailed ? '远端连接已断开，重连失败' : '远端连接已断开')
   }
 
   // 后台只读 RPC（文件树 / 查看器 2s 轮询 / @ 补全）用：活着 → 立即可用；正在准备 → 等这次准备
-  // （失败随它报错）；没活着也没在准备 → 报"远端未连接"。绝不在后台触发 start()：
+  // （失败随它报错）；没活着也没在准备 → 报"远端未连接"；重连中 → 立即报错（不排队等，
+  // 否则 2s 轮询会在重连期间堆一串等待者）。绝不在后台触发 start()：
   // getConn 失败/断开后会把连接从表里删掉，后台调用若各自冷启动，SSH 掉线时 2s 轮询就会
   // 不停地重连 + 重装远端包。连接只由显式的会话操作（start/startIdle/打开会话读历史）建立。
   async join(): Promise<RemoteConn> {
     if (this.alive) return this
+    if (this.reconnecting) throw new Error('远端连接已断开，正在重连')
     if (this.starting) {
       await this.starting
       if (this.alive) return this
     }
-    throw new Error('远端未连接')
+    throw new Error(this.reconnectFailed ? '远端连接已断开，重连失败' : '远端未连接')
   }
 
-  private async doStart(): Promise<void> {
+  private async boot(): Promise<void> {
+    this.reconnectFailed = false
+    this.attempt = 0
+    try {
+      await this.connectOnce()
+    } catch (e) {
+      this.teardown(new Error('远端连接已断开'))
+      conns.delete(this.key) // 首次建立失败：从表里摘掉，下次显式操作重新来（不进重连）
+      throw e instanceof Error ? e : new Error(String(e))
+    }
+  }
+
+  // 建一次承载（安装检查 → 起 daemon → hello）。失败时把本次半成品拆干净再抛。
+  private async connectOnce(): Promise<void> {
     this.dead = false
     const report = (p: RemoteProgress) => {
+      // 重连时的 launch/done 不进 UI 横幅（那不是"正在准备"），只有首建/首装才报进度
+      if (this.reconnecting) return
       for (const l of progressListeners) l(this.key, p)
     }
     const att = await this.factory(
@@ -219,46 +327,150 @@ class RemoteConn {
 
     try {
       report({ stage: 'launch', label: '启动远端守护进程' })
-      const hello = await withTimeout(this.rpc('hello', { protocolVersion: REMOTE_PROTOCOL_VERSION }), 30000, 'hello 握手超时')
-      const v = (hello as { version?: unknown })?.version
-      if (typeof v !== 'string') throw new Error('hello 应答缺 version')
+      const hello = await this.rpc<{ version?: unknown }>('hello', { protocolVersion: REMOTE_PROTOCOL_VERSION })
+      if (typeof hello?.version !== 'string') throw new Error('hello 应答缺 version')
     } catch (e) {
-      this.kill()
+      this.teardown(new Error('远端连接已断开'))
       throw e instanceof Error ? e : new Error(String(e))
     }
     this.alive = true
     report({ stage: 'done', label: '' })
   }
 
-  private onExit(): void {
+  // 拆承载 + 清在途 RPC/emit。可重入（exit 回调与失败路径可能各调一次）。
+  private teardown(err: Error): void {
     this.alive = false
     this.dead = true
+    const wire = this.wire
     this.wire = null
     this.attach = null
-    const err = new Error('远端连接已断开')
-    for (const p of this.pending.values()) p.reject(err)
-    this.pending.clear()
-    conns.delete(this.key)
-    // 该连接上的每个会话：收尾 stopped（UI 回落"重新打开即 resume"）
-    for (const [sid, conn] of sessionOwner) {
-      if (conn !== this) continue
-      sessionOwner.delete(sid)
-      const emit = sessionEmits.get(sid)
-      sessionEmits.delete(sid)
-      emit?.({ type: 'status', sessionId: sid, status: 'stopped' })
-    }
-  }
-
-  kill(): void {
-    this.alive = false
-    this.dead = true
     try {
-      this.wire?.kill()
+      wire?.kill()
     } catch {
       /* ignore */
     }
-    this.wire = null
-    this.attach = null
+    for (const p of this.pending.values()) {
+      clearTimeout(p.timer)
+      p.reject(err)
+    }
+    this.pending.clear()
+    this.pendingEmits = []
+    this.reader = this.newReader()
+    // sessionOwner / sessionEmits / sessionOpts 不动：重连成功后还要用它们恢复会话
+  }
+
+  private ownedIds(): string[] {
+    const out: string[] = []
+    for (const [sid, conn] of sessionOwner) if (conn === this) out.push(sid)
+    return out
+  }
+
+  private connEvent(sessionId: string, state: 'reconnecting' | 'reconnected' | 'failed'): LiveEvent {
+    return { type: 'conn', sessionId, state, attempt: this.attempt, max: RECONNECT_MAX, message: connMessage(state, this.attempt, RECONNECT_MAX) }
+  }
+
+  // 会话收尾：摘表 + stopped（有 conn 事件先发它，UI 先知道原因再看到 stopped）
+  private dropSession(sessionId: string, connEv?: LiveEvent): void {
+    sessionOwner.delete(sessionId)
+    this.sessionOpts.delete(sessionId)
+    const emit = sessionEmits.get(sessionId)
+    sessionEmits.delete(sessionId)
+    if (connEv) emit?.(connEv)
+    emit?.({ type: 'status', sessionId, status: 'stopped' })
+  }
+
+  // 承载断了。三种情形：
+  //   主动断开（closing）→ 什么都不做（kill 已拆）；
+  //   握手阶段就断（alive 还没置位）→ 只拆，由 connectOnce 的失败路径收尾；
+  //   建立之后意外掉线 → 进入重连循环（有上限），成功后把该连接上的会话逐个 resume 回来。
+  private onExit(): void {
+    if (this.closing) return
+    const established = this.alive
+    this.teardown(new Error('远端连接已断开'))
+    if (!established) return
+    if (Date.now() - this.aliveAt < RECONNECT_STABLE_MS) this.attempt = this.lastAttempt // 连上就断：接着退避
+    else this.attempt = 0 // 稳定运行过一阵才断：从头开始重试
+    if (this.reconnecting) {
+      this.reexit = true // 正在恢复会话时又断：循环收尾时再起一轮
+      return
+    }
+    this.beginReconnect()
+  }
+
+  private beginReconnect(): void {
+    this.reconnecting = true
+    const loop = this.reconnectLoop()
+    this.starting = loop // 显式的 start() 等重连结果；join() 见 reconnecting 直接报错
+    void loop.finally(() => {
+      this.reconnecting = false
+      if (this.starting === loop) this.starting = null
+      if (this.reexit && !this.closing) {
+        this.reexit = false
+        this.beginReconnect()
+      }
+    })
+  }
+
+  private async reconnectLoop(): Promise<void> {
+    for (;;) {
+      const owned = this.ownedIds()
+      if (this.closing || !owned.length) {
+        if (!owned.length) conns.delete(this.key) // 没有要恢复的会话了：不用重连，下次显式操作再建
+        return
+      }
+      if (this.attempt >= RECONNECT_MAX) {
+        this.reconnectFailed = true
+        for (const sid of owned) this.dropSession(sid, this.connEvent(sid, 'failed'))
+        conns.delete(this.key)
+        return
+      }
+      const n = this.attempt + 1
+      this.attempt = n // 先记下第几次再发事件：提示里是 "1/6" 而不是 "0/6"
+      for (const sid of owned) sessionEmits.get(sid)?.(this.connEvent(sid, 'reconnecting'))
+      await sleep(RECONNECT_DELAYS_MS[this.attempt - 1])
+      if (this.closing) return
+      try {
+        await this.connectOnce()
+      } catch (e) {
+        process.stderr.write(`[remote:${this.key}] reconnect ${n}/${RECONNECT_MAX} failed: ${errMsg(e)}\n`)
+        continue
+      }
+      this.lastAttempt = n // 记下这次是第几次试通的；连上就断的话从它接着退避
+      this.attempt = 0
+      this.aliveAt = Date.now()
+      await this.resumeAll()
+      return
+    }
+  }
+
+  // 重连成功：把记住的会话逐个在远端重新拉起（startIdle + resumeId，daemon 回同一 sessionId）。
+  // 被打断的那一轮回复丢了（daemon 进程没了，流没法续），会话以 idle 回到可发消息状态。
+  private async resumeAll(): Promise<void> {
+    for (const sid of this.ownedIds()) {
+      const o = this.sessionOpts.get(sid)
+      if (!o) {
+        this.dropSession(sid)
+        continue
+      }
+      try {
+        const env = await relayEnv(o, this)
+        await this.rpc<string>('startIdle', { opts: { ...o, resumeId: sid }, env })
+      } catch (e) {
+        // 恢复途中连接又断了：不是这条会话的问题，停在这里，剩下的由下一轮重连接着恢复
+        if (!this.alive) return
+        sessionEmits.get(sid)?.({ type: 'error', sessionId: sid, message: `重连后恢复会话失败：${errMsg(e)}` })
+        this.dropSession(sid)
+        continue
+      }
+      sessionEmits.get(sid)?.(this.connEvent(sid, 'reconnected'))
+    }
+  }
+
+  // 主动断开（关闭应用 / stopAll）：拆承载、摘表，不重连。会话的 stopped 由调用方发。
+  kill(): void {
+    this.closing = true
+    this.teardown(new Error('远端连接已断开'))
+    this.sessionOpts.clear()
     conns.delete(this.key)
   }
 }
@@ -322,52 +534,46 @@ function sshFactory(cfg: RemoteHostCfg): WireFactory {
     client.on('error', (e: Error) => onStderr(`ssh error: ${e.message}\n`))
     client.on('close', () => fireExit())
 
-    const home = (await sshExec(client, 'printf %s "$HOME"', undefined, 15000)).stdout.trim()
-    if (!home || !home.startsWith('/')) throw new Error(`SSH home 探测失败（${cfg.host}）`)
-    await ensureInstalledRun((cmd, stdin, ms) => sshExec(client, cmd, stdin, ms), home, onProgress)
+    try {
+      const home = (await sshExec(client, 'printf %s "$HOME"', undefined, 15000)).stdout.trim()
+      if (!home || !home.startsWith('/')) throw new Error(`SSH home 探测失败（${cfg.host}）`)
+      await ensureInstalledRun((cmd, stdin, ms) => sshExec(client, cmd, stdin, ms), home, onProgress)
 
-    const shell: ClientChannel = await sshShell(client)
-    shell.setEncoding('utf8')
-    shell.on('data', (c: string) => onData(c))
-    shell.stderr.setEncoding('utf8')
-    shell.stderr.on('data', (c: string) => onStderr(c))
-    shell.on('close', () => fireExit())
-    // 先喂 daemon 启动命令（bash -lc 语义：登录 shell 的 PATH/node 环境）；
-    // exec 替换进程后，后续写进通道的就是 daemon 的 stdin（顺序天然保持）。
-    // 无 PTY → 无回显，stdout 起来即纯 NDJSON。
-    shell.write('exec bash -lc \'exec node "$HOME/.cc2desk/serve.mjs"\'\n')
-    return {
-      wire: {
-        write: (s) => shell.write(s),
-        end: () => shell.end(),
-        kill: () => {
-          try {
-            shell.close()
-          } catch {
-            /* ignore */
+      // 先喂 daemon 启动命令（bash -lc 语义：登录 shell 的 PATH/node 环境）；
+      // exec 替换进程后，后续写进通道的就是 daemon 的 stdin（顺序天然保持）。
+      // 无 PTY → 无回显，stdout 起来即纯 NDJSON。
+      const shell: ClientChannel = await sshShell(client)
+      shell.setEncoding('utf8')
+      shell.on('data', (c: string) => onData(c))
+      shell.stderr.setEncoding('utf8')
+      shell.stderr.on('data', (c: string) => onStderr(c))
+      shell.on('close', () => fireExit())
+      shell.write('exec bash -lc \'exec node "$HOME/.cc2desk/serve.mjs"\'\n')
+      return {
+        wire: {
+          write: (s) => shell.write(s),
+          end: () => shell.end(),
+          kill: () => {
+            try {
+              shell.close()
+            } catch {
+              /* ignore */
+            }
+            fireExit()
           }
-          fireExit()
-        }
-      },
-      run: (cmd, stdin) => sshExec(client, cmd, stdin)
+        },
+        run: (cmd, stdin) => sshExec(client, cmd, stdin)
+      }
+    } catch (e) {
+      // 承载没建起来（首装中途失败等）：把这条 SSH 连接也关掉，别泄漏
+      try {
+        client.end()
+      } catch {
+        /* ignore */
+      }
+      throw e instanceof Error ? e : new Error(String(e))
     }
   }
-}
-
-function withTimeout<T>(p: Promise<T>, ms: number, what: string): Promise<T> {
-  return new Promise<T>((resolve, reject) => {
-    const t = setTimeout(() => reject(new Error(what)), ms)
-    p.then(
-      (v) => {
-        clearTimeout(t)
-        resolve(v)
-      },
-      (e) => {
-        clearTimeout(t)
-        reject(e instanceof Error ? e : new Error(String(e)))
-      }
-    )
-  })
 }
 
 // ---- 注册表 ----
@@ -376,30 +582,33 @@ const conns = new Map<string, RemoteConn>()
 const sessionOwner = new Map<string, RemoteConn>()
 const sessionEmits = new Map<string, ((e: LiveEvent) => void)>()
 
+// 一条远端连接的键：wsl:<user> / ssh:<主机名>。本地会话 → null。
+// 进度事件按它过滤（同一条连接的进度才进当前会话的"正在准备"横幅，避免两个远端会话串台）。
+export function remoteConnKey(opts: Pick<StartSessionOpts, 'host' | 'wslUser' | 'sshHost'>): string | null {
+  if (opts.host === 'ssh') return `ssh:${resolveHost(opts.sshHost).name}` // 未配置/找不到 → 抛错（UI 转提示）
+  if (opts.host === 'wsl') return `wsl:${opts.wslUser ?? ''}`
+  return null
+}
+
 async function getConn(opts: StartSessionOpts): Promise<RemoteConn> {
   let key: string
-  let conn: RemoteConn
+  let make: () => RemoteConn
   if (opts.host === 'ssh') {
-    const cfg = resolveHost(opts.sshHost) // 未配置/找不到 → 抛错（UI 转提示）
+    const cfg = resolveHost(opts.sshHost)
     key = `ssh:${cfg.name}`
-    let c = conns.get(key)
-    if (!c) {
-      c = new RemoteConn('ssh', cfg.name, sshFactory(cfg))
-      conns.set(key, c)
-    }
-    conn = c
+    make = () => new RemoteConn('ssh', cfg.name, sshFactory(cfg))
   } else {
     const user = opts.wslUser || undefined
     key = `wsl:${user ?? ''}`
-    let c = conns.get(key)
-    if (!c) {
-      c = new RemoteConn('wsl', user ?? '', wslFactory(user))
-      conns.set(key, c)
-    }
-    conn = c
+    make = () => new RemoteConn('wsl', user ?? '', wslFactory(user))
   }
-  await conn.start()
-  return conn
+  let c = conns.get(key)
+  if (!c) {
+    c = make()
+    conns.set(key, c)
+  }
+  await c.start()
+  return c
 }
 
 // ---- 会话出入口（claude.ts 本地 sessions 未命中时走这里）----
@@ -474,14 +683,16 @@ export async function remoteStartSession(
 ): Promise<string> {
   const conn = await getConn(opts)
   conn['pendingEmits'].push(emit) // bindEmit 在首 push 到达时按 sessionId 绑定
+  const ropts = remoteOpts(opts)
   try {
     const sid = await conn.rpc<string>('start', {
-      opts: remoteOpts(opts),
+      opts: ropts,
       firstMessage,
       env: await relayEnv(opts, conn)
     })
     if (typeof sid !== 'string' || !sid) throw new Error('daemon start 未返回 sessionId')
     sessionOwner.set(sid, conn)
+    conn.rememberSession(sid, ropts) // 意外掉线后据此 resume
     if (!sessionEmits.has(sid)) sessionEmits.set(sid, emit)
     return sid
   } catch (e) {
@@ -493,13 +704,15 @@ export async function remoteStartSession(
 export async function remoteStartSessionIdle(opts: StartSessionOpts, emit: (e: LiveEvent) => void): Promise<string> {
   const conn = await getConn(opts)
   conn['pendingEmits'].push(emit)
+  const ropts = remoteOpts(opts)
   try {
     const sid = await conn.rpc<string>('startIdle', {
-      opts: remoteOpts(opts),
+      opts: ropts,
       env: await relayEnv(opts, conn)
     })
     if (typeof sid !== 'string' || !sid) throw new Error('daemon startIdle 未返回 sessionId')
     sessionOwner.set(sid, conn)
+    conn.rememberSession(sid, ropts)
     if (!sessionEmits.has(sid)) sessionEmits.set(sid, emit)
     return sid
   } catch (e) {
@@ -533,6 +746,7 @@ export function remoteKill(sessionId: string): void {
     emit?.({ type: 'status', sessionId, status: 'stopped' })
     return
   }
+  conn.forgetSession(sessionId) // 重连期间关闭的会话不再被恢复
   void conn.rpc('kill', { sessionId }).catch(() => {})
   emit?.({ type: 'status', sessionId, status: 'stopped' })
 }
@@ -691,6 +905,48 @@ export async function remoteWriteText(
 ): Promise<void> {
   const conn = await fileConn(sshHost)
   await conn.rpc('writeText', { cwd, filePath, content })
+}
+
+// ---- 会话元信息写（重命名 / 保存设置 / 删除 / 复制）：SSH 的 projects 在远端，走 daemon ----
+// 实现与主进程同源（pure/session-meta.ts）。显式的用户操作 → getConn（命中缓存；
+// 连接没了就重建，同 readHistory）。dir 是工作区编码目录名，daemon 自己拼 projectsRoot。
+export async function remoteSaveMeta(sshHost: string | undefined, dir: string, sessionId: string, meta: SessionMetaPatch): Promise<void> {
+  const conn = await getConn(sshOpts(sshHost))
+  await conn.rpc('saveMeta', { dir, sessionId, meta })
+}
+
+export async function remoteRenameSession(sshHost: string | undefined, dir: string, sessionId: string, title: string): Promise<void> {
+  const conn = await getConn(sshOpts(sshHost))
+  await conn.rpc('renameSession', { dir, sessionId, title })
+}
+
+export async function remoteDeleteSession(sshHost: string | undefined, dir: string, sessionId: string): Promise<void> {
+  const conn = await getConn(sshOpts(sshHost))
+  await conn.rpc('deleteSession', { dir, sessionId })
+}
+
+export async function remoteCopySession(sshHost: string | undefined, dir: string, sessionId: string): Promise<string> {
+  const conn = await getConn(sshOpts(sshHost))
+  const id = await conn.rpc<string>('copySession', { dir, sessionId })
+  if (typeof id !== 'string' || !id) throw new Error('daemon copySession 未返回新 sessionId')
+  return id
+}
+
+// ---- 状态栏旁的列表（/skills、MCP、agents）：SSH 的配置文件在远端 home，走 daemon ----
+// 实现与主进程同源（skills.ts / mcp.ts / agents.ts）。一次性读取（选中会话 / 发 / 时）→ getConn。
+export async function remoteListSkills(sshHost: string | undefined, cwd: string): Promise<SkillInfo[]> {
+  const conn = await getConn(sshOpts(sshHost))
+  return conn.rpc<SkillInfo[]>('listSkills', { cwd })
+}
+
+export async function remoteListMcp(sshHost: string | undefined, cwd: string): Promise<McpServerInfo[]> {
+  const conn = await getConn(sshOpts(sshHost))
+  return conn.rpc<McpServerInfo[]>('listMcpServers', { cwd })
+}
+
+export async function remoteListAgents(sshHost: string | undefined, cwd: string): Promise<AgentInfo[]> {
+  const conn = await getConn(sshOpts(sshHost))
+  return conn.rpc<AgentInfo[]>('listAgents', { cwd })
 }
 
 // ---- 安装器（一次性，自动；bundleHash 未变则秒过）----

@@ -295,6 +295,11 @@ export type LiveEvent =
   // 远端（WSL/SSH）会话点开时的连接准备进度：首装远端包要几十秒，UI 显示"正在准备"。
   // 没有 sessionId（会话还没起来），只发给"正在等这条连接起来"的那次 start/startIdle 的发起方窗口。
   | { type: 'remote-progress'; progress: RemoteProgress } // 见下方 RemoteProgress
+  // 远端连接状态（仅主进程发出，不来自 daemon）：意外掉线后的重连过程。见 remote.ts reconnectLoop。
+  //   reconnecting：正在第 attempt/max 次重试，message 可直接显示（"连接已断开，正在重连（n/max）…"）
+  //   reconnected：重连成功，会话已在远端重新拉起（idle）
+  //   failed：重试耗尽，会话回落 stopped
+  | { type: 'conn'; sessionId: string; state: 'reconnecting' | 'reconnected' | 'failed'; attempt: number; max: number; message: string }
 
 // 远端连接准备阶段（remote.ts onRemoteProgress）。download 带 received/total 字节数。
 export interface RemoteProgress {

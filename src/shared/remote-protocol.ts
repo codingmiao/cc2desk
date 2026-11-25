@@ -10,7 +10,9 @@
 import type { LiveEvent } from './types'
 
 // 协议版本：两端 hello 握手比对，不一致即拒绝连接（防老 client 连新 daemon）。
-export const REMOTE_PROTOCOL_VERSION = 1
+//   2：会话元信息写（saveMeta/renameSession/deleteSession/copySession）+ 技能/MCP/agents 列表
+//      （与本地 Windows 内置模式对齐，见 pure/session-meta.ts）
+export const REMOTE_PROTOCOL_VERSION = 2
 
 // ---- op 名单（与本地 IPC 面 1:1，见 DESIGN-REMOTE.md §2.4）----
 export type RemoteOp =
@@ -41,6 +43,15 @@ export type RemoteOp =
   | 'completeFiles'
   | 'isDir'
   | 'writeText'
+  // 会话元信息（sidecar/jsonl）写：实现与主进程同源（pure/session-meta.ts）
+  | 'saveMeta'
+  | 'renameSession'
+  | 'deleteSession'
+  | 'copySession'
+  // 状态栏旁的三个列表（/skills、MCP、agents）：实现与主进程同源（skills.ts / mcp.ts / agents.ts）
+  | 'listSkills'
+  | 'listMcpServers'
+  | 'listAgents'
   | 'shutdown'
 
 // ---- 帧 ----
@@ -80,20 +91,42 @@ export function decodeFrame(line: string): RemoteFrame | null {
 
 // ---- NDJSON 行读取器（ReadableStream / 子进程 stdout 通用）----
 // 用法：onLine(chunk) 喂原始字节文本，回调逐帧吐出。
+// 单帧上限。粘贴图片 base64、大文件读写都是"一行一帧"，给个够用的上限防内存被
+// 一行畸形数据撑爆（96MB ≈ 粘贴图 base64 64MB 之上再留余量）。超过的帧整段丢弃并回调。
+export const MAX_FRAME_BYTES = 96 * 1024 * 1024
+
 export class NdjsonReader {
+  // scanned：buf 里已经确认不含 '\n' 的前缀长度。大帧（几十 MB）分很多 chunk 到达时，
+  // 不必每次都从头 indexOf（O(n²)），只从上次扫到的位置接着找。
   private buf = ''
-  constructor(private readonly onFrame: (f: RemoteFrame) => void) {}
+  private scanned = 0
+  constructor(
+    private readonly onFrame: (f: RemoteFrame) => void,
+    private readonly onOversize?: (droppedBytes: number) => void
+  ) {}
 
   feed(text: string): void {
     this.buf += text
     for (;;) {
-      const i = this.buf.indexOf('\n')
-      if (i < 0) break
+      const i = this.buf.indexOf('\n', this.scanned)
+      if (i < 0) {
+        this.scanned = this.buf.length
+        break
+      }
       const line = this.buf.slice(0, i)
       this.buf = this.buf.slice(i + 1)
+      this.scanned = 0
       const f = decodeFrame(line)
       if (f) this.onFrame(f)
       // 解析失败的行丢弃（daemon 启动横幅等非协议输出不应出现，出现也别炸通道）
+    }
+    // 半帧超限：对端发了一帧比上限还大的数据（或 stdout 混入了非协议输出）→ 丢弃缓冲，
+    // 丢到下一个换行为止（残帧解析不出合法 JSON，自然被丢），不让它无限涨。
+    if (this.buf.length > MAX_FRAME_BYTES) {
+      const dropped = this.buf.length
+      this.buf = ''
+      this.scanned = 0
+      this.onOversize?.(dropped)
     }
   }
 }

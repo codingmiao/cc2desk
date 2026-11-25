@@ -43,6 +43,10 @@ import {
   writeFilePure
 } from '../main/pure/files'
 import { persistSuggestions } from '../main/permRules'
+import { saveMetaPure, renameSessionPure, deleteSessionPure, copySessionPure, type SessionMetaPatch } from '../main/pure/session-meta'
+import { listSkills } from '../main/skills'
+import { listMcpServers } from '../main/mcp'
+import { listAgents } from '../main/agents'
 import type {
   BgTask,
   ContextUsage,
@@ -572,6 +576,9 @@ function makeCanUseTool(s: RemoteSess): CanUseTool {
 // cwd 不存在时 SDK 只会报 "native binary ... exists but failed to launch（libc 不匹配）"——
 // 实为 spawn ENOENT，用户会以为预编译包坏了。起进程前先查一句，给人话。
 async function checkCwd(cwd: string): Promise<void> {
+  // 相对/空 cwd 会让 CLI 以 daemon 的进程 cwd（远端 home）起会话，项目文件全找不到 → 明确拒绝
+  if (typeof cwd !== 'string' || !cwd.trim()) throw new Error('缺少工作目录（opts.cwd 为空）')
+  if (!cwd.startsWith('/')) throw new Error(`工作目录必须是绝对路径：${cwd}`)
   try {
     if (!(await fs.stat(cwd)).isDirectory()) throw new Error('not a directory')
   } catch {
@@ -731,6 +738,30 @@ function stopAllSessions(): void {
 // daemon 自己拼 projectsRoot/<dir> —— client 无需知道远端绝对路径。
 let helloDone = false
 
+// 以 projectsRoot 下工作区目录为目标的 op 的公共参数校验：dir 是编码后的目录名（相对
+// projectsRoot），sessionId 是 uuid。缺失/畸形（绝对路径、带 ..）即报清楚，不让它逃出 projects 根。
+function dirArgs(op: string, args: Record<string, unknown>): { dir: string; sessionId: string } {
+  const dir = String(args['dir'] ?? '')
+  const sessionId = String(args['sessionId'] ?? '')
+  if (!dir) throw new Error(`${op} 缺少 dir`)
+  if (path.isAbsolute(dir) || dir.split(/[\\/]/).includes('..')) throw new Error(`${op} 的 dir 非法（必须是 projects 下的目录名）：${dir}`)
+  // sessionId 为空会落到 <dir>/.meta.json 这类非会话文件上 → 直接拒
+  if (dirArgsNeedsSid.has(op) && !/^[A-Za-z0-9_-]+$/.test(sessionId)) throw new Error(`${op} 缺少或非法 sessionId`)
+  return { dir, sessionId }
+}
+const dirArgsNeedsSid = new Set(['readHistory', 'saveMeta', 'renameSession', 'deleteSession', 'copySession'])
+// readUserInputs 只要 dir。以 cwd 为目标的只读列表 op：空/相对 cwd 会相对 daemon 的 home 去读 → 拒。
+function cwdArg(op: string, args: Record<string, unknown>): string {
+  const cwd = String(args['cwd'] ?? '')
+  if (!cwd.startsWith('/')) throw new Error(`${op} 缺少 cwd 或不是绝对路径：${cwd || '(空)'}`)
+  return cwd
+}
+
+// 大 payload 上限：base64 图片 64MB（client 单帧 96MB 之内再拦一道，daemon 不全文驻留超大对象）；
+// 查看器保存的文本 32MB。
+const MAX_WRITE_B64 = 64 * 1024 * 1024
+const MAX_WRITE_TEXT = 32 * 1024 * 1024
+
 async function handleRequest(req: RemoteRequest): Promise<void> {
   const { id, op, args = {} } = req
 
@@ -852,16 +883,16 @@ async function handleRequest(req: RemoteRequest): Promise<void> {
       return
     }
     case 'readHistory': {
-      const dir = String(args['dir'] ?? '')
+      const opts = dirArgs('readHistory', args)
       const tail = typeof args['tail'] === 'number' ? args['tail'] : undefined
-      respond(id, await readHistory(String(args['sessionId'] ?? ''), path.join(projectsRoot(), dir), tail))
+      respond(id, await readHistory(opts.sessionId, path.join(projectsRoot(), opts.dir), tail))
       return
     }
     case 'readUserInputs':
-      respond(id, await readUserInputs(path.join(projectsRoot(), String(args['dir'] ?? ''))))
+      respond(id, await readUserInputs(path.join(projectsRoot(), dirArgs('readUserInputs', args).dir)))
       return
     case 'listCommands':
-      respond(id, await listCommands(String(args['cwd'] ?? '')))
+      respond(id, await listCommands(cwdArg(op, args)))
       return
     case 'isLive':
       respond(id, isLive(String(args['sessionId'] ?? '')))
@@ -870,8 +901,10 @@ async function handleRequest(req: RemoteRequest): Promise<void> {
       // 粘贴图片上传：base64 → 远端文件。先建父目录（<cwd>/.cc2desk-paste/ 首贴时不存在）。
       const p = String(args['path'] ?? '')
       if (!p) throw new Error('writeFile 缺少 path')
+      const b64 = String(args['base64'] ?? '')
+      if (b64.length > MAX_WRITE_B64) throw new Error(`图片过大（${Math.round((b64.length * 3) / 4 / 1048576)}MB），超过 ${MAX_WRITE_B64 / 1048576}MB 上限`)
       await fs.mkdir(path.dirname(p), { recursive: true })
-      await fs.writeFile(p, Buffer.from(String(args['base64'] ?? ''), 'base64'))
+      await fs.writeFile(p, Buffer.from(b64, 'base64'))
       respond(id, null)
       return
     }
@@ -891,9 +924,47 @@ async function handleRequest(req: RemoteRequest): Promise<void> {
     case 'isDir':
       respond(id, await isDirPure(String(args['cwd'] ?? ''), String(args['filePath'] ?? '')))
       return
-    case 'writeText':
-      await writeFilePure(String(args['cwd'] ?? ''), String(args['filePath'] ?? ''), String(args['content'] ?? ''))
+    case 'writeText': {
+      const content = String(args['content'] ?? '')
+      // 单帧上限内的再加一道：几十 MB 的文本经 JSON 一行传输 + daemon 全文驻留内存，不接
+      if (content.length > MAX_WRITE_TEXT) throw new Error(`文件过大（${Math.round(content.length / 1048576)}MB），超过 ${MAX_WRITE_TEXT / 1048576}MB 上限，请在编辑器里改`)
+      await writeFilePure(String(args['cwd'] ?? ''), String(args['filePath'] ?? ''), content)
       respond(id, null)
+      return
+    }
+    // ---- 会话元信息写：与主进程 storage.ts 同源（pure/session-meta.ts）----
+    case 'saveMeta': {
+      const opts = dirArgs(op, args)
+      await saveMetaPure(path.join(projectsRoot(), opts.dir), opts.sessionId, (args['meta'] ?? {}) as SessionMetaPatch)
+      respond(id, null)
+      return
+    }
+    case 'renameSession': {
+      const opts = dirArgs(op, args)
+      await renameSessionPure(path.join(projectsRoot(), opts.dir), opts.sessionId, String(args['title'] ?? ''))
+      respond(id, null)
+      return
+    }
+    case 'deleteSession': {
+      const opts = dirArgs(op, args)
+      await deleteSessionPure(path.join(projectsRoot(), opts.dir), opts.sessionId)
+      respond(id, null)
+      return
+    }
+    case 'copySession': {
+      const opts = dirArgs(op, args)
+      respond(id, await copySessionPure(path.join(projectsRoot(), opts.dir), opts.sessionId))
+      return
+    }
+    // ---- 技能 / MCP / agents 列表：与主进程同源 ----
+    case 'listSkills':
+      respond(id, await listSkills(cwdArg(op, args)))
+      return
+    case 'listMcpServers':
+      respond(id, await listMcpServers(cwdArg(op, args)))
+      return
+    case 'listAgents':
+      respond(id, await listAgents(cwdArg(op, args)))
       return
     case 'shutdown':
       stopAllSessions()
@@ -923,7 +994,12 @@ function shutdown(code: number): void {
 
 // ---- stdio 主循环 ----
 const reader = new NdjsonReader((f) => {
-  if (!('id' in f) || !('op' in f)) return // 只处理请求帧（响应/推送不会出现在 stdin）
+  // 只处理请求帧（响应/推送不会出现在 stdin）。id 非数字 / op 非字符串的畸形帧无处回包，丢弃并记 stderr。
+  const raw = f as unknown as Record<string, unknown>
+  if (typeof raw['id'] !== 'number' || typeof raw['op'] !== 'string') {
+    if ('id' in f || 'op' in f) console.error('[daemon] malformed request frame dropped:', JSON.stringify(f).slice(0, 200))
+    return
+  }
   const req = f as RemoteRequest
   void handleRequest(req).catch((e) => {
     respondErr(req.id, e)
