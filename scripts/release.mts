@@ -15,7 +15,6 @@
 //   _pw/release-server.json        发布机 SSH + baseUrl（写进包的 update-server.json 只有 baseUrl）
 //   _pw/update-signing-key.pem     ed25519 签名私钥
 import { execFileSync } from 'child_process'
-import { createRequire } from 'module'
 import fs from 'fs'
 import path from 'path'
 import { fileURLToPath } from 'url'
@@ -42,9 +41,9 @@ import {
 } from '../src/main/pure/update'
 import { UPDATE_PUBKEY_SPKI_B64 } from '../src/main/update-pubkey'
 import { openServer, fetchText, shq, type ReleaseServerCfg } from './release-server.mts'
+import { packApp } from './pack-app.mts'
 import { buildRemotePackages, uploadRemotePackages, REMOTE_DIR_NAME } from './remote-bundle.mts'
 
-const require = createRequire(import.meta.url)
 const ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..')
 const DIST = path.join(ROOT, 'dist', 'release')
 const TAR = path.join(process.env.SystemRoot || 'C:\\Windows', 'System32', 'tar.exe')
@@ -104,75 +103,18 @@ if (UPLOAD && (!privateKey || !serverCfg.baseUrl || !serverCfg.host)) {
   die('上传需要 _pw/update-signing-key.pem 与 _pw/release-server.json（baseUrl/host/…）')
 }
 
-// ---- 2. 组包 ----
+// ---- 2. 组包（与 deploy.mts pack 共用 pack-app.mts）----
 const PKG = path.join(DIST, 'pkg', VERSION)
 const APP = path.join(PKG, 'resources', 'app')
 if (!FROM_STAGE) {
   step(`组包 → ${PKG}`)
-  fs.rmSync(PKG, { recursive: true, force: true })
-  fs.mkdirSync(PKG, { recursive: true })
-
-  const electronDist = path.join(ROOT, 'node_modules', 'electron', 'dist')
-  fs.cpSync(electronDist, PKG, {
-    recursive: true,
-    filter: (src) => !src.endsWith('electron.exe') && !src.endsWith('default_app.asar')
-  })
-  const exe = path.join(PKG, 'cc2desk.exe')
-  fs.copyFileSync(path.join(electronDist, 'electron.exe'), exe)
-  const { rcedit } = require('rcedit') as { rcedit: (exe: string, o: Record<string, unknown>) => Promise<void> }
-  // 不往 exe 里写版本号：写了 = 每个版本的 cc2desk.exe（180MB，不可压缩）都不一样，
-  // 增量更新就退化成每次重下 180MB。真实版本以 resources/app/package.json 为准（应用内显示的也是它）。
-  await rcedit(exe, {
-    icon: path.join(ROOT, 'build', 'icons', 'icon.ico'),
-    'version-string': {
-      FileDescription: 'cc2desk',
-      ProductName: 'cc2desk',
-      CompanyName: 'cc2desk',
-      OriginalFilename: 'cc2desk.exe'
-    }
-  })
-
-  fs.mkdirSync(APP, { recursive: true })
-  fs.cpSync(path.join(ROOT, 'out'), path.join(APP, 'out'), { recursive: true })
-  fs.writeFileSync(
-    path.join(APP, 'package.json'),
-    JSON.stringify({ name: 'cc2desk', version: VERSION, main: './out/main/index.js', author: pkg.author, license: pkg.license }, null, 2)
-  )
-  for (const ic of ['icon.ico', 'icon.png']) fs.copyFileSync(path.join(ROOT, 'build', 'icons', ic), path.join(APP, ic))
-  fs.mkdirSync(path.join(APP, 'updater'), { recursive: true })
-  fs.copyFileSync(path.join(ROOT, 'src', 'updater', 'apply.cjs'), path.join(APP, 'updater', 'apply.cjs'))
-  fs.mkdirSync(path.join(APP, 'resources', 'daemon'), { recursive: true })
-  fs.copyFileSync(path.join(ROOT, 'resources', 'daemon', 'cc2desk-serve.mjs'), path.join(APP, 'resources', 'daemon', 'cc2desk-serve.mjs'))
-
-  // 运行时依赖闭包（SDK/ssh2…）+ node-pty 精简版
-  const { copyClosure, closure } = require('./bundle-portable-deps.js') as {
-    copyClosure: (dst: string) => { copied: number }
-    closure: () => string[]
+  try {
+    await packApp({ version: VERSION, outDir: PKG, updateServerUrl: serverCfg.baseUrl, channel: CHANNEL })
+  } catch (e) {
+    die(e instanceof Error ? e.message : String(e))
   }
-  const NM = path.join(APP, 'node_modules')
-  const { copied } = copyClosure(NM)
-  const ptySrc = path.join(ROOT, 'node_modules', 'node-pty')
-  const ptyDst = path.join(NM, 'node-pty')
-  fs.mkdirSync(ptyDst, { recursive: true })
-  for (const f of ['package.json', 'LICENSE']) if (fs.existsSync(path.join(ptySrc, f))) fs.copyFileSync(path.join(ptySrc, f), path.join(ptyDst, f))
-  fs.cpSync(path.join(ptySrc, 'lib'), path.join(ptyDst, 'lib'), { recursive: true })
-  fs.cpSync(path.join(ptySrc, 'prebuilds', 'win32-x64'), path.join(ptyDst, 'prebuilds', 'win32-x64'), {
-    recursive: true,
-    filter: (src) => !src.endsWith('.pdb')
-  })
-  console.log(`  node_modules：闭包 ${copied} 个包（${closure().length} 个顶层闭包项）+ node-pty`)
-
-  // 默认更新服务器（只有 baseUrl，没有任何凭据）
-  fs.writeFileSync(
-    path.join(APP, 'update-server.json'),
-    JSON.stringify({ url: serverCfg.baseUrl || '', channel: CHANNEL }, null, 2)
-  )
-  if (!serverCfg.baseUrl) console.warn('  ！没有 _pw/release-server.json，包内默认更新地址为空（用户需自行配置）')
 }
 
-for (const req of ['cc2desk.exe', 'resources/app/out/main/index.js', 'resources/app/updater/apply.cjs']) {
-  if (!fs.existsSync(path.join(PKG, req))) die(`组包不完整，缺 ${req}`)
-}
 if (STAGE_ONLY) {
   console.log('\n[release] --stage-only：止于组包。')
   process.exit(0)
