@@ -47,6 +47,14 @@ interface Selection {
   ptyId?: string // 新会话的 ptyId（tui-new-<tok>）；已有会话可省，按 sessionId 推导
 }
 
+// 内置 live 会话（有 SDK 句柄、能拉 settings/用量/旁聊）：windows 本地 + wsl/ssh 远端 daemon。
+// 本地和远端现在都是 SDK（claude.ts 里 host!=='windows' 一律委托远端 daemon），能力对称。
+// TUI 会话虽 host 也是 windows/wsl，但 settingsMap 为空、getContextUsage 返回 null →
+// 环/状态栏自然隐藏，故谓词不必排除 tui（保持简单）。
+// 类型守卫：命中即收窄成非空 Selection（调用方多从 selectionRef/selection 拿，可能为 null）。
+const isBuiltinLive = (sel?: Selection | null): sel is Selection =>
+  !!sel?.sessionId && (sel.host === 'windows' || sel.host === 'wsl' || sel.host === 'ssh')
+
 // 一个会话对应的 ptyId：新会话用创建时定的 ptyId（tui-new-<tok>，回填后不变），
 // 已有会话按 sessionId 推导（tui-<sessionId>）。ptyId 是"活进程"的稳定身份，
 // openTerminal 以它为键，回填 sessionId 时 ptyId 不变，<Terminal> 不会重挂。
@@ -352,7 +360,9 @@ export default function App(): JSX.Element {
         .catch(() => {})
     }
     if (sel.sessionId) {
-      setMessages(await api.readHistory(sel.wsDir, sel.sessionId, sel.host, sel.wslUser, HISTORY_RENDER_CAP))
+      setMessages(
+        await api.readHistory(sel.wsDir, sel.sessionId, sel.host, sel.wslUser, HISTORY_RENDER_CAP, sel.sshHost)
+      )
     } else {
       setMessages([])
     }
@@ -383,7 +393,7 @@ export default function App(): JSX.Element {
       if (!sel) return
       let dir = false
       try {
-        dir = await api.isDir(sel.cwd, path)
+        dir = await api.isDir(sel.cwd, path, sel.host, sel.sshHost)
       } catch {
         /* 判不了就当文件 */
       }
@@ -512,7 +522,9 @@ export default function App(): JSX.Element {
           const next = { ...cur, settingsPath, extraArgs, fullPermissions: fullPerm, maxBudgetUsd: budget }
           setSelection(next)
           selectionRef.current = next
-          setMessages(await api.readHistory(sel.wsDir, sel.sessionId, sel.host, sel.wslUser, HISTORY_RENDER_CAP))
+          setMessages(
+            await api.readHistory(sel.wsDir, sel.sessionId, sel.host, sel.wslUser, HISTORY_RENDER_CAP, sel.sshHost)
+          )
         }
       }
       refreshFull()
@@ -690,12 +702,14 @@ export default function App(): JSX.Element {
         return
       }
       setStatus(generating ? 'running' : 'idle')
-      const hist = await api.readHistory(sel.wsDir, sel.sessionId, host, sel.wslUser, HISTORY_RENDER_CAP)
-      setMessages(hist)
-      // P2.4：重开的内置（Windows）会话立即 idle 起进程（priming /model）→ init 回填
-      // settings → 状态栏三切换器/用量环打开即显示（幂等：活着就不重起）。失败给提示
-      // （不置 error），首条 send 仍可走 startSession 兜底。WSL/SSH 同样处理——主进程会
-      // 委托远端 daemon；远端首装期间显示"正在准备"横幅（remote-progress 事件）。
+      // P2.4：重开的内置会话立即 idle 起进程（priming /model）→ init 回填 settings →
+      // 状态栏三切换器/用量环打开即显示（幂等：活着就不重起）。失败给提示（不置 error），
+      // 首条 send 仍可走 startSession 兜底。
+      // 关键顺序：先起 idle 再 await readHistory。远端（WSL/SSH）冷启动时 startSessionIdle
+      // 会触发连接准备（首装几十秒），trackIdle 立起"正在准备"横幅（prepOwnerRef 就位，
+      // remote-progress 事件才显示）。若先 await readHistory，冷 SSH 会静默卡住——
+      // session:history 没包 withRemoteProgress，横幅立不起来。start() 幂等，两个调用
+      // 等的是同一次连接准备，不重复起 daemon。
       if (sel.sessionId) {
         const p = api.startSessionIdle({
           host,
@@ -714,6 +728,8 @@ export default function App(): JSX.Element {
           void trackIdle(p, false, () => selectionRef.current?.sessionId === sel.sessionId).catch(() => {})
         }
       }
+      const hist = await api.readHistory(sel.wsDir, sel.sessionId, host, sel.wslUser, HISTORY_RENDER_CAP, sel.sshHost)
+      setMessages(hist)
     },
     []
   )
@@ -771,7 +787,7 @@ export default function App(): JSX.Element {
         // 打开会话时 useEffect 那次 getContextUsage 早于 startSessionIdle 完成 → null；
         // 这里补拉一次（仅当前选中会话，ctxUsage 只存当前会话）。
         const cur = selectionRef.current
-        if (cur && cur.sessionId === ev.sessionId && cur.host === 'windows') {
+        if (cur && cur.sessionId === ev.sessionId && isBuiltinLive(cur)) {
           void api
             .getContextUsage(ev.sessionId)
             .then((u: ContextUsage | null) => setCtxUsage(u))
@@ -904,12 +920,12 @@ export default function App(): JSX.Element {
   }, [selection?.sessionId])
 
   // P2：切会话时拉一次 settings（状态栏三切换器）+ 上下文用量（环）。
-  // 仅 Windows 内置 live 会话有值；其余（WSL/TUI/历史/已关）返回 null → 状态栏/环隐藏。
+  // 内置 live 会话（windows 本地 + wsl/ssh 远端 daemon）有值；TUI/历史/已关返回 null → 状态栏/环隐藏。
   // 用量每轮结束（status→idle）另有刷新，这里只管切换时刻。
   useEffect(() => {
     const sel = selection
     setCtxUsage(null)
-    if (!sel?.sessionId || sel.host !== 'windows') return
+    if (!isBuiltinLive(sel)) return
     let cancelled = false
     api
       .getSessionSettings(sel.sessionId)
@@ -1351,7 +1367,14 @@ export default function App(): JSX.Element {
   // 权限卡片答复（内置模式）：允许 / 拒绝 / 总是允许。
   // 总是允许 = 把 SDK 给的 suggestions 作为 updatedPermissions 回传（同类后续不再弹卡，E3）。
   const onPermRespond = useCallback(
-    (toolUseID: string, behavior: 'allow' | 'deny', always: boolean, message?: string, persist?: boolean) => {
+    (
+      toolUseID: string,
+      behavior: 'allow' | 'deny',
+      always: boolean,
+      message?: string,
+      persist?: boolean,
+      updatedInput?: Record<string, unknown>
+    ) => {
       const sel = selectionRef.current
       if (!sel?.sessionId) return
       void api.permRespond({
@@ -1361,6 +1384,7 @@ export default function App(): JSX.Element {
         message,
         cwd: sel.cwd,
         persist,
+        updatedInput,
         updatedPermissions: always && behavior === 'allow' ? (pendingPerms[sel.sessionId]?.suggestions as unknown[]) : undefined
       })
     },
@@ -1396,7 +1420,7 @@ export default function App(): JSX.Element {
   // 打开（或重开）旁聊：杀旧旁聊进程（若有）、清空抽屉、记快照；懒启动（首条消息才 startSession）。
   const openSideChat = useCallback((mode: SideChatMode) => {
     const sel = selectionRef.current
-    if (!sel || sel.host !== 'windows' || !sel.sessionId) return
+    if (!isBuiltinLive(sel)) return
     const old = sideChatRef.current
     if (old?.sessionId) api.kill(old.sessionId)
     setSideMessages([])
@@ -1469,7 +1493,14 @@ export default function App(): JSX.Element {
 
   // 旁聊权限卡片答复（与主会话同构，按旁聊 sessionId）
   const onPermRespondSide = useCallback(
-    (toolUseID: string, behavior: 'allow' | 'deny', always: boolean, message?: string, persist?: boolean) => {
+    (
+      toolUseID: string,
+      behavior: 'allow' | 'deny',
+      always: boolean,
+      message?: string,
+      persist?: boolean,
+      updatedInput?: Record<string, unknown>
+    ) => {
       const sc = sideChatRef.current
       if (!sc?.sessionId) return
       void api.permRespond({
@@ -1479,6 +1510,7 @@ export default function App(): JSX.Element {
         message,
         cwd: sc.baseSel.cwd,
         persist,
+        updatedInput,
         updatedPermissions:
           always && behavior === 'allow' ? (pendingPerms[sc.sessionId]?.suggestions as unknown[]) : undefined
       })
@@ -1562,6 +1594,7 @@ export default function App(): JSX.Element {
               cwd={selection?.cwd ?? ''}
               host={selection?.host ?? 'windows'}
               wslUser={selection?.wslUser}
+              sshHost={selection?.sshHost}
               sessionId={selection?.sessionId ?? ''}
               pendingPerm={selection ? pendingPerms[selection.sessionId] : undefined}
               onPermRespond={onPermRespond}
@@ -1575,8 +1608,7 @@ export default function App(): JSX.Element {
               stream={stream}
               subagentLog={subagentLog}
               sideChatEnabled={
-                !!selection?.sessionId &&
-                selection.host === 'windows' &&
+                isBuiltinLive(selection) &&
                 !currentIsTerminal &&
                 !!settingsMap[selection.sessionId]
               }
@@ -1673,7 +1705,13 @@ export default function App(): JSX.Element {
             className={`viewer viewer-split ${viewerFullscreen ? 'viewer-fullscreen' : ''}`}
             style={viewerFullscreen ? undefined : { width: viewerWidth }}
           >
-            <FileTree cwd={selection.cwd} onOpenFile={(rel) => onOpenFile(rel)} reveal={treeReveal ?? undefined} />
+            <FileTree
+              cwd={selection.cwd}
+              onOpenFile={(rel) => onOpenFile(rel)}
+              reveal={treeReveal ?? undefined}
+              host={selection.host}
+              sshHost={selection.sshHost}
+            />
             {tabs.length > 0 && (
               <div className="tabbar">
                 {tabs.map((t) => {
@@ -1718,6 +1756,8 @@ export default function App(): JSX.Element {
                   line={tabs.find((t) => t.path === activeTab)?.line}
                   fullscreen={viewerFullscreen}
                   onToggleFullscreen={() => setViewerFullscreen((f) => !f)}
+                  host={selection.host}
+                  sshHost={selection.sshHost}
                 />
               </Suspense>
             ) : (

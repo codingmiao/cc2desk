@@ -34,6 +34,12 @@ export type RemoteOp =
   | 'listCommands'
   | 'isLive'
   | 'writeFile'
+  // 文件树四件套 + isDir（SSH 无 UNC 桥，走远端 daemon；WSL 仍走 UNC）
+  | 'listDir'
+  | 'readFile'
+  | 'statFile'
+  | 'completeFiles'
+  | 'isDir'
   | 'shutdown'
 
 // ---- 帧 ----

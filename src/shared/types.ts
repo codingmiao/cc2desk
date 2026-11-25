@@ -271,6 +271,9 @@ export interface PermissionRespond {
   toolUseID: string
   behavior: 'allow' | 'deny'
   updatedPermissions?: unknown[] // behavior='allow' 且点了"总是允许"时带 suggestions
+  // AskUserQuestion 专用：用户在问题卡里选/填的答案（question 文本 → 答案串，多选逗号分隔）。
+  // 主进程把它并进工具入参（{ ...input, answers }）回给 SDK，CLI 据此执行工具、不再弹权限卡。
+  updatedInput?: Record<string, unknown>
   message?: string // behavior='deny' 时给 Claude 看的拒绝理由（可选）
   cwd?: string // 会话工作目录（"记住"持久化时定位 <cwd>/.claude/settings.local.json）
   persist?: boolean // true = 把 suggestions 的允许规则写进 settings.local.json（跨重启）

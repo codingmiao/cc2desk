@@ -16,6 +16,9 @@ interface Props {
   // 要展开/定位到的目录（相对 cwd）。点对话/工具卡片里的目录路径时由 App 设，
   // 把该路径的各级祖先都展开并加载，让树"跳"到那。
   reveal?: string
+  // 会话 host：ssh 走远端 daemon 列目录（wsl/windows 走 UNC/本地，忽略 sshHost）
+  host?: string
+  sshHost?: string
 }
 
 // 拼子项 rel：父 rel 为空 → name；否则 父/name
@@ -30,7 +33,7 @@ function dirName(cwd: string): string {
   return seg[seg.length - 1] || cwd
 }
 
-export function FileTree({ cwd, onOpenFile, reveal }: Props): JSX.Element {
+export function FileTree({ cwd, onOpenFile, reveal, host, sshHost }: Props): JSX.Element {
   const [children, setChildren] = useState<Record<string, Entry[]>>({})
   const [expanded, setExpanded] = useState<Set<string>>(new Set())
   const [collapsed, setCollapsed] = useState(false)
@@ -38,10 +41,10 @@ export function FileTree({ cwd, onOpenFile, reveal }: Props): JSX.Element {
   // 拉某目录的直接子项（rel 相对 cwd）
   const loadDir = useCallback(
     async (rel: string) => {
-      const entries = await api.listDir(cwd, rel)
+      const entries = await api.listDir(cwd, rel, host, sshHost)
       setChildren((prev) => ({ ...prev, [rel]: entries }))
     },
-    [cwd]
+    [cwd, host, sshHost]
   )
 
   // 初始加载根（cwd 变时重置）

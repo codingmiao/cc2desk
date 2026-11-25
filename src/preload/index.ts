@@ -7,11 +7,12 @@ contextBridge.exposeInMainWorld('cc2desk', {
   // poll=true（自动轮询）→ 死会话吃缓存；poll=false（手动刷新/变更）→ 全量重读。
   listWorkspaces: (poll: boolean) => ipcRenderer.invoke('ws:list', poll),
   // tail = 只渲染最近 N 条（防大会话卡死）；不传 = 全量（输入历史等内部用途）。
-  readHistory: (wsDir: string, sessionId: string, host: string, wslUser?: string, tail?: number) =>
-    ipcRenderer.invoke('session:history', wsDir, sessionId, host, wslUser, tail),
+  // sshHost：ssh 会话走远端 daemon 时定位连接用（wsl/windows 忽略）。
+  readHistory: (wsDir: string, sessionId: string, host: string, wslUser?: string, tail?: number, sshHost?: string) =>
+    ipcRenderer.invoke('session:history', wsDir, sessionId, host, wslUser, tail, sshHost),
   // ↑ 输入历史：本工作区所有会话的用户输入（跨会话聚合，最近在前）。
-  inputHistory: (cwd: string, host: string, wslUser?: string) =>
-    ipcRenderer.invoke('session:inputHistory', cwd, host, wslUser),
+  inputHistory: (cwd: string, host: string, wslUser?: string, sshHost?: string) =>
+    ipcRenderer.invoke('session:inputHistory', cwd, host, wslUser, sshHost),
   startSession: (opts: unknown, firstMessage: string) =>
     ipcRenderer.invoke('session:start', opts, firstMessage),
   startSessionIdle: (opts: unknown) => ipcRenderer.invoke('session:startIdle', opts),
@@ -96,7 +97,9 @@ contextBridge.exposeInMainWorld('cc2desk', {
   settingsFilesWrite: (name: string, content: string) =>
     ipcRenderer.invoke('settingsFiles:write', name, content),
   settingsFilesDelete: (name: string) => ipcRenderer.invoke('settingsFiles:delete', name),
-  listCommands: (cwd: string) => ipcRenderer.invoke('commands:list', cwd),
+  // host/sshHost：ssh 会话走远端 daemon（wsl/windows 忽略，走本地 listCommands）
+  listCommands: (cwd: string, host?: string, sshHost?: string) =>
+    ipcRenderer.invoke('commands:list', cwd, host, sshHost),
   // P3 技能浏览器：列项目级 + 用户级技能（含 SKILL.md 全文）
   listSkills: (cwd: string) => ipcRenderer.invoke('skills:list', cwd),
   // P3 MCP 面板：列当前会话能用的 MCP server（三处合并，只读）
@@ -120,19 +123,25 @@ contextBridge.exposeInMainWorld('cc2desk', {
   schedulerRemove: (id: string) => ipcRenderer.invoke('scheduler:remove', id),
   schedulerRunNow: (id: string) => ipcRenderer.invoke('scheduler:runNow', id),
   schedulerCancel: (id: string) => ipcRenderer.invoke('scheduler:cancel', id),
-  // 文件查看器 + @ 文件补全
-  readFile: (cwd: string, filePath: string) => ipcRenderer.invoke('files:read', cwd, filePath),
-  statFile: (cwd: string, filePath: string) => ipcRenderer.invoke('files:stat', cwd, filePath),
-  isDir: (cwd: string, filePath: string) => ipcRenderer.invoke('files:isDir', cwd, filePath),
-  completeFiles: (cwd: string, query: string) => ipcRenderer.invoke('files:complete', cwd, query),
-  // 粘贴图片：存到磁盘，返回 claude 能 Read 到的路径（stream-json 内嵌不了图片块）
-  savePastedImage: (cwd: string, host: string, data: ArrayBuffer, mime: string) =>
-    ipcRenderer.invoke('files:saveImage', cwd, host, data, mime),
+  // 文件查看器 + @ 文件补全。host/sshHost：ssh 会话走远端 daemon（wsl/windows 忽略，走 UNC/本地）。
+  readFile: (cwd: string, filePath: string, host?: string, sshHost?: string) =>
+    ipcRenderer.invoke('files:read', cwd, filePath, host, sshHost),
+  statFile: (cwd: string, filePath: string, host?: string, sshHost?: string) =>
+    ipcRenderer.invoke('files:stat', cwd, filePath, host, sshHost),
+  isDir: (cwd: string, filePath: string, host?: string, sshHost?: string) =>
+    ipcRenderer.invoke('files:isDir', cwd, filePath, host, sshHost),
+  completeFiles: (cwd: string, query: string, host?: string, sshHost?: string) =>
+    ipcRenderer.invoke('files:complete', cwd, query, host, sshHost),
+  // 粘贴图片：存到磁盘，返回 claude 能 Read 到的路径（stream-json 内嵌不了图片块）。
+  // sshHost：ssh 会话走远端 daemon（wsl/windows 忽略）。
+  savePastedImage: (cwd: string, host: string, data: ArrayBuffer, mime: string, sshHost?: string) =>
+    ipcRenderer.invoke('files:saveImage', cwd, host, data, mime, sshHost),
   // 剪贴板读图（DOM paste 兜底）：返回 { data: ArrayBuffer, mime } 或 null
   readClipboardImage: () => ipcRenderer.invoke('clipboard:readImage'),
   // 剪贴板状态（右键菜单按内容显示"粘贴"/"粘贴图片"）：{ hasImage, hasText }
   clipboardState: () => ipcRenderer.invoke('clipboard:state'),
-  listDir: (cwd: string, subpath: string) => ipcRenderer.invoke('files:listDir', cwd, subpath),
+  listDir: (cwd: string, subpath: string, host?: string, sshHost?: string) =>
+    ipcRenderer.invoke('files:listDir', cwd, subpath, host, sshHost),
   writeFile: (cwd: string, filePath: string, content: string) =>
     ipcRenderer.invoke('files:write', cwd, filePath, content),
   onEvent: (cb: (e: unknown) => void) => {

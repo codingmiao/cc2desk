@@ -40,7 +40,19 @@ import {
   stopBackgroundTask,
   getContextUsage
 } from './claude'
-import { onRemoteProgress, remotePermRespond } from './remote'
+import {
+  onRemoteProgress,
+  remotePermRespond,
+  remoteReadUserInputs,
+  remoteListCommands,
+  remoteReadHistory,
+  remoteSaveImage,
+  remoteListDir,
+  remoteReadFile,
+  remoteStatFile,
+  remoteCompleteFiles,
+  remoteIsDir
+} from './remote'
 import { startPty, writePty, resizePty, stopPty, stopPtyBySession, stopAllPty, isPtyLive, livePtyIds, ptySessionId, adoptPty, sweepOrphanConhosts, sweepDeadParentConhosts } from './pty'
 import { readFile, statFile, isDir, completeFiles, writeFile, listDir, savePastedImage } from './files'
 import {
@@ -240,9 +252,11 @@ function registerIpc(): void {
   )
 
   // 读某会话历史。tail = 只渲染最近 N 条（防大会话卡死）；undefined = 全量。
+  // ssh 无 UNC 桥 → 走远端 daemon（dir 用 encodeCwd 后的目录名，daemon 侧拼 projectsRoot）。
   ipcMain.handle(
     'session:history',
-    async (_e, workspaceDir: string, sessionId: string, host: string, wslUser?: string, tail?: number) => {
+    async (_e, workspaceDir: string, sessionId: string, host: string, wslUser?: string, tail?: number, sshHost?: string) => {
+      if (host === 'ssh') return remoteReadHistory(sshHost, workspaceDir, sessionId, tail)
       const dir = await sessionDir(workspaceDir, host, wslUser)
       return readHistory(sessionId, dir, tail)
     }
@@ -250,7 +264,8 @@ function registerIpc(): void {
 
   // ↑ 输入历史：本工作区所有会话的用户输入（跨会话聚合，最近在前）。
   // cwd 是原始路径，先编码成 claude 的 projects 目录名再定位。
-  ipcMain.handle('session:inputHistory', async (_e, cwd: string, host: string, wslUser?: string) => {
+  ipcMain.handle('session:inputHistory', async (_e, cwd: string, host: string, wslUser?: string, sshHost?: string) => {
+    if (host === 'ssh') return remoteReadUserInputs(sshHost, encodeCwd(cwd))
     const dir = await sessionDir(encodeCwd(cwd), host, wslUser)
     return readUserInputs(dir)
   })
@@ -316,7 +331,12 @@ function registerIpc(): void {
     if (!resolve) return remotePermRespond(r) // 远端会话（permission-resolved 由 daemon 回推）
     resolve(
       r.behavior === 'allow'
-        ? { behavior: 'allow', updatedPermissions: r.updatedPermissions as PermissionUpdate[] | undefined }
+        ? {
+            behavior: 'allow',
+            updatedPermissions: r.updatedPermissions as PermissionUpdate[] | undefined,
+            // AskUserQuestion：把用户答案并进工具入参（{ ...input, answers }），CLI 据此执行、不再弹卡
+            updatedInput: r.updatedInput
+          }
         : { behavior: 'deny', message: r.message ?? '用户在 cc2desk 中拒绝了此操作' }
     )
     // "记住（跨重启）"：把 suggestions 写进 <cwd>/.claude/settings.local.json。
@@ -478,8 +498,10 @@ function registerIpc(): void {
   ipcMain.handle('update:download', () => download(true))
   ipcMain.handle('update:install', () => install())
 
-  // 列项目自定义斜杠命令（/ 补全菜单用）
-  ipcMain.handle('commands:list', (_e, cwd: string) => listCommands(cwd))
+  // 列项目自定义斜杠命令（/ 补全菜单用）。ssh 无 UNC 桥 → 走远端 daemon。
+  ipcMain.handle('commands:list', (_e, cwd: string, host?: string, sshHost?: string) =>
+    host === 'ssh' ? remoteListCommands(sshHost, cwd) : listCommands(cwd)
+  )
 
   // P3 技能浏览器：列项目级 + 用户级技能（含 SKILL.md 全文）
   ipcMain.handle('skills:list', (_e, cwd: string) => listSkills(cwd))
@@ -520,27 +542,45 @@ function registerIpc(): void {
     cancelRun(id)
   })
 
-  // 文件查看器：读文件（带大小上限 + 二进制检测）
-  ipcMain.handle('files:read', (_e, cwd: string, filePath: string) => readFile(cwd, filePath))
+  // 文件查看器：读文件（带大小上限 + 二进制检测）。ssh 无 UNC 桥 → 走远端 daemon。
+  ipcMain.handle('files:read', (_e, cwd: string, filePath: string, host?: string, sshHost?: string) =>
+    host === 'ssh' ? remoteReadFile(sshHost, cwd, filePath) : readFile(cwd, filePath)
+  )
 
   // 文件查看器：stat（轮询判断是否被外部修改）
-  ipcMain.handle('files:stat', (_e, cwd: string, filePath: string) => statFile(cwd, filePath))
+  ipcMain.handle('files:stat', (_e, cwd: string, filePath: string, host?: string, sshHost?: string) =>
+    host === 'ssh' ? remoteStatFile(sshHost, cwd, filePath) : statFile(cwd, filePath)
+  )
 
   // 是否目录（点路径时判"目录→展开树" vs "文件→开 tab"，避免目录 readFile 报 EISDIR）
-  ipcMain.handle('files:isDir', (_e, cwd: string, filePath: string) => isDir(cwd, filePath))
+  ipcMain.handle('files:isDir', (_e, cwd: string, filePath: string, host?: string, sshHost?: string) =>
+    host === 'ssh' ? remoteIsDir(sshHost, cwd, filePath) : isDir(cwd, filePath)
+  )
 
   // @ 文件补全：在 cwd 下递归找匹配 query 的文件
-  ipcMain.handle('files:complete', (_e, cwd: string, query: string) => completeFiles(cwd, query))
+  ipcMain.handle('files:complete', (_e, cwd: string, query: string, host?: string, sshHost?: string) =>
+    host === 'ssh' ? remoteCompleteFiles(sshHost, cwd, query) : completeFiles(cwd, query)
+  )
 
   // 文件树 / WSL 目录导航器：列某目录直接子项
-  ipcMain.handle('files:listDir', (_e, cwd: string, subpath: string) => listDir(cwd, subpath))
+  ipcMain.handle('files:listDir', (_e, cwd: string, subpath: string, host?: string, sshHost?: string) =>
+    host === 'ssh' ? remoteListDir(sshHost, cwd, subpath) : listDir(cwd, subpath)
+  )
 
   // 文件编辑器：写文件（Monaco 保存）
   ipcMain.handle('files:write', (_e, cwd: string, filePath: string, content: string) => writeFile(cwd, filePath, content))
-  // 粘贴图片：存到磁盘，返回 claude 能 Read 到的路径（stream-json 内嵌不了图片块）
+  // 粘贴图片：存到磁盘，返回 claude 能 Read 到的路径（stream-json 内嵌不了图片块）。
+  // ssh 无 UNC 桥 → 走远端 daemon（fname/ext 逻辑同 savePastedImage）。
   ipcMain.handle(
     'files:saveImage',
-    (_e, cwd: string, host: string, data: ArrayBuffer, mime: string) => savePastedImage(cwd, host, data, mime)
+    async (_e, cwd: string, host: string, data: ArrayBuffer, mime: string, sshHost?: string) => {
+      if (host === 'ssh') {
+        const ext =
+          mime === 'image/jpeg' ? 'jpg' : mime === 'image/gif' ? 'gif' : mime === 'image/webp' ? 'webp' : 'png'
+        return remoteSaveImage(sshHost, cwd, `${Date.now()}.${ext}`, Buffer.from(data).toString('base64'))
+      }
+      return savePastedImage(cwd, host, data, mime)
+    }
   )
 
   // 剪贴板读图（DOM paste 事件的兜底）：DOM 的 paste 事件只暴露 PNG/JPEG/GIF/WebP，

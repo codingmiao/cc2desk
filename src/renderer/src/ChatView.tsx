@@ -29,6 +29,14 @@ import { detectTrigger } from './trigger'
 import { ContextMenu } from './ContextMenu'
 import { copyText, pasteText } from './clipboard'
 
+// AskUserQuestion 工具入参里的单个问题（渲染层投影，只取用到的字段）。
+interface AskQuestion {
+  question: string
+  header?: string
+  multiSelect?: boolean
+  options: { label: string; description?: string; preview?: string }[]
+}
+
 // 远端会话连接准备中（since = 开始时间戳；progress = 主进程最新上报的阶段）
 export interface Preparing {
   since: number
@@ -93,6 +101,8 @@ interface Props {
   host: HostKind
   // wsl 会话所属用户（定位 projects 根用，↑ 输入历史）；sessionId 用于切会话重置滚动贴底
   wslUser?: string
+  // ssh 会话主机名（↑ 输入历史 / 命令 / 图片走远端 daemon 时定位连接用）
+  sshHost?: string
   sessionId: string
   // 权限卡片（内置模式）：当前会话挂起的权限请求；无 = 不显示。
   pendingPerm?: PermissionRequest
@@ -790,12 +800,29 @@ export function PermCard({
   planText
 }: {
   pendingPerm: PermissionRequest
-  onPermRespond?: (toolUseID: string, behavior: 'allow' | 'deny', always: boolean, message?: string, persist?: boolean) => void
+  onPermRespond?: (
+    toolUseID: string,
+    behavior: 'allow' | 'deny',
+    always: boolean,
+    message?: string,
+    persist?: boolean,
+    updatedInput?: Record<string, unknown>
+  ) => void
   planText?: string
 }): JSX.Element {
   // P2C §3.3：拒绝并附言（改动前拦截评论）—— 展开一个意见输入框，deny 时把意见作为 message 回传
   const [showDenyMsg, setShowDenyMsg] = useState(false)
   const [denyMsg, setDenyMsg] = useState('')
+  // AskUserQuestion 问题卡：每题选中的选项 label（多选为数组）+ "其它"自由文本。
+  // 提交时拼成 answers（question 文本 → 答案串，多选逗号分隔），经 updatedInput 回给 SDK。
+  const [askSel, setAskSel] = useState<Record<string, string[]>>({})
+  const [askOther, setAskOther] = useState<Record<string, string>>({})
+  // PermCard 在同一 React 位置复用（pendingPerm 换请求时不卸载）→ 换 toolUseID 时清掉
+  // 上一张问题卡的选中/输入，避免串台。
+  useEffect(() => {
+    setAskSel({})
+    setAskOther({})
+  }, [pendingPerm.toolUseID])
   // 计划批准卡（ExitPlanMode）
   if (pendingPerm.toolName === 'ExitPlanMode') {
     return (
@@ -820,6 +847,108 @@ export function PermCard({
             onClick={() => onPermRespond?.(pendingPerm.toolUseID, 'deny', false, '用户想继续讨论计划')}
           >
             继续讨论
+          </button>
+        </div>
+      </div>
+    )
+  }
+  // AskUserQuestion 问题卡：不是"允许/拒绝"，而是让用户选选项或填"其它"。
+  // 答案拼成 answers（question 文本 → 答案串，多选逗号分隔），经 updatedInput 回给 SDK，
+  // 主进程并进工具入参（{ ...input, answers }）→ CLI 据此执行、不再弹权限卡。
+  if (pendingPerm.toolName === 'AskUserQuestion') {
+    const questions = (pendingPerm.input as { questions?: AskQuestion[] } | undefined)?.questions
+    if (!questions || questions.length === 0) {
+      // 入参异常（无 questions）→ 退回普通权限卡，别把用户卡死
+      return (
+        <div className="perm-card">
+          <div className="perm-head">
+            <span className="perm-tool">{pendingPerm.toolName}</span>
+          </div>
+          <div className="perm-desc">（问题数据缺失，无法展示选项）</div>
+          <div className="perm-actions">
+            <button className="perm-btn deny" onClick={() => onPermRespond?.(pendingPerm.toolUseID, 'deny', false)}>
+              跳过
+            </button>
+          </div>
+        </div>
+      )
+    }
+    const toggle = (q: string, label: string, multi: boolean) => {
+      setAskSel((prev) => {
+        const cur = prev[q] ?? []
+        if (multi) {
+          return { ...prev, [q]: cur.includes(label) ? cur.filter((x) => x !== label) : [...cur, label] }
+        }
+        return { ...prev, [q]: [label] }
+      })
+    }
+    const submit = () => {
+      const answers: Record<string, string> = {}
+      for (const q of questions) {
+        const sel = askSel[q.question] ?? []
+        const other = (askOther[q.question] ?? '').trim()
+        const parts = [...sel]
+        if (other) parts.push(other)
+        answers[q.question] = parts.join(', ')
+      }
+      // updatedInput 是"要用的完整入参"（替换语义）：原 input 全量带上 + 注入 answers。
+      // 这样无论 CLI 按"整体替换"还是"补丁"理解都正确（补丁时原字段重放一遍无害）。
+      onPermRespond?.(pendingPerm.toolUseID, 'allow', false, undefined, undefined, {
+        ...(pendingPerm.input as Record<string, unknown>),
+        answers
+      })
+    }
+    return (
+      <div className="perm-card ask-card">
+        <div className="perm-head">
+          <span className="perm-tool">❓ 需要你选择</span>
+        </div>
+        {questions.map((q) => {
+          const multi = !!q.multiSelect
+          const sel = askSel[q.question] ?? []
+          const other = askOther[q.question] ?? ''
+          return (
+            <div className="ask-q" key={q.question}>
+              <div className="ask-q-head">
+                {q.header && <span className="ask-q-chip">{q.header}</span>}
+                <span className="ask-q-text">{q.question}</span>
+              </div>
+              <div className="ask-opts">
+                {q.options.map((opt) => {
+                  const on = sel.includes(opt.label)
+                  return (
+                    <button
+                      key={opt.label}
+                      className={`ask-opt ${on ? 'on' : ''}`}
+                      onClick={() => toggle(q.question, opt.label, multi)}
+                      title={opt.description}
+                    >
+                      <span className="ask-opt-label">{opt.label}</span>
+                      {opt.description && <span className="ask-opt-desc">{opt.description}</span>}
+                    </button>
+                  )
+                })}
+                <div className="ask-other">
+                  <input
+                    className="ask-other-input"
+                    placeholder="其它（自由输入）…"
+                    value={other}
+                    onChange={(e) => setAskOther((prev) => ({ ...prev, [q.question]: e.target.value }))}
+                  />
+                </div>
+              </div>
+            </div>
+          )
+        })}
+        <div className="perm-actions">
+          <button className="perm-btn allow" onClick={submit}>
+            提交选择
+          </button>
+          <button
+            className="perm-btn deny"
+            onClick={() => onPermRespond?.(pendingPerm.toolUseID, 'deny', false, '用户跳过了这个问题')}
+          >
+            跳过
           </button>
         </div>
       </div>
@@ -1527,6 +1656,7 @@ export function ChatView({
   cwd,
   host,
   wslUser,
+  sshHost,
   sessionId,
   pendingPerm,
   onPermRespond,
@@ -1794,7 +1924,7 @@ export function ChatView({
     let cancelled = false
     const api = (window as any).cc2desk
     api
-      .listCommands(cwd)
+      .listCommands(cwd, host, sshHost)
       .then((names: string[]) => {
         if (!cancelled) setProjCmds(names)
       })
@@ -1802,7 +1932,7 @@ export function ChatView({
     return () => {
       cancelled = true
     }
-  }, [cwd])
+  }, [cwd, host, sshHost])
 
   // 载入本工作区历史输入（cwd 变时）：跨会话聚合的用户输入，最近在前。
   // 本次新发的消息在 onSend 里 push 到 history 头部，↑ 能翻到刚发过的。
@@ -1816,7 +1946,7 @@ export function ChatView({
     let cancelled = false
     const api = (window as any).cc2desk
     api
-      .inputHistory(cwd, host, wslUser)
+      .inputHistory(cwd, host, wslUser, sshHost)
       .then((list: string[]) => {
         if (!cancelled) setHistory(list)
       })
@@ -1824,7 +1954,7 @@ export function ChatView({
     return () => {
       cancelled = true
     }
-  }, [cwd, host, wslUser])
+  }, [cwd, host, wslUser, sshHost])
 
   const hit = detectTrigger(input, caret)
   const menuOpen = hit?.trigger === '/' && !dismissed && hasSelection && !readOnly
@@ -1873,7 +2003,7 @@ export function ChatView({
     const t = setTimeout(async () => {
       try {
         const api = (window as any).cc2desk
-        const res = await api.completeFiles(cwd, q)
+        const res = await api.completeFiles(cwd, q, host, sshHost)
         if (!cancelled) setFileItems(res)
       } catch {
         if (!cancelled) setFileItems([])
@@ -1885,7 +2015,7 @@ export function ChatView({
       cancelled = true
       clearTimeout(t)
     }
-  }, [fileMenuOpen, hit?.query, cwd])
+  }, [fileMenuOpen, hit?.query, cwd, host, sshHost])
 
   // token 变了重置文件菜单高亮
   useEffect(() => {
@@ -2311,7 +2441,7 @@ export function ChatView({
                     try {
                       const img = await (window as any).cc2desk.readClipboardImage()
                       if (!img?.data) return
-                      const res = await (window as any).cc2desk.savePastedImage(cwd, host, img.data, img.mime)
+                      const res = await (window as any).cc2desk.savePastedImage(cwd, host, img.data, img.mime, sshHost)
                       if (!res?.path) return
                       const ta = taRef.current
                       const s = ta?.selectionStart ?? input.length
@@ -2393,7 +2523,7 @@ export function ChatView({
                   })
                 }
                 const save = async (data: ArrayBuffer, mime: string) => {
-                  const res = await api.savePastedImage(cwd, host, data, mime)
+                  const res = await api.savePastedImage(cwd, host, data, mime, sshHost)
                   if (res?.path) insertPath(res.path)
                 }
                 const items = e.clipboardData?.items

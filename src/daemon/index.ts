@@ -34,6 +34,7 @@ import { InputPump, StreamAssembler } from '../main/pure/stream'
 import { TaskStateTracker } from '../main/pure/task-state'
 import { extractSettingsArg } from '../main/pure/settings-args'
 import { readHistory, readUserInputs, listCommands, listWorkspacesIn, projectsRoot } from '../main/pure/projects'
+import { readFilePure, statFilePure, isDirPure, listDirPure, completeFilesPure } from '../main/pure/files'
 import { persistSuggestions } from '../main/permRules'
 import type {
   BgTask,
@@ -786,7 +787,12 @@ async function handleRequest(req: RemoteRequest): Promise<void> {
       }
       resolve(
         r.behavior === 'allow'
-          ? { behavior: 'allow', updatedPermissions: r.updatedPermissions as PermissionUpdate[] | undefined }
+          ? {
+              behavior: 'allow',
+              updatedPermissions: r.updatedPermissions as PermissionUpdate[] | undefined,
+              // AskUserQuestion：把用户答案并进工具入参（{ ...input, answers }），CLI 据此执行、不再弹卡
+              updatedInput: r.updatedInput
+            }
           : { behavior: 'deny', message: r.message ?? '用户在 cc2desk 中拒绝了此操作' }
       )
       if (r.persist && r.behavior === 'allow' && r.cwd && r.updatedPermissions?.length) {
@@ -854,13 +860,30 @@ async function handleRequest(req: RemoteRequest): Promise<void> {
       respond(id, isLive(String(args['sessionId'] ?? '')))
       return
     case 'writeFile': {
-      // 粘贴图片上传：base64 → 远端文件
+      // 粘贴图片上传：base64 → 远端文件。先建父目录（<cwd>/.cc2desk-paste/ 首贴时不存在）。
       const p = String(args['path'] ?? '')
       if (!p) throw new Error('writeFile 缺少 path')
+      await fs.mkdir(path.dirname(p), { recursive: true })
       await fs.writeFile(p, Buffer.from(String(args['base64'] ?? ''), 'base64'))
       respond(id, null)
       return
     }
+    // 文件树四件套 + isDir（SSH 无 UNC 桥，走远端 daemon；纯 linux 路径解析）
+    case 'listDir':
+      respond(id, await listDirPure(String(args['cwd'] ?? ''), String(args['subpath'] ?? '')))
+      return
+    case 'readFile':
+      respond(id, await readFilePure(String(args['cwd'] ?? ''), String(args['filePath'] ?? '')))
+      return
+    case 'statFile':
+      respond(id, await statFilePure(String(args['cwd'] ?? ''), String(args['filePath'] ?? '')))
+      return
+    case 'completeFiles':
+      respond(id, await completeFilesPure(String(args['cwd'] ?? ''), String(args['query'] ?? '')))
+      return
+    case 'isDir':
+      respond(id, await isDirPure(String(args['cwd'] ?? ''), String(args['filePath'] ?? '')))
+      return
     case 'shutdown':
       stopAllSessions()
       respond(id, null)

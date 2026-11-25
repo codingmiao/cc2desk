@@ -700,6 +700,91 @@ body {
   outline: none;
   border-color: var(--c2d-warn);
 }
+/* AskUserQuestion 问题卡：选项按钮 + "其它"自由输入（不是允许/拒绝） */
+.chat .perm-card.ask-card {
+  background: rgba(188, 140, 255, 0.1);
+  border-bottom-color: rgba(188, 140, 255, 0.35);
+}
+.chat .perm-card.ask-card .perm-tool {
+  color: #c2a0ff;
+}
+.chat .perm-card .ask-q {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  padding: 8px 0;
+}
+.chat .perm-card .ask-q + .ask-q {
+  border-top: 1px solid rgba(255, 255, 255, 0.08);
+}
+.chat .perm-card .ask-q-head {
+  display: flex;
+  align-items: baseline;
+  gap: 8px;
+}
+.chat .perm-card .ask-q-chip {
+  font-size: 11px;
+  font-weight: 600;
+  color: #c2a0ff;
+  background: rgba(188, 140, 255, 0.15);
+  border-radius: 4px;
+  padding: 1px 6px;
+  white-space: nowrap;
+}
+.chat .perm-card .ask-q-text {
+  font-size: 13px;
+  color: var(--c2d-text);
+}
+.chat .perm-card .ask-opts {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+.chat .perm-card .ask-opt {
+  display: flex;
+  flex-direction: column;
+  align-items: flex-start;
+  gap: 2px;
+  text-align: left;
+  padding: 6px 10px;
+  border-radius: 6px;
+  border: 1px solid var(--c2d-border);
+  background: transparent;
+  color: var(--c2d-text);
+  cursor: pointer;
+}
+.chat .perm-card .ask-opt:hover {
+  background: rgba(255, 255, 255, 0.05);
+}
+.chat .perm-card .ask-opt.on {
+  border-color: rgba(188, 140, 255, 0.7);
+  background: rgba(188, 140, 255, 0.12);
+}
+.chat .perm-card .ask-opt-label {
+  font-size: 13px;
+  font-weight: 600;
+}
+.chat .perm-card .ask-opt-desc {
+  font-size: 12px;
+  color: var(--c2d-text-dim);
+}
+.chat .perm-card .ask-other {
+  margin-top: 2px;
+}
+.chat .perm-card .ask-other-input {
+  width: 100%;
+  background: var(--c2d-bg);
+  border: 1px solid var(--c2d-border);
+  border-radius: 6px;
+  color: var(--c2d-text);
+  font-size: 12px;
+  padding: 4px 8px;
+  font-family: inherit;
+}
+.chat .perm-card .ask-other-input:focus {
+  outline: none;
+  border-color: #c2a0ff;
+}
 
 /* P2B④：Plan 面板（plan 模式 / 执行中 / 已完成） */
 .chat .plan-panel {
@@ -4004,6 +4089,87 @@ body {
 .side-drawer .perm-card .perm-btn.persist {
   border-color: rgba(188, 140, 255, 0.5);
   color: #c2a0ff;
+}
+/* AskUserQuestion 问题卡（抽屉作用域，与 .chat 版同构） */
+.side-drawer .perm-card.ask-card .perm-tool {
+  color: #c2a0ff;
+}
+.side-drawer .perm-card .ask-q {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  padding: 8px 0;
+}
+.side-drawer .perm-card .ask-q + .ask-q {
+  border-top: 1px solid rgba(255, 255, 255, 0.08);
+}
+.side-drawer .perm-card .ask-q-head {
+  display: flex;
+  align-items: baseline;
+  gap: 8px;
+}
+.side-drawer .perm-card .ask-q-chip {
+  font-size: 11px;
+  font-weight: 600;
+  color: #c2a0ff;
+  background: rgba(188, 140, 255, 0.15);
+  border-radius: 4px;
+  padding: 1px 6px;
+  white-space: nowrap;
+}
+.side-drawer .perm-card .ask-q-text {
+  font-size: 13px;
+  color: var(--c2d-text);
+}
+.side-drawer .perm-card .ask-opts {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+.side-drawer .perm-card .ask-opt {
+  display: flex;
+  flex-direction: column;
+  align-items: flex-start;
+  gap: 2px;
+  text-align: left;
+  padding: 6px 10px;
+  border-radius: 6px;
+  border: 1px solid var(--c2d-border);
+  background: transparent;
+  color: var(--c2d-text);
+  cursor: pointer;
+}
+.side-drawer .perm-card .ask-opt:hover {
+  background: var(--c2d-bg-hover);
+}
+.side-drawer .perm-card .ask-opt.on {
+  border-color: rgba(188, 140, 255, 0.7);
+  background: rgba(188, 140, 255, 0.12);
+}
+.side-drawer .perm-card .ask-opt-label {
+  font-size: 13px;
+  font-weight: 600;
+}
+.side-drawer .perm-card .ask-opt-desc {
+  font-size: 12px;
+  color: var(--c2d-text-dim);
+}
+.side-drawer .perm-card .ask-other {
+  margin-top: 2px;
+}
+.side-drawer .perm-card .ask-other-input {
+  width: 100%;
+  background: var(--c2d-bg);
+  border: 1px solid var(--c2d-border);
+  border-radius: 6px;
+  color: var(--c2d-text);
+  font-size: 12px;
+  padding: 4px 8px;
+  font-family: inherit;
+}
+.side-drawer .perm-card .ask-other-input:focus {
+  outline: none;
+  border-color: #c2a0ff;
 }
 /* 抽屉内消息复用主视图 msg 结构 */
 .side-drawer .msg .content {

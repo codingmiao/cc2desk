@@ -33,6 +33,7 @@ import { parseRemoteIndex } from './pure/update'
 import { UPDATE_PUBKEY_SPKI_B64 } from './update-pubkey'
 import type { RemoteHostCfg } from './settings'
 import type {
+  ChatMessage,
   ContextUsage,
   LiveEvent,
   PermissionRespond,
@@ -579,6 +580,86 @@ export async function remoteGetContextUsage(sessionId: string): Promise<ContextU
   const conn = connOf(sessionId)
   if (!conn) return null
   return conn.rpc<ContextUsage | null>('getContextUsage', { sessionId })
+}
+
+// ---- SSH 读操作（历史/命令/图片）走 daemon ----
+// WSL 这些走 UNC 已能用（且 TUI 会话无 daemon），只有 SSH 没有 UNC 桥 → 走远端 daemon。
+// 没有 sessionId 可查 conn，直接按 host 键 getConn（懒建 + start）。选中内置会话时
+// startSessionIdle 已保证该 host 的 daemon 在线，这里 getConn 命中缓存。
+function sshOpts(sshHost: string | undefined): StartSessionOpts {
+  return { host: 'ssh', cwd: '', sshHost }
+}
+
+export async function remoteReadUserInputs(sshHost: string | undefined, dir: string): Promise<string[]> {
+  const conn = await getConn(sshOpts(sshHost))
+  return conn.rpc<string[]>('readUserInputs', { dir })
+}
+
+export async function remoteListCommands(sshHost: string | undefined, cwd: string): Promise<string[]> {
+  const conn = await getConn(sshOpts(sshHost))
+  return conn.rpc<string[]>('listCommands', { cwd })
+}
+
+export async function remoteReadHistory(
+  sshHost: string | undefined,
+  dir: string,
+  sessionId: string,
+  tail?: number
+): Promise<ChatMessage[]> {
+  const conn = await getConn(sshOpts(sshHost))
+  return conn.rpc<ChatMessage[]>('readHistory', { dir, sessionId, tail })
+}
+
+// 粘贴图片：远端是 linux，路径用 / 拼（不用 path.join，Windows 侧是反斜杠）。
+// 返回远端 linux 路径（claude 在远端 Read 的就是它）。
+export async function remoteSaveImage(
+  sshHost: string | undefined,
+  cwd: string,
+  fname: string,
+  base64: string
+): Promise<{ path: string }> {
+  const conn = await getConn(sshOpts(sshHost))
+  const p = `${cwd}/.cc2desk-paste/${fname}`
+  await conn.rpc('writeFile', { path: p, base64 })
+  return { path: p }
+}
+
+// ---- SSH 文件树四件套 + isDir（走远端 daemon；WSL 仍走 UNC）----
+export async function remoteListDir(
+  sshHost: string | undefined,
+  cwd: string,
+  subpath: string
+): Promise<{ name: string; isDir: boolean }[]> {
+  const conn = await getConn(sshOpts(sshHost))
+  return conn.rpc('listDir', { cwd, subpath })
+}
+
+export async function remoteReadFile(
+  sshHost: string | undefined,
+  cwd: string,
+  filePath: string
+): Promise<{ content: string | null; mtime: number; size: number; tooLarge: boolean; binary: boolean }> {
+  const conn = await getConn(sshOpts(sshHost))
+  return conn.rpc('readFile', { cwd, filePath })
+}
+
+export async function remoteStatFile(
+  sshHost: string | undefined,
+  cwd: string,
+  filePath: string
+): Promise<{ mtime: number; size: number }> {
+  const conn = await getConn(sshOpts(sshHost))
+  return conn.rpc('statFile', { cwd, filePath })
+}
+
+export async function remoteCompleteFiles(sshHost: string | undefined, cwd: string, query: string): Promise<string[]> {
+  const conn = await getConn(sshOpts(sshHost))
+  return conn.rpc('completeFiles', { cwd, query })
+}
+
+export async function remoteIsDir(sshHost: string | undefined, cwd: string, filePath: string): Promise<boolean> {
+  const conn = await getConn(sshOpts(sshHost))
+  return conn.rpc('isDir', { cwd, filePath })
 }
 
 // ---- 安装器（一次性，自动；bundleHash 未变则秒过）----

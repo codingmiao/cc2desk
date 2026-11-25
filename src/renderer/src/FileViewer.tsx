@@ -52,9 +52,12 @@ interface Props {
   // 全屏态 + 切换回调（App 持有状态，铺满整个窗口）
   fullscreen?: boolean
   onToggleFullscreen?: () => void
+  // 会话 host：ssh 走远端 daemon 读文件（wsl/windows 走 UNC/本地，忽略 sshHost）
+  host?: string
+  sshHost?: string
 }
 
-export function FileViewer({ cwd, filePath, line, fullscreen, onToggleFullscreen }: Props): JSX.Element {
+export function FileViewer({ cwd, filePath, line, fullscreen, onToggleFullscreen, host, sshHost }: Props): JSX.Element {
   const hostRef = useRef<HTMLDivElement>(null)
   const editorRef = useRef<monaco.editor.IStandaloneCodeEditor | null>(null)
   const suppressRef = useRef(false) // 程序化 setValue 时不标脏
@@ -108,7 +111,7 @@ export function FileViewer({ cwd, filePath, line, fullscreen, onToggleFullscreen
       dirtySet.delete(filePath)
       setDirty(false)
       setStale(false)
-      const s = await api.statFile(cwd, filePath)
+      const s = await api.statFile(cwd, filePath, host, sshHost)
       mtimeRef.current = s.mtime
     } catch (e: any) {
       setErr(e?.message ?? String(e))
@@ -155,7 +158,7 @@ export function FileViewer({ cwd, filePath, line, fullscreen, onToggleFullscreen
       return
     }
     api
-      .readFile(cwd, filePath)
+      .readFile(cwd, filePath, host, sshHost)
       .then((r: any) => {
         if (cancelled) return
         if (r.tooLarge) {
@@ -175,19 +178,19 @@ export function FileViewer({ cwd, filePath, line, fullscreen, onToggleFullscreen
     return () => {
       cancelled = true
     }
-  }, [cwd, filePath, line])
+  }, [cwd, filePath, line, host, sshHost])
 
   // 外部修改检测：每 2s stat，mtime 变了 → 未编辑则重载，已编辑则提示
   useEffect(() => {
     const t = setInterval(async () => {
       try {
-        const s = await api.statFile(cwd, filePath)
+        const s = await api.statFile(cwd, filePath, host, sshHost)
         if (s.mtime === mtimeRef.current) return
         if (dirtySet.has(filePath)) {
           setStale(true)
           return
         }
-        const r = await api.readFile(cwd, filePath)
+        const r = await api.readFile(cwd, filePath, host, sshHost)
         if (r.content == null) return
         const model = modelCache.get(filePath)
         if (model) {
@@ -201,7 +204,7 @@ export function FileViewer({ cwd, filePath, line, fullscreen, onToggleFullscreen
       }
     }, 2000)
     return () => clearInterval(t)
-  }, [cwd, filePath])
+  }, [cwd, filePath, host, sshHost])
 
   const name = filePath.split(/[\\/]/).pop() ?? filePath
 
@@ -267,7 +270,7 @@ export function FileViewer({ cwd, filePath, line, fullscreen, onToggleFullscreen
             className="viewer-stale-btn"
             onClick={async () => {
               try {
-                const r = await api.readFile(cwd, filePath)
+                const r = await api.readFile(cwd, filePath, host, sshHost)
                 if (r.content != null) {
                   const model = modelCache.get(filePath)
                   if (model) {
