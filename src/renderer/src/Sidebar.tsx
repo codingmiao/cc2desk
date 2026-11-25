@@ -10,6 +10,7 @@ export interface SessionSel {
   live: boolean
   host: HostKind
   wslUser?: string
+  sshHost?: string
   extraArgs?: string[]
   settingsPath?: string
   fullPermissions?: boolean
@@ -29,6 +30,7 @@ interface Props {
     title: string
     host: HostKind
     wslUser?: string
+    sshHost?: string
     extraArgs?: string[]
     settingsPath?: string
     fullPermissions?: boolean
@@ -292,6 +294,7 @@ export function Sidebar({
       live: s.live,
       host: s.host,
       wslUser: s.wslUser,
+      sshHost: s.sshHost,
       extraArgs: s.extraArgs,
       settingsPath: s.settingsPath,
       fullPermissions: s.fullPermissions,
@@ -327,6 +330,7 @@ export function Sidebar({
             live: f.s.live,
             host: f.s.host,
             wslUser: f.s.wslUser,
+            sshHost: f.s.sshHost,
             extraArgs: f.s.extraArgs,
             settingsPath: f.s.settingsPath,
             fullPermissions: f.s.fullPermissions,
@@ -350,6 +354,7 @@ export function Sidebar({
       title: s.title,
       host: s.host,
       wslUser: s.wslUser,
+      sshHost: s.sshHost,
       extraArgs: s.extraArgs,
       settingsPath: s.settingsPath,
       fullPermissions: s.fullPermissions,
@@ -376,6 +381,7 @@ export function Sidebar({
         live: s.live,
         host: s.host,
         wslUser: s.wslUser,
+        sshHost: s.sshHost,
         extraArgs: s.extraArgs,
         settingsPath: s.settingsPath,
         fullPermissions: s.fullPermissions,
@@ -528,6 +534,7 @@ export function Sidebar({
                       live: s.live,
                       host: s.host,
                       wslUser: s.wslUser,
+                      sshHost: s.sshHost,
                       extraArgs: s.extraArgs,
                       settingsPath: s.settingsPath,
                       fullPermissions: s.fullPermissions,

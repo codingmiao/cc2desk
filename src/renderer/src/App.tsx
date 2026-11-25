@@ -115,6 +115,10 @@ export default function App(): JSX.Element {
   const [showNew, setShowNew] = useState(false)
   const [busy, setBusy] = useState(false)
   const [errMsg, setErrMsg] = useState('')
+  // 远端连接状态（主进程 conn 事件）：当前选中会话"意外掉线、正在重连"的提示文案；null = 连接正常。
+  // 按会话记在 ref 里（后台会话掉线也要记住），切换会话时重 derive —— 与 busy/status 同理是视图级态。
+  const [connNotice, setConnNotice] = useState<string | null>(null)
+  const connNoticeRef = useRef<Record<string, string>>({})
   const [toast, setToast] = useState('')
   // 切到内置后 pty 已停、终端保持挂载（hidden）的会话（key = ptyId）。终端视图底部据此显示
   // "已切到内置模式，切回时将重新接续"横幅（§3.4 / F8）；切回终端重起 pty 后清除。
@@ -318,7 +322,7 @@ export default function App(): JSX.Element {
     setSelection((p) => (p ? { ...p, mode: 'tui' } : p))
     setBusy(false)
     setStatus('running')
-    if (sel.sessionId) api.saveMeta(sel.wsDir, sel.sessionId, { mode: 'tui' }, sel.host, sel.wslUser)
+    if (sel.sessionId) api.saveMeta(sel.wsDir, sel.sessionId, { mode: 'tui' }, sel.host, sel.wslUser, sel.sshHost)
   }, [isSessionLive, sessionState])
 
   // 切到内置：停该会话的 pty（ptyStop），终端【保持挂载】（hidden）以保留 scrollback（§3.4），
@@ -354,6 +358,7 @@ export default function App(): JSX.Element {
           extraArgs: sel.extraArgs,
           settingsPath: sel.settingsPath,
           wslUser: sel.wslUser,
+          sshHost: sel.sshHost,
           fullPermissions: sel.fullPermissions,
           maxBudgetUsd: sel.maxBudgetUsd
         })
@@ -368,7 +373,7 @@ export default function App(): JSX.Element {
     }
     // 更新 selection.mode → 驱动 currentIsTerminal（显示模式切到内置）
     setSelection((p) => (p ? { ...p, mode: 'visual' } : p))
-    if (sel.sessionId) api.saveMeta(sel.wsDir, sel.sessionId, { mode: 'visual' }, sel.host, sel.wslUser)
+    if (sel.sessionId) api.saveMeta(sel.wsDir, sel.sessionId, { mode: 'visual' }, sel.host, sel.wslUser, sel.sshHost)
   }, [isSessionLive, sessionState])
 
   // 把 tool_use + tool_result 合并成工具卡片（历史与实时流都走这里）
@@ -511,6 +516,7 @@ export default function App(): JSX.Element {
               extraArgs,
               settingsPath,
               wslUser: sel.wslUser,
+              sshHost: sel.sshHost,
               fullPermissions: fullPerm,
               maxBudgetUsd: budget
             })
@@ -652,7 +658,8 @@ export default function App(): JSX.Element {
           ...(sel.maxBudgetUsd ? { maxBudgetUsd: sel.maxBudgetUsd } : {})
         },
         sel.host,
-        sel.wslUser
+        sel.wslUser,
+        sel.sshHost
       )
     }
     newSnapshotRef.current = null
@@ -690,6 +697,7 @@ export default function App(): JSX.Element {
       setBusy(generating)
       setErrMsg('')
       setPreparing(null)
+      setConnNotice(sel.sessionId ? (connNoticeRef.current[sel.sessionId] ?? null) : null)
       // 打开模式 = effectiveMode。终端：非 SSH 且有 sessionId 的会话，进终端
       // （<Terminal> 挂载时幂等起 pty --resume）。内置：读历史；SSH 会话终端不支持 → 只读内置。
       const wantTerminal = effectiveMode === 'tui'
@@ -780,6 +788,30 @@ export default function App(): JSX.Element {
         setBgTasksMap((prev) => ({ ...prev, [ev.sessionId]: ev.tasks }))
         return
       }
+      // 远端连接状态（仅主进程发）：reconnecting → 横幅"连接已断开，正在重连（n/max）…"并禁发；
+      // reconnected → 会话已在远端重新拉起（idle），收横幅；failed → 重试耗尽，红条提示（随后 stopped）。
+      if (ev.type === 'conn') {
+        const cur = selectionRef.current
+        const isCur = !!cur && (cur.sessionId ? cur.sessionId === ev.sessionId : false)
+        if (ev.state === 'reconnecting') {
+          connNoticeRef.current[ev.sessionId] = ev.message
+          if (isCur) setConnNotice(ev.message)
+        } else {
+          delete connNoticeRef.current[ev.sessionId]
+          if (isCur) setConnNotice(null)
+        }
+        if (isCur) {
+          if (ev.state === 'reconnected') {
+            setBusy(false)
+            setStream(null)
+          } else if (ev.state === 'failed') {
+            setErrMsg(ev.message)
+            setBusy(false)
+            setStream(null)
+          }
+        }
+        return
+      }
       // P2 settings 事件（模型/权限/思考强度变化）：按会话分桶，后台会话也同步。
       if (ev.type === 'settings') {
         setSettingsMap((prev) => ({ ...prev, [ev.sessionId]: ev.settings }))
@@ -844,6 +876,9 @@ export default function App(): JSX.Element {
       }
       // 会话被杀（stopped）→ 清它的权限卡片（兜底 deny 已在 main 侧生效，E5）。
       if (ev.type === 'status' && ev.status === 'stopped') {
+        // 会话停了，重连提示一并收（重连耗尽路径：先 conn failed 再 stopped）
+        delete connNoticeRef.current[ev.sessionId]
+        if (selectionRef.current?.sessionId === ev.sessionId) setConnNotice(null)
         setPendingPerms((prev) => {
           if (!(ev.sessionId in prev)) return prev
           const n = { ...prev }
@@ -1029,9 +1064,27 @@ export default function App(): JSX.Element {
           .then((id: string) => {
             newIdleRef.current = null
             if (selectionRef.current === selObj && !selObj.sessionId) {
-              const upd = { ...selObj, sessionId: id }
+              // wsDir 一并回填：之前恒为空串，之后切模式 / 改会话设置时的 saveMeta 会写到
+              // projects 根目录（不存在的位置），sidecar 实际没落盘。
+              const upd = { ...selObj, sessionId: id, wsDir: cwd.replace(/[^a-zA-Z0-9]/g, '-') }
               selectionRef.current = upd
               setSelection(upd)
+            }
+            // 与 Windows/WSL 可视化新建对齐：持久化额外参数 / settings / 全权限 / 预算到 sidecar
+            if (selObj.extraArgs?.length || selObj.settingsPath || selObj.fullPermissions || selObj.maxBudgetUsd) {
+              api.saveMeta(
+                cwd.replace(/[^a-zA-Z0-9]/g, '-'),
+                id,
+                {
+                  ...(selObj.extraArgs?.length ? { extraArgs: selObj.extraArgs } : {}),
+                  ...(selObj.settingsPath ? { settingsPath: selObj.settingsPath } : {}),
+                  ...(selObj.fullPermissions ? { fullPermissions: true } : {}),
+                  ...(selObj.maxBudgetUsd ? { maxBudgetUsd: selObj.maxBudgetUsd } : {})
+                },
+                selObj.host,
+                selObj.wslUser,
+                selObj.sshHost
+              )
             }
           })
           .catch(() => {
@@ -1057,9 +1110,10 @@ export default function App(): JSX.Element {
           void p
             .then((id: string) => {
               newIdleRef.current = null
-              // init 回填真实 id（仅当选中的还是这个新会话时更新）
+              // init 回填真实 id（仅当选中的还是这个新会话时更新）。wsDir 一并回填：
+              // 之前恒为空串，之后切模式 / 改会话设置时的 saveMeta 会写到 projects 根目录。
               if (selectionRef.current === selObj && !selObj.sessionId) {
-                const upd = { ...selObj, sessionId: id }
+                const upd = { ...selObj, sessionId: id, wsDir: cwd.replace(/[^a-zA-Z0-9]/g, '-') }
                 selectionRef.current = upd
                 setSelection(upd)
               }
@@ -1077,7 +1131,8 @@ export default function App(): JSX.Element {
                     ...(selObj.maxBudgetUsd ? { maxBudgetUsd: selObj.maxBudgetUsd } : {})
                   },
                   selObj.host,
-                  selObj.wslUser
+                  selObj.wslUser,
+                  selObj.sshHost
                 )
               }
             })
@@ -1164,7 +1219,7 @@ export default function App(): JSX.Element {
       if (action === 'copy') {
         // 复制会话：复制 jsonl 成一份新 sessionId，保留全部上下文（对齐 claude 的 --fork-session）
         api
-          .copySession(sel.wsDir, sel.sessionId, sel.host, sel.wslUser)
+          .copySession(sel.wsDir, sel.sessionId, sel.host, sel.wslUser, sel.sshHost)
           .then((newId: string) => {
             setToast(`已复制会话 · 新 ID ${newId.slice(0, 8)}…`)
             setTimeout(() => setToast(''), 2500)
@@ -1214,7 +1269,7 @@ export default function App(): JSX.Element {
           setSelection(null)
           setMessages([])
         }
-        api.deleteSession(sel.wsDir, sel.sessionId, sel.host, sel.wslUser).then(refreshFull)
+        api.deleteSession(sel.wsDir, sel.sessionId, sel.host, sel.wslUser, sel.sshHost).then(refreshFull)
       }
     },
     [openSession, refreshFull]
@@ -1274,7 +1329,7 @@ export default function App(): JSX.Element {
         setSelection(null)
         setMessages([])
       }
-      Promise.all(sels.map((s) => api.deleteSession(s.wsDir, s.sessionId, s.host, s.wslUser))).then(refreshFull)
+      Promise.all(sels.map((s) => api.deleteSession(s.wsDir, s.sessionId, s.host, s.wslUser, s.sshHost))).then(refreshFull)
     },
     [refreshFull]
   )
@@ -1352,7 +1407,8 @@ export default function App(): JSX.Element {
               ...(sel.maxBudgetUsd ? { maxBudgetUsd: sel.maxBudgetUsd } : {})
             },
             sel.host,
-            sel.wslUser
+            sel.wslUser,
+            sel.sshHost
           )
         }
         refreshFull()
@@ -1469,6 +1525,7 @@ export default function App(): JSX.Element {
         extraArgs: sc.baseSel.extraArgs,
         settingsPath: sc.baseSel.settingsPath,
         wslUser: sc.baseSel.wslUser,
+        sshHost: sc.baseSel.sshHost,
         fullPermissions: sc.baseSel.fullPermissions,
         maxBudgetUsd: sc.baseSel.maxBudgetUsd
       }
@@ -1483,7 +1540,7 @@ export default function App(): JSX.Element {
       sideChatRef.current = { ...sc, sessionId: id }
       setSideChat((p) => (p ? { ...p, sessionId: id } : p))
       // sidecar 标记 side → listWorkspaces 过滤，不出现在侧栏
-      api.saveMeta(sc.baseSel.wsDir, id, { side: true, title: '旁聊' }, sc.baseSel.host, sc.baseSel.wslUser)
+      api.saveMeta(sc.baseSel.wsDir, id, { side: true, title: '旁聊' }, sc.baseSel.host, sc.baseSel.wslUser, sc.baseSel.sshHost)
     } catch (e: any) {
       setSideStatus('error')
       setSideBusy(false)
@@ -1581,6 +1638,7 @@ export default function App(): JSX.Element {
               busy={busy}
               errMsg={errMsg}
               preparing={preparing}
+              connNotice={connNotice}
               input={input}
               setInput={setInput}
               onSend={send}
@@ -1890,7 +1948,8 @@ export default function App(): JSX.Element {
                       maxBudgetUsd: newBudget ?? 0
                     },
                     sel.host,
-                    sel.wslUser
+                    sel.wslUser,
+                    sel.sshHost
                   )
                   refreshFull()
                 }}

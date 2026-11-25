@@ -570,6 +570,12 @@ body {
   white-space: nowrap;
   overflow: hidden;
 }
+/* 意外掉线、自动重连中：琥珀色区分于"首次准备"的蓝色，提示这是异常态 */
+.chat .preparing-banner[data-stage='reconnect'] {
+  background: rgba(210, 153, 34, 0.12);
+  border-bottom-color: rgba(210, 153, 34, 0.4);
+  color: #d29922;
+}
 .preparing-spin {
   flex: none;
   width: 12px;

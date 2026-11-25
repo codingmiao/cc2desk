@@ -85,6 +85,8 @@ interface Props {
   busy: boolean
   errMsg: string
   preparing?: Preparing | null
+  // 远端连接意外断开、正在重连的提示（主进程 conn 事件）。非空 = 横幅 + 禁发。
+  connNotice?: string | null
   input: string
   setInput: (s: string) => void
   onSend: (override?: string) => void
@@ -1682,6 +1684,7 @@ export function ChatView({
   hasSelection,
   readOnly,
   preparing,
+  connNotice,
   visible,
   title,
   cwd,
@@ -1803,7 +1806,7 @@ export function ChatView({
     let cancelled = false
     const api = (window as any).cc2desk
     api
-      .listSkills(cwd)
+      .listSkills(cwd, host, sshHost, wslUser)
       .then((list: SkillInfo[]) => {
         if (!cancelled) setSkills(list)
       })
@@ -1813,7 +1816,7 @@ export function ChatView({
     return () => {
       cancelled = true
     }
-  }, [cwd])
+  }, [cwd, host, sshHost, wslUser])
   // P3 MCP 面板：当前 cwd 能用的 MCP server（三处合并，只读）。cwd 变时重扫；展开态切会话重置收起。
   const [mcpServers, setMcpServers] = useState<McpServerInfo[]>([])
   const [mcpOpen, setMcpOpen] = useState(false)
@@ -1828,7 +1831,7 @@ export function ChatView({
     let cancelled = false
     const api = (window as any).cc2desk
     api
-      .listMcp(cwd)
+      .listMcp(cwd, host, sshHost, wslUser)
       .then((list: McpServerInfo[]) => {
         if (!cancelled) setMcpServers(list)
       })
@@ -1838,7 +1841,7 @@ export function ChatView({
     return () => {
       cancelled = true
     }
-  }, [cwd])
+  }, [cwd, host, sshHost, wslUser])
   // P3 子代理浏览器：当前 cwd 能用的自定义子代理（项目级 + 用户级）。cwd 变时重扫；展开态切会话重置收起。
   const [agents, setAgents] = useState<AgentInfo[]>([])
   const [agentsOpen, setAgentsOpen] = useState(false)
@@ -1853,7 +1856,7 @@ export function ChatView({
     let cancelled = false
     const api = (window as any).cc2desk
     api
-      .listAgents(cwd)
+      .listAgents(cwd, host, sshHost, wslUser)
       .then((list: AgentInfo[]) => {
         if (!cancelled) setAgents(list)
       })
@@ -1863,7 +1866,7 @@ export function ChatView({
     return () => {
       cancelled = true
     }
-  }, [cwd])
+  }, [cwd, host, sshHost, wslUser])
   // P2C：行评论回传 —— 审阅清单（点 diff 行号加入；回传组装成一条 user 消息走现有发送通道）。
   // 切会话清空（按 sessionId：同工作区多会话 cwd 相同，按 cwd 清空会失效，清单会串会话）。
   const [reviewItems, setReviewItems] = useState<ReviewItem[]>([])
@@ -2095,6 +2098,8 @@ export function ChatView({
     if (busy) return
     // 远端环境准备中：进程还没起来，发了也没人接（与按钮 disabled 一致）
     if (preparing) return
+    // 远端连接断开、重连中：没人接消息（与按钮 disabled 一致）
+    if (connNotice) return
     const t = input.trim()
     if (t) setHistory((h) => [t, ...h])
     onSend()
@@ -2226,6 +2231,8 @@ export function ChatView({
     ? '只读模式 · 暂不能继续对话'
     : preparing
       ? '正在准备远端运行环境… 可以先输入，就绪后再发送'
+      : connNotice
+      ? '远端连接中断，正在重连… 恢复后即可发送'
       : busy
       ? '正在生成… 点停止可中断'
       : hasSelection
@@ -2318,6 +2325,13 @@ export function ChatView({
         </div>
       )}
       {preparing && <PreparingBanner {...preparing} />}
+      {/* 远端连接意外断开：自动重连横幅（文案来自主进程，带 "n/max"）。发送禁用，恢复后收起。 */}
+      {connNotice && !preparing && (
+        <div className="preparing-banner" data-stage="reconnect" role="status" data-testid="conn-banner">
+          <span className="preparing-spin" />
+          <span className="preparing-label">{connNotice}</span>
+        </div>
+      )}
       {/* P3 会话摘要面板（顶部抽屉，受控展开；有文件操作时显示） */}
       {sessionSummary && summaryOpen && (
         <SessionSummaryPanel
@@ -2594,7 +2608,7 @@ export function ChatView({
                 ⏹ 停止
               </button>
             ) : (
-              <button onClick={doSend} disabled={!hasSelection || readOnly || !!preparing || !input.trim()}>
+              <button onClick={doSend} disabled={!hasSelection || readOnly || !!preparing || !!connNotice || !input.trim()}>
                 发送
               </button>
             )}
