@@ -36,8 +36,9 @@ contextBridge.exposeInMainWorld('cc2desk', {
     ipcRenderer.invoke('session:stopBackgroundTask', sessionId, taskId),
   getContextUsage: (sessionId: string) => ipcRenderer.invoke('session:getContextUsage', sessionId),
   setForeground: (sessionId: string | null) => ipcRenderer.send('session:setForeground', sessionId),
-  renameSession: (wsDir: string, sessionId: string, title: string, host: string, wslUser?: string) =>
-    ipcRenderer.invoke('session:rename', wsDir, sessionId, title, host, wslUser),
+  // 会话元信息四件套：ssh 会话多带 sshHost（sidecar 在远端，交 daemon 写）。
+  renameSession: (wsDir: string, sessionId: string, title: string, host: string, wslUser?: string, sshHost?: string) =>
+    ipcRenderer.invoke('session:rename', wsDir, sessionId, title, host, wslUser, sshHost),
   saveMeta: (
     wsDir: string,
     sessionId: string,
@@ -51,12 +52,13 @@ contextBridge.exposeInMainWorld('cc2desk', {
       side?: boolean
     },
     host: string,
-    wslUser?: string
-  ) => ipcRenderer.invoke('session:saveMeta', wsDir, sessionId, meta, host, wslUser),
-  deleteSession: (wsDir: string, sessionId: string, host: string, wslUser?: string) =>
-    ipcRenderer.invoke('session:delete', wsDir, sessionId, host, wslUser),
-  copySession: (wsDir: string, sessionId: string, host: string, wslUser?: string) =>
-    ipcRenderer.invoke('session:copy', wsDir, sessionId, host, wslUser),
+    wslUser?: string,
+    sshHost?: string
+  ) => ipcRenderer.invoke('session:saveMeta', wsDir, sessionId, meta, host, wslUser, sshHost),
+  deleteSession: (wsDir: string, sessionId: string, host: string, wslUser?: string, sshHost?: string) =>
+    ipcRenderer.invoke('session:delete', wsDir, sessionId, host, wslUser, sshHost),
+  copySession: (wsDir: string, sessionId: string, host: string, wslUser?: string, sshHost?: string) =>
+    ipcRenderer.invoke('session:copy', wsDir, sessionId, host, wslUser, sshHost),
   // 迁移目录（Windows + WSL）：整工作区挪到新路径编码目录 + 改写 jsonl 里的 cwd。
   migrateWorkspace: (host: string, dir: string, wslUser: string | undefined, oldCwd: string, newCwd: string) =>
     ipcRenderer.invoke('ws:migrate', host, dir, wslUser, oldCwd, newCwd),
@@ -101,11 +103,14 @@ contextBridge.exposeInMainWorld('cc2desk', {
   listCommands: (cwd: string, host?: string, sshHost?: string, wslUser?: string) =>
     ipcRenderer.invoke('commands:list', cwd, host, sshHost, wslUser),
   // P3 技能浏览器：列项目级 + 用户级技能（含 SKILL.md 全文）
-  listSkills: (cwd: string) => ipcRenderer.invoke('skills:list', cwd),
+  listSkills: (cwd: string, host?: string, sshHost?: string, wslUser?: string) =>
+    ipcRenderer.invoke('skills:list', cwd, host, sshHost, wslUser),
   // P3 MCP 面板：列当前会话能用的 MCP server（三处合并，只读）
-  listMcp: (cwd: string) => ipcRenderer.invoke('mcp:list', cwd),
+  listMcp: (cwd: string, host?: string, sshHost?: string, wslUser?: string) =>
+    ipcRenderer.invoke('mcp:list', cwd, host, sshHost, wslUser),
   // P3 子代理浏览器：列项目级 + 用户级自定义子代理（含 .md 全文）
-  listAgents: (cwd: string) => ipcRenderer.invoke('agents:list', cwd),
+  listAgents: (cwd: string, host?: string, sshHost?: string, wslUser?: string) =>
+    ipcRenderer.invoke('agents:list', cwd, host, sshHost, wslUser),
   // P3 定时任务：列任务 + 运行历史
   schedulerList: () => ipcRenderer.invoke('scheduler:list'),
   schedulerAdd: (input: {

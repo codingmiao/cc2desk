@@ -1,24 +1,17 @@
 // 读取 ~/.claude/projects/ 下的会话存储（jsonl）。
 // 真相源就是 jsonl 文件，这里只负责"列目录"和"解析历史"。
 import { promises as fs } from 'fs'
-import { randomUUID } from 'crypto'
 import path from 'path'
 import { wslProjectsRoot, effectiveMonitoredUsers, uncToLinux, wslExecAsUser, shQuote } from './wsl'
-import { normalizeSettingsPathValue } from './hooks'
 import type { HostKind, Workspace } from '../shared/types'
-import {
-  readHead,
-  sidecarPath,
-  readSessionMeta,
-  listWorkspacesIn,
-  projectsRoot,
-  type SidecarMeta
-} from './pure/projects'
+import { readHead, sidecarPath, readSessionMeta, listWorkspacesIn, projectsRoot } from './pure/projects'
+import { copySessionPure } from './pure/session-meta'
 
 // ↑ 上面 import 的纯函数（readHead/sidecarPath/readSessionMeta/listWorkspacesIn/projectsRoot）
 // 都在 pure/projects.ts 里（远端 daemon 共享同源）；这里保留 sidecar 写与 WSL 迁移等有
 // host 分支的代码。列表/解析类导出（listCommands/readHistory/readUserInputs）改为
 // 从 pure/projects.ts re-export，调用方（index.ts 等）import 路径不变。
+// sidecar 的写（saveMeta/rename/delete）与复制的文本变换在 pure/session-meta.ts。
 
 async function readCustomTitle(dir: string, sessionId: string): Promise<string | undefined> {
   return (await readSessionMeta(dir, sessionId)).title
@@ -28,98 +21,9 @@ async function readCustomTitle(dir: string, sessionId: string): Promise<string |
 // title 传空串 = 清除（回落到 jsonl 推导标题）；extraArgs 传空数组 = 清除；settingsPath 传空串 = 清除；
 // fullPermissions 传 false = 清除（不传 = 保留原值）；maxBudgetUsd 传 0/undefined = 清除（不传 = 保留原值）；
 // mode 传 'tui'/'visual' = 设，不传 = 保留原值。
-export async function saveMeta(
-  workspaceDir: string,
-  sessionId: string,
-  meta: {
-    title?: string
-    extraArgs?: string[]
-    settingsPath?: string
-    fullPermissions?: boolean
-    maxBudgetUsd?: number
-    mode?: 'tui' | 'visual'
-    side?: boolean
-  }
-): Promise<void> {
-  const p = sidecarPath(workspaceDir, sessionId)
-  const cur = await readSessionMeta(workspaceDir, sessionId)
-  const next: SidecarMeta = {}
-  if (meta.title !== undefined) {
-    if (meta.title.trim()) next.title = meta.title.trim()
-  } else if (cur.title) {
-    next.title = cur.title
-  }
-  if (meta.extraArgs !== undefined) {
-    if (meta.extraArgs.length) next.extraArgs = meta.extraArgs
-  } else if (cur.extraArgs?.length) {
-    next.extraArgs = cur.extraArgs
-  }
-  if (meta.settingsPath !== undefined) {
-    // 存的时候就剥掉 "--settings " 前缀（用户常把整个 flag 粘进来），sidecar 里留纯路径
-    const p = normalizeSettingsPathValue(meta.settingsPath)
-    if (p) next.settingsPath = p
-  } else if (cur.settingsPath) {
-    next.settingsPath = cur.settingsPath
-  }
-  if (meta.fullPermissions !== undefined) {
-    if (meta.fullPermissions) next.fullPermissions = true
-  } else if (cur.fullPermissions) {
-    next.fullPermissions = true
-  }
-  if (meta.maxBudgetUsd !== undefined) {
-    if (meta.maxBudgetUsd > 0) next.maxBudgetUsd = meta.maxBudgetUsd
-  } else if (cur.maxBudgetUsd) {
-    next.maxBudgetUsd = cur.maxBudgetUsd
-  }
-  if (meta.mode !== undefined) {
-    next.mode = meta.mode
-  } else if (cur.mode) {
-    next.mode = cur.mode
-  }
-  if (meta.side !== undefined) {
-    if (meta.side) next.side = true
-  } else if (cur.side) {
-    next.side = true
-  }
-  // 全空 → 删 sidecar（回落到 jsonl 推导）
-  if (!next.title && !next.extraArgs?.length && !next.settingsPath && !next.fullPermissions && !next.maxBudgetUsd && !next.mode && !next.side) {
-    try {
-      await fs.unlink(p)
-    } catch {
-      /* 没有 sidecar 就忽略 */
-    }
-    return
-  }
-  // 全新 cwd 的 projects 子目录可能还没被 CLI 建出来（jsonl 稍后才落盘）→ 先确保目录存在，
-  // 否则 writeFile 会 ENOENT（新建会话首条消息即 saveMeta 的场景）。
-  await fs.mkdir(workspaceDir, { recursive: true })
-  await fs.writeFile(p, JSON.stringify(next, null, 2), 'utf8')
-}
-
-// 重命名会话：写 sidecar（空串 = 清除，回落到 jsonl 推导标题）
-export async function renameSession(workspaceDir: string, sessionId: string, title: string): Promise<void> {
-  const p = sidecarPath(workspaceDir, sessionId)
-  if (!title.trim()) {
-    try {
-      await fs.unlink(p)
-    } catch {
-      /* 没有 sidecar 就忽略 */
-    }
-    return
-  }
-  await fs.writeFile(p, JSON.stringify({ title: title.trim() }, null, 2), 'utf8')
-}
-
-// 删除会话：删 jsonl + sidecar（都删，幂等）
-export async function deleteSession(workspaceDir: string, sessionId: string): Promise<void> {
-  for (const p of [path.join(workspaceDir, `${sessionId}.jsonl`), sidecarPath(workspaceDir, sessionId)]) {
-    try {
-      await fs.unlink(p)
-    } catch {
-      /* 已不存在就忽略 */
-    }
-  }
-}
+// saveMeta / renameSession / deleteSession 的实现在 pure/session-meta.ts（远端 daemon 共享同源）。
+export { saveMetaPure as saveMeta, renameSessionPure as renameSession, deleteSessionPure as deleteSession } from './pure/session-meta'
+export type { SessionMetaPatch } from './pure/session-meta'
 
 // 复制会话：把 jsonl 复制成一份新 sessionId 的文件，保留全部上下文。
 // 做法对齐 claude 自己的 --fork-session：只把每条 entry 里的 sessionId 改写成新 id，
@@ -127,27 +31,17 @@ export async function deleteSession(workspaceDir: string, sessionId: string): Pr
 // 副本标题 = 原会话显示标题 + "（副本）"（写 sidecar，否则会从 jsonl 推导出和原会话一样的标题）。
 // 返回新 sessionId。
 // WSL 侧新 jsonl 以目标用户身份在 WSL 内落盘（9P 写会成 root 属主 → claude 写不了 → /compact EACCES）；
-// sidecar 仍走 9P（claude 不读写它，属主无所谓）。
-export async function copySession(
-  workspaceDir: string,
-  sessionId: string,
-  host: HostKind,
-  wslUser?: string
-): Promise<string> {
-  const src = path.join(workspaceDir, `${sessionId}.jsonl`)
-  const text = await fs.readFile(src, 'utf8')
-  const newId = randomUUID()
-  const out = text.split('\n').map((line) => (line ? line.split(sessionId).join(newId) : line)).join('\n')
-  const newJsonl = path.join(workspaceDir, `${newId}.jsonl`)
-  if (host === 'wsl') {
-    const ok = await wslWriteFileAsUser(newJsonl, out, wslUser ?? '')
-    if (!ok) throw new Error('WSL 内写入副本失败（wsl 不可用？）')
-  } else {
-    await fs.writeFile(newJsonl, out)
-  }
-  const base = (await readCustomTitle(workspaceDir, sessionId)) ?? (await readHead(src)).title
-  await fs.writeFile(sidecarPath(workspaceDir, newId), JSON.stringify({ title: `${base}（副本）` }, null, 2), 'utf8')
-  return newId
+// sidecar 仍走 9P（claude 不读写它，属主无所谓）。SSH 走远端 daemon（remoteCopySession）。
+// 改写/继承元信息的实现在 pure/session-meta.ts（Windows/SSH daemon 同源）；这里只负责"谁来落盘"。
+export async function copySession(workspaceDir: string, sessionId: string, host: HostKind, wslUser?: string): Promise<string> {
+  const writeJsonl =
+    host === 'wsl'
+      ? async (p: string, text: string) => {
+          const ok = await wslWriteFileAsUser(p, text, wslUser ?? '')
+          if (!ok) throw new Error('WSL 内写入副本失败（wsl 不可用？）')
+        }
+      : (p: string, text: string) => fs.writeFile(p, text)
+  return copySessionPure(workspaceDir, sessionId, writeJsonl)
 }
 
 // 迁移结果摘要（给 renderer 弹 toast 用）。

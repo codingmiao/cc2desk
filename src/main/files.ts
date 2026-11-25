@@ -3,7 +3,7 @@
 // WSL 路径从 Windows 侧读要走 UNC（//wsl.localhost/<distro>/...）。
 import { promises as fs } from 'fs'
 import path from 'path'
-import { wslDistro, wslProjectsRoot } from './wsl'
+import { wslDistro, wslProjectsRoot, wslHome } from './wsl'
 
 // 粘贴图片：存到磁盘，返回 claude 用 Read 能"看到"的路径。
 // stream-json 的 user 消息只认纯文本，内嵌不了图片块，所以走"存文件 + 路径引用"。
@@ -78,7 +78,7 @@ function mntToWinPath(p: string): string | null {
 // - filePath 绝对 Windows（D:\...）→ 原样
 // - filePath 相对 → 拼到 cwd
 // - 结果是 linux 绝对路径（/mnt/... 或 /root/...）→ /mnt 转原生 Windows 路径，其余转 UNC
-async function resolveWinPath(cwd: string, filePath: string): Promise<string> {
+export async function resolveWinPath(cwd: string, filePath: string): Promise<string> {
   let p = filePath
   const isWinAbs = /^[A-Za-z]:[\\/]/.test(p)
   if (!isWinAbs && !p.startsWith('/')) {
@@ -206,4 +206,14 @@ export async function completeFiles(cwd: string, query: string): Promise<string[
     return a.length - b.length
   })
   return results.slice(0, 50)
+}
+
+// WSL 用户的 home，Windows 侧 UNC 形式（//wsl.localhost/<distro><home>）。skills / mcp / agents
+// 的用户级目录在 WSL 里，listSkills(cwd, homeDir) 需要一个 Windows 能读的 homeDir。
+// 拿不到（wsl 未起 / 查不到 home）→ undefined，调用方回落到 Windows home。
+export async function wslHomeUnc(wslUser?: string): Promise<string | undefined> {
+  const distro = await wslDistro()
+  const home = await wslHome(wslUser)
+  if (!distro || !home) return undefined
+  return `//wsl.localhost/${distro}${home}`
 }

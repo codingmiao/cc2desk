@@ -41,7 +41,13 @@ function normPath(p: string): string {
 
 // 列当前 cwd 能用的 MCP server（三处合并，同名项目级优先）。
 // homeDir 可注入（默认 os.homedir()）→ 纯 node 单测能控制用户级配置。
-export async function listMcpServers(cwd: string, homeDir: string = os.homedir()): Promise<McpServerInfo[]> {
+// projectKey：~/.claude.json 里 projects[<key>] 的键（默认 = cwd）。WSL 会话的 cwd 传的是
+// Windows 侧可读路径（原生盘 / UNC），而 json 里记的是 linux 路径 → 需单独传 linux cwd 来匹配。
+export async function listMcpServers(
+  cwd: string,
+  homeDir: string = os.homedir(),
+  projectKey: string = cwd
+): Promise<McpServerInfo[]> {
   const byName = new Map<string, McpServerInfo>()
   const put = (list: McpServerInfo[]) => {
     for (const s of list) byName.set(s.name, s) // 后写覆盖 → 项目级优先
@@ -61,7 +67,7 @@ export async function listMcpServers(cwd: string, homeDir: string = os.homedir()
   const projects = (claudeJson['projects'] && typeof claudeJson['projects'] === 'object'
     ? claudeJson['projects']
     : {}) as Record<string, unknown>
-  const cwdKey = normPath(cwd)
+  const cwdKey = normPath(projectKey)
   for (const [key, val] of Object.entries(projects)) {
     if (normPath(key) !== cwdKey) continue
     const proj = (val && typeof val === 'object' ? val : {}) as Record<string, unknown>

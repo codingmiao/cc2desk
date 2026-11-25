@@ -10,7 +10,14 @@ const MAX_READ = 1_000_000 // 1MB，超过不读内容（查看器提示过大�
 const SKIP_DIRS = new Set(['node_modules', '.git', 'dist', 'out', 'build', 'target', '__pycache__', '.next', 'coverage'])
 
 // (cwd, filePath) → linux 绝对路径。filePath 绝对（/...）原样；相对 → 拼 cwd。
+// cwd 必须是绝对路径：空串/相对 cwd 会解析到 daemon 的进程 cwd（远端 home），
+// 文件树就会莫名列出 home 目录——不如直接报清楚。
+function needAbsCwd(cwd: string): string {
+  if (typeof cwd !== 'string' || !cwd.startsWith('/')) throw new Error(`cwd 必须是绝对路径：${cwd || '(空)'}`)
+  return cwd
+}
 function resolvePath(cwd: string, filePath: string): string {
+  needAbsCwd(cwd)
   return filePath.startsWith('/') ? filePath : path.posix.join(cwd, filePath)
 }
 
@@ -57,13 +64,14 @@ export interface DirEntry {
 
 // 写文本文件（查看器保存用）。
 export async function writeFilePure(cwd: string, filePath: string, content: string): Promise<void> {
+  if (!filePath) throw new Error('writeText 缺少 filePath')
   await fs.writeFile(resolvePath(cwd, filePath), content, 'utf8')
 }
 
 // 列某目录直接子项（文件树用）。subpath 相对 cwd（'' = cwd 本身）。
 // 跳过 node_modules/.git 等重目录，目录在前、按名排序。
 export async function listDirPure(cwd: string, subpath: string): Promise<DirEntry[]> {
-  const base = subpath ? resolvePath(cwd, subpath) : path.posix.join(cwd, '.')
+  const base = subpath ? resolvePath(cwd, subpath) : needAbsCwd(cwd)
   let entries
   try {
     entries = await fs.readdir(base, { withFileTypes: true })
@@ -87,7 +95,7 @@ export async function listDirPure(cwd: string, subpath: string): Promise<DirEntr
 // @ 文件补全：在 cwd 下递归找匹配 query 的文件，返回相对路径（最多 50 个）。
 // 跳过 node_modules/.git 等重目录，限深 4 层，避免大项目卡住。
 export async function completeFilesPure(cwd: string, query: string): Promise<string[]> {
-  const base = path.posix.join(cwd, '.')
+  const base = needAbsCwd(cwd)
   const results: string[] = []
   const q = query.toLowerCase()
 

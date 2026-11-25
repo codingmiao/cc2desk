@@ -2,6 +2,7 @@
 import { app, BrowserWindow, clipboard, dialog, ipcMain, Menu, shell } from 'electron'
 import path from 'path'
 import fs from 'fs'
+import os from 'os'
 import {
   listWorkspaces,
   listWorkspacesWsl,
@@ -14,6 +15,7 @@ import {
   deleteSession,
   copySession,
   saveMeta,
+  type SessionMetaPatch,
   migrateWorkspace,
   migrateSessionUser
 } from './storage'
@@ -52,10 +54,29 @@ import {
   remoteStatFile,
   remoteCompleteFiles,
   remoteIsDir,
-  remoteWriteText
+  remoteWriteText,
+  remoteConnKey,
+  remoteSaveMeta,
+  remoteRenameSession,
+  remoteDeleteSession,
+  remoteCopySession,
+  remoteListSkills,
+  remoteListMcp,
+  remoteListAgents
 } from './remote'
 import { startPty, writePty, resizePty, stopPty, stopPtyBySession, stopAllPty, isPtyLive, livePtyIds, ptySessionId, adoptPty, sweepOrphanConhosts, sweepDeadParentConhosts } from './pty'
-import { readFile, statFile, isDir, completeFiles, writeFile, listDir, savePastedImage, listCommandsWsl } from './files'
+import {
+  readFile,
+  statFile,
+  isDir,
+  completeFiles,
+  writeFile,
+  listDir,
+  savePastedImage,
+  listCommandsWsl,
+  resolveWinPath,
+  wslHomeUnc
+} from './files'
 import {
   initHooks,
   setForeground,
@@ -272,11 +293,15 @@ function registerIpc(): void {
   })
 
   // 远端（WSL/SSH）会话起进程期间，把连接准备进度（检查 → 下载远端包 → 推送 → 解压 →
-  // 启动）转给 renderer。进度按连接 key 上报，这里不区分：一次 start/startIdle 只会等一条
-  // 连接；起完（成功或失败）即退订，不会把别的窗口/会话的进度串进来。
+  // 启动）转给 renderer。进度按连接 key 上报：onRemoteProgress 是全局订阅，多条连接
+  // 同时冷启动（如旁聊 + 主会话分属 wsl / ssh）时会串台 → 只转发本次 start 所等的那条连接。
   const withRemoteProgress = <T>(opts: StartSessionOpts, fn: () => Promise<T>): Promise<T> => {
     if (opts.host !== 'wsl' && opts.host !== 'ssh') return fn()
-    const off = onRemoteProgress((_key, progress) => sendToWin('session:event', { type: 'remote-progress', progress }))
+    const key = remoteConnKey(opts)
+    const off = onRemoteProgress((k, progress) => {
+      if (k !== key) return
+      sendToWin('session:event', { type: 'remote-progress', progress })
+    })
     return fn().finally(off)
   }
 
@@ -400,7 +425,18 @@ function registerIpc(): void {
   // 重命名会话（写 sidecar，不动 jsonl）
   ipcMain.handle(
     'session:rename',
-    async (_e, workspaceDir: string, sessionId: string, title: string, host: string, wslUser?: string) => {
+    async (
+      _e,
+      workspaceDir: string,
+      sessionId: string,
+      title: string,
+      host: string,
+      wslUser?: string,
+      sshHost?: string
+    ) => {
+      // ssh 无 UNC 桥：sidecar 在远端，交 daemon 写（实现同源 pure/session-meta.ts）。
+      // 否则会落到 Windows 的 ~/.claude/projects —— 改了个不存在的文件，UI 上名字却"改了"。
+      if (host === 'ssh') return remoteRenameSession(sshHost, workspaceDir, sessionId, title)
       const dir = await sessionDir(workspaceDir, host, wslUser)
       await renameSession(dir, sessionId, title)
     }
@@ -413,17 +449,12 @@ function registerIpc(): void {
       _e,
       workspaceDir: string,
       sessionId: string,
-      meta: {
-        title?: string
-        extraArgs?: string[]
-        settingsPath?: string
-        fullPermissions?: boolean
-        mode?: 'tui' | 'visual'
-        side?: boolean
-      },
+      meta: SessionMetaPatch,
       host: string,
-      wslUser?: string
+      wslUser?: string,
+      sshHost?: string
     ) => {
+      if (host === 'ssh') return remoteSaveMeta(sshHost, workspaceDir, sessionId, meta)
       const dir = await sessionDir(workspaceDir, host, wslUser)
       await saveMeta(dir, sessionId, meta)
     }
@@ -432,7 +463,8 @@ function registerIpc(): void {
   // 删除会话（删 jsonl + sidecar）
   ipcMain.handle(
     'session:delete',
-    async (_e, workspaceDir: string, sessionId: string, host: string, wslUser?: string) => {
+    async (_e, workspaceDir: string, sessionId: string, host: string, wslUser?: string, sshHost?: string) => {
+      if (host === 'ssh') return remoteDeleteSession(sshHost, workspaceDir, sessionId)
       const dir = await sessionDir(workspaceDir, host, wslUser)
       await deleteSession(dir, sessionId)
     }
@@ -442,7 +474,8 @@ function registerIpc(): void {
   // （9P 写会成 root 属主 → claude 写不了 → /compact EACCES），所以把 host/wslUser 传下去。
   ipcMain.handle(
     'session:copy',
-    async (_e, workspaceDir: string, sessionId: string, host: string, wslUser?: string) => {
+    async (_e, workspaceDir: string, sessionId: string, host: string, wslUser?: string, sshHost?: string) => {
+      if (host === 'ssh') return remoteCopySession(sshHost, workspaceDir, sessionId)
       const dir = await sessionDir(workspaceDir, host, wslUser)
       return await copySession(dir, sessionId, host as HostKind, wslUser)
     }
@@ -508,14 +541,34 @@ function registerIpc(): void {
     return listCommands(cwd)
   })
 
-  // P3 技能浏览器：列项目级 + 用户级技能（含 SKILL.md 全文）
-  ipcMain.handle('skills:list', (_e, cwd: string) => listSkills(cwd))
+  // P3 三个浏览器（技能 / MCP / 子代理）。按 host 路由，与 commands:list 同理：
+  //   ssh  → 远端 daemon（无 UNC 桥；实现与本地同源 skills.ts / mcp.ts / agents.ts）
+  //   wsl  → Windows 侧经原生盘 / UNC 读：cwd 换成 Windows 可读路径，homeDir 换成 WSL home 的
+  //          UNC；~/.claude.json 的 projects 键仍是 linux cwd（projectKey）
+  //   其它 → 本地
+  const browserHome = async (host?: string, wslUser?: string) =>
+    host === 'wsl' ? ((await wslHomeUnc(wslUser)) ?? os.homedir()) : os.homedir()
+  ipcMain.handle('skills:list', async (_e, cwd: string, host?: string, sshHost?: string, wslUser?: string) => {
+    if (host === 'ssh') return remoteListSkills(sshHost, cwd)
+    if (host === 'wsl') return listSkills(await resolveWinPath(cwd, '.'), await browserHome(host, wslUser))
+    return listSkills(cwd)
+  })
 
   // P3 MCP 面板：列当前会话能用的 MCP server（三处合并，只读）
-  ipcMain.handle('mcp:list', (_e, cwd: string) => listMcpServers(cwd))
+  ipcMain.handle('mcp:list', async (_e, cwd: string, host?: string, sshHost?: string, wslUser?: string) => {
+    if (host === 'ssh') return remoteListMcp(sshHost, cwd)
+    if (host === 'wsl') {
+      return listMcpServers(await resolveWinPath(cwd, '.'), await browserHome(host, wslUser), cwd)
+    }
+    return listMcpServers(cwd)
+  })
 
   // P3 子代理浏览器：列项目级 + 用户级自定义子代理（含 .md 全文）
-  ipcMain.handle('agents:list', (_e, cwd: string) => listAgents(cwd))
+  ipcMain.handle('agents:list', async (_e, cwd: string, host?: string, sshHost?: string, wslUser?: string) => {
+    if (host === 'ssh') return remoteListAgents(sshHost, cwd)
+    if (host === 'wsl') return listAgents(await resolveWinPath(cwd, '.'), await browserHome(host, wslUser))
+    return listAgents(cwd)
+  })
 
   // P3 定时任务：列任务 + 运行历史
   ipcMain.handle('scheduler:list', () => ({ tasks: getTasks(), runs: getRuns() }))
