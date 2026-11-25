@@ -150,6 +150,9 @@ console.log(`  ${fileEntries.length} 个文件，共 ${(fileEntries.reduce((a, f
 step('生成站点树 dist/release/site')
 const SITE = path.join(DIST, 'site')
 const RELDIR = path.join(SITE, 'releases', VERSION, UPDATE_PLATFORM)
+// 站点根的 latest.zip 软链（服务器端建）：静态下载页永远链 <base>/latest.zip，
+// 每次发版刷新指向，不用改页面。
+const LATEST_ZIP = `cc2desk-${VERSION}-${UPDATE_PLATFORM}.zip`
 fs.rmSync(RELDIR, { recursive: true, force: true })
 fs.mkdirSync(path.join(RELDIR, 'files'), { recursive: true })
 const INCOMPRESSIBLE = /\.(exe|dll|node|pak|dat|bin|zip|png|jpg|jpeg|gif|webp|woff2?|ttf|otf|ico|jar)$/i
@@ -185,7 +188,7 @@ console.log(`  文件 ${fileEntries.length} 个（gzip ${gzCount} 个），原�
 
 if (!NO_ZIP) {
   step('打全量 zip')
-  const zipName = `cc2desk-${VERSION}-${UPDATE_PLATFORM}.zip`
+  const zipName = LATEST_ZIP
   const zipPath = path.join(RELDIR, zipName)
   fs.rmSync(zipPath, { force: true })
   sh(TAR, ['-a', '-c', '-f', zipPath, '-C', PKG, '.'])
@@ -265,6 +268,7 @@ if (UPLOAD) {
           `rm -rf ${tmpDir} ${verDir}.new && mkdir -p ${tmpDir} ${shq(remoteDir + '/channels')} ${shq(remoteDir + '/releases')} && ` +
             `tar -xzf ${shq(remoteTar)} -C ${tmpDir} && rm -f ${shq(remoteTar)} && ` +
             `mv ${tmpDir}/${shq(VERSION)} ${verDir}.new && rmdir ${tmpDir} && rm -rf ${verDir} && mv ${verDir}.new ${verDir} && ` +
+            `ln -sf ${shq('releases/' + VERSION + '/' + UPDATE_PLATFORM + '/' + LATEST_ZIP)} ${shq(remoteDir + '/latest.zip')} && ` +
             `du -sh ${verDir}`
         )
       ).trim()
