@@ -4092,13 +4092,39 @@ body {
   gap: 6px;
   margin: 0;
 }
+/* .modal input / .modal select 给所有控件设了 width:100% + padding，优先级比这里的类高，
+   复选框和下拉框必须用 .upd-panel 下的选择器压回去 */
+.upd-inline select {
+  width: auto;
+  min-width: 96px;
+  padding: 5px 8px;
+  font-family: var(--c2d-font-mono);
+  font-size: 12px;
+}
+.upd-checks {
+  display: flex;
+  flex-direction: column;
+  align-items: flex-start;
+  gap: 8px;
+  margin: 2px 0 0;
+}
 .upd-check {
   display: flex;
   align-items: center;
-  gap: 6px;
+  gap: 8px;
   margin: 0;
   font-size: 12px;
   color: var(--c2d-text);
+  cursor: pointer;
+  user-select: none;
+}
+.upd-panel .upd-check input[type='checkbox'] {
+  width: 15px;
+  height: 15px;
+  margin: 0;
+  padding: 0;
+  flex-shrink: 0;
+  accent-color: var(--c2d-accent);
   cursor: pointer;
 }
 .upd-status {

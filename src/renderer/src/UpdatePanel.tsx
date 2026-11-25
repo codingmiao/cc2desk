@@ -137,6 +137,8 @@ export function UpdatePanel({ state, onInstall }: { state: UpdateState | null; o
             <option value="dev">dev</option>
           </select>
         </label>
+      </div>
+      <div className="upd-checks">
         <label className="upd-check">
           <input
             type="checkbox"
