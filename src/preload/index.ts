@@ -97,9 +97,9 @@ contextBridge.exposeInMainWorld('cc2desk', {
   settingsFilesWrite: (name: string, content: string) =>
     ipcRenderer.invoke('settingsFiles:write', name, content),
   settingsFilesDelete: (name: string) => ipcRenderer.invoke('settingsFiles:delete', name),
-  // host/sshHost：ssh 会话走远端 daemon（wsl/windows 忽略，走本地 listCommands）
-  listCommands: (cwd: string, host?: string, sshHost?: string) =>
-    ipcRenderer.invoke('commands:list', cwd, host, sshHost),
+  // host/sshHost/wslUser：ssh 会话走远端 daemon；wsl 经 UNC 读（见 files.ts listCommandsWsl）
+  listCommands: (cwd: string, host?: string, sshHost?: string, wslUser?: string) =>
+    ipcRenderer.invoke('commands:list', cwd, host, sshHost, wslUser),
   // P3 技能浏览器：列项目级 + 用户级技能（含 SKILL.md 全文）
   listSkills: (cwd: string) => ipcRenderer.invoke('skills:list', cwd),
   // P3 MCP 面板：列当前会话能用的 MCP server（三处合并，只读）
@@ -142,8 +142,9 @@ contextBridge.exposeInMainWorld('cc2desk', {
   clipboardState: () => ipcRenderer.invoke('clipboard:state'),
   listDir: (cwd: string, subpath: string, host?: string, sshHost?: string) =>
     ipcRenderer.invoke('files:listDir', cwd, subpath, host, sshHost),
-  writeFile: (cwd: string, filePath: string, content: string) =>
-    ipcRenderer.invoke('files:write', cwd, filePath, content),
+  // host/sshHost：ssh 会话走远端 daemon 保存（wsl/windows 走本地/UNC）
+  writeFile: (cwd: string, filePath: string, content: string, host?: string, sshHost?: string) =>
+    ipcRenderer.invoke('files:write', cwd, filePath, content, host, sshHost),
   onEvent: (cb: (e: unknown) => void) => {
     const listener = (_e: unknown, ev: unknown) => cb(ev)
     ipcRenderer.on('session:event', listener)

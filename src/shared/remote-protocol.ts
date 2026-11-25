@@ -40,6 +40,7 @@ export type RemoteOp =
   | 'statFile'
   | 'completeFiles'
   | 'isDir'
+  | 'writeText'
   | 'shutdown'
 
 // ---- 帧 ----

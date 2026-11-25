@@ -34,7 +34,14 @@ import { InputPump, StreamAssembler } from '../main/pure/stream'
 import { TaskStateTracker } from '../main/pure/task-state'
 import { extractSettingsArg } from '../main/pure/settings-args'
 import { readHistory, readUserInputs, listCommands, listWorkspacesIn, projectsRoot } from '../main/pure/projects'
-import { readFilePure, statFilePure, isDirPure, listDirPure, completeFilesPure } from '../main/pure/files'
+import {
+  readFilePure,
+  statFilePure,
+  isDirPure,
+  listDirPure,
+  completeFilesPure,
+  writeFilePure
+} from '../main/pure/files'
 import { persistSuggestions } from '../main/permRules'
 import type {
   BgTask,
@@ -883,6 +890,10 @@ async function handleRequest(req: RemoteRequest): Promise<void> {
       return
     case 'isDir':
       respond(id, await isDirPure(String(args['cwd'] ?? ''), String(args['filePath'] ?? '')))
+      return
+    case 'writeText':
+      await writeFilePure(String(args['cwd'] ?? ''), String(args['filePath'] ?? ''), String(args['content'] ?? ''))
+      respond(id, null)
       return
     case 'shutdown':
       stopAllSessions()

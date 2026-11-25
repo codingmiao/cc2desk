@@ -190,6 +190,19 @@ class RemoteConn {
     }
   }
 
+  // 后台只读 RPC（文件树 / 查看器 2s 轮询 / @ 补全）用：活着 → 立即可用；正在准备 → 等这次准备
+  // （失败随它报错）；没活着也没在准备 → 报"远端未连接"。绝不在后台触发 start()：
+  // getConn 失败/断开后会把连接从表里删掉，后台调用若各自冷启动，SSH 掉线时 2s 轮询就会
+  // 不停地重连 + 重装远端包。连接只由显式的会话操作（start/startIdle/打开会话读历史）建立。
+  async join(): Promise<RemoteConn> {
+    if (this.alive) return this
+    if (this.starting) {
+      await this.starting
+      if (this.alive) return this
+    }
+    throw new Error('远端未连接')
+  }
+
   private async doStart(): Promise<void> {
     this.dead = false
     const report = (p: RemoteProgress) => {
@@ -619,18 +632,26 @@ export async function remoteSaveImage(
   base64: string
 ): Promise<{ path: string }> {
   const conn = await getConn(sshOpts(sshHost))
-  const p = `${cwd}/.cc2desk-paste/${fname}`
+  // cwd 可能带尾斜杠 → 去掉，免得拼出 //（同一个目录两种写法，claude 的路径引用不好看）
+  const p = `${cwd.replace(/\/+$/, '')}/.cc2desk-paste/${fname}`
   await conn.rpc('writeFile', { path: p, base64 })
   return { path: p }
 }
 
-// ---- SSH 文件树四件套 + isDir（走远端 daemon；WSL 仍走 UNC）----
+// ---- SSH 文件树四件套 + isDir + 保存（走远端 daemon；WSL 仍走 UNC）----
+// 都是后台/高频调用 → 用 fileConn（只搭现有连接或在途准备，不触发冷启动，见 RemoteConn.join）。
+async function fileConn(sshHost: string | undefined): Promise<RemoteConn> {
+  const c = conns.get(`ssh:${resolveHost(sshHost).name}`)
+  if (!c) throw new Error('远端未连接')
+  return c.join()
+}
+
 export async function remoteListDir(
   sshHost: string | undefined,
   cwd: string,
   subpath: string
 ): Promise<{ name: string; isDir: boolean }[]> {
-  const conn = await getConn(sshOpts(sshHost))
+  const conn = await fileConn(sshHost)
   return conn.rpc('listDir', { cwd, subpath })
 }
 
@@ -639,7 +660,7 @@ export async function remoteReadFile(
   cwd: string,
   filePath: string
 ): Promise<{ content: string | null; mtime: number; size: number; tooLarge: boolean; binary: boolean }> {
-  const conn = await getConn(sshOpts(sshHost))
+  const conn = await fileConn(sshHost)
   return conn.rpc('readFile', { cwd, filePath })
 }
 
@@ -648,18 +669,28 @@ export async function remoteStatFile(
   cwd: string,
   filePath: string
 ): Promise<{ mtime: number; size: number }> {
-  const conn = await getConn(sshOpts(sshHost))
+  const conn = await fileConn(sshHost)
   return conn.rpc('statFile', { cwd, filePath })
 }
 
 export async function remoteCompleteFiles(sshHost: string | undefined, cwd: string, query: string): Promise<string[]> {
-  const conn = await getConn(sshOpts(sshHost))
+  const conn = await fileConn(sshHost)
   return conn.rpc('completeFiles', { cwd, query })
 }
 
 export async function remoteIsDir(sshHost: string | undefined, cwd: string, filePath: string): Promise<boolean> {
-  const conn = await getConn(sshOpts(sshHost))
+  const conn = await fileConn(sshHost)
   return conn.rpc('isDir', { cwd, filePath })
+}
+
+export async function remoteWriteText(
+  sshHost: string | undefined,
+  cwd: string,
+  filePath: string,
+  content: string
+): Promise<void> {
+  const conn = await fileConn(sshHost)
+  await conn.rpc('writeText', { cwd, filePath, content })
 }
 
 // ---- 安装器（一次性，自动；bundleHash 未变则秒过）----

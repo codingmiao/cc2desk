@@ -3,7 +3,7 @@
 // WSL 路径从 Windows 侧读要走 UNC（//wsl.localhost/<distro>/...）。
 import { promises as fs } from 'fs'
 import path from 'path'
-import { wslDistro } from './wsl'
+import { wslDistro, wslProjectsRoot } from './wsl'
 
 // 粘贴图片：存到磁盘，返回 claude 用 Read 能"看到"的路径。
 // stream-json 的 user 消息只认纯文本，内嵌不了图片块，所以走"存文件 + 路径引用"。
@@ -38,6 +38,30 @@ export async function savePastedImage(
 }
 
 const MAX_READ = 1_000_000 // 1MB，超过不读内容（查看器提示过大）
+
+// WSL 会话的斜杠命令（/ 补全菜单用）：项目级 <cwd>/.claude/commands + 该 wslUser 的
+// ~/.claude/commands（同名项目级优先，对齐 pure/projects 的 listCommands）。
+// cwd 是 linux 裸路径时直接 fs.readdir 会被 Windows 当成"当前盘符相对路径"（\home\...）→
+// 项目命令永远列不出，用户级还列成了 Windows 用户的命令。这里经 resolveWinPath 读
+// （/mnt → 原生盘符，其余 → UNC）。
+export async function listCommandsWsl(cwd: string, wslUser?: string): Promise<string[]> {
+  const dirs = [await resolveWinPath(cwd, '.claude/commands')]
+  // 用户级：projects 根（//wsl.localhost/<distro>/<home>/.claude/projects）的同级 commands。
+  // 不用 path.join/replace 成反斜杠：UNC 开头的 // 会被折成单斜杠。
+  const projects = await wslProjectsRoot(wslUser)
+  if (projects) dirs.push(projects.replace(/[\\/]projects$/, '/commands'))
+  const names = new Set<string>()
+  for (const dir of dirs) {
+    let entries: string[]
+    try {
+      entries = await fs.readdir(dir)
+    } catch {
+      continue
+    }
+    for (const f of entries) if (f.toLowerCase().endsWith('.md')) names.add(f.slice(0, -3))
+  }
+  return [...names].sort()
+}
 
 // WSL 的 /mnt/<drive>/... 是 Windows 盘的 drvfs 挂载。Windows 侧经 UNC
 // （//wsl.localhost/<distro>/mnt/<drive>/...）scandir 会 EPERM（drvfs 不允许枚举），

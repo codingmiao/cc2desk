@@ -854,7 +854,8 @@ export function PermCard({
   }
   // AskUserQuestion 问题卡：不是"允许/拒绝"，而是让用户选选项或填"其它"。
   // 答案拼成 answers（question 文本 → 答案串，多选逗号分隔），经 updatedInput 回给 SDK，
-  // 主进程并进工具入参（{ ...input, answers }）→ CLI 据此执行、不再弹权限卡。
+  // 主进程并进工具入参（{ ...input, answers }）→ CLI 据此执行工具、不再弹权限卡。
+  // 空串答案在 CLI 那边等于"用户没回答"→ 每题都没作答前不许提交。
   if (pendingPerm.toolName === 'AskUserQuestion') {
     const questions = (pendingPerm.input as { questions?: AskQuestion[] } | undefined)?.questions
     if (!questions || questions.length === 0) {
@@ -873,6 +874,13 @@ export function PermCard({
         </div>
       )
     }
+    // 某题的答案串：选中的选项 label（按点选顺序）+ "其它"文本，逗号连接
+    const answerOf = (q: AskQuestion): string => {
+      const parts = [...(askSel[q.question] ?? [])]
+      const other = (askOther[q.question] ?? '').trim()
+      if (other) parts.push(other)
+      return parts.join(', ')
+    }
     const toggle = (q: string, label: string, multi: boolean) => {
       setAskSel((prev) => {
         const cur = prev[q] ?? []
@@ -883,14 +891,9 @@ export function PermCard({
       })
     }
     const submit = () => {
+      if (questions.some((q) => !answerOf(q))) return
       const answers: Record<string, string> = {}
-      for (const q of questions) {
-        const sel = askSel[q.question] ?? []
-        const other = (askOther[q.question] ?? '').trim()
-        const parts = [...sel]
-        if (other) parts.push(other)
-        answers[q.question] = parts.join(', ')
-      }
+      for (const q of questions) answers[q.question] = answerOf(q)
       // updatedInput 是"要用的完整入参"（替换语义）：原 input 全量带上 + 注入 answers。
       // 这样无论 CLI 按"整体替换"还是"补丁"理解都正确（补丁时原字段重放一遍无害）。
       onPermRespond?.(pendingPerm.toolUseID, 'allow', false, undefined, undefined, {
@@ -898,22 +901,33 @@ export function PermCard({
         answers
       })
     }
+    const answered = questions.filter((q) => answerOf(q)).length
+    const unanswered = questions.length - answered
+    // 选项都是短标签（无说明/预览）→ 横向排成一组胶囊，省高度
+    const isRow = (q: AskQuestion) =>
+      q.options.length <= 4 && q.options.every((o) => !o.description && !o.preview && o.label.length <= 10)
     return (
       <div className="perm-card ask-card">
         <div className="perm-head">
           <span className="perm-tool">❓ 需要你选择</span>
+          {questions.length > 1 && <span className="perm-title">{questions.length} 个问题</span>}
+          <span className={`ask-progress ${unanswered ? 'todo' : 'done'}`}>
+            {unanswered ? `已作答 ${answered}/${questions.length}` : '全部已作答'}
+          </span>
         </div>
-        {questions.map((q) => {
+        {questions.map((q, qi) => {
           const multi = !!q.multiSelect
           const sel = askSel[q.question] ?? []
           const other = askOther[q.question] ?? ''
           return (
-            <div className="ask-q" key={q.question}>
+            <div className={`ask-q ${answerOf(q) ? 'answered' : ''}`} key={q.question}>
               <div className="ask-q-head">
+                <span className="ask-q-num">{qi + 1}</span>
                 {q.header && <span className="ask-q-chip">{q.header}</span>}
                 <span className="ask-q-text">{q.question}</span>
+                {multi && <span className="ask-q-chip multi">可多选</span>}
               </div>
-              <div className="ask-opts">
+              <div className={`ask-opts ${isRow(q) ? 'row' : ''}`}>
                 {q.options.map((opt) => {
                   const on = sel.includes(opt.label)
                   return (
@@ -923,32 +937,49 @@ export function PermCard({
                       onClick={() => toggle(q.question, opt.label, multi)}
                       title={opt.description}
                     >
-                      <span className="ask-opt-label">{opt.label}</span>
-                      {opt.description && <span className="ask-opt-desc">{opt.description}</span>}
+                      <span className={`ask-opt-mark ${multi ? 'multi' : ''}`} aria-hidden />
+                      <span className="ask-opt-main">
+                        <span className="ask-opt-label">{opt.label}</span>
+                        {opt.description && <span className="ask-opt-desc">{opt.description}</span>}
+                        {/* 预览（代码/示例）：选中才展开，免得卡片一上来就很高 */}
+                        {on && opt.preview && <pre className="ask-opt-preview">{opt.preview}</pre>}
+                      </span>
                     </button>
                   )
                 })}
-                <div className="ask-other">
-                  <input
-                    className="ask-other-input"
-                    placeholder="其它（自由输入）…"
-                    value={other}
-                    onChange={(e) => setAskOther((prev) => ({ ...prev, [q.question]: e.target.value }))}
-                  />
-                </div>
+              </div>
+              <div className="ask-other">
+                <span className="ask-other-tag">其它</span>
+                <input
+                  className="ask-other-input"
+                  placeholder="以上都不合适？自己写一个…"
+                  value={other}
+                  onChange={(e) => setAskOther((prev) => ({ ...prev, [q.question]: e.target.value }))}
+                  onKeyDown={(e) => {
+                    // "其它"框里按 Enter = 提交（还有题没答时不提交，提示会说明）
+                    if (e.key === 'Enter' && !e.nativeEvent.isComposing) {
+                      e.preventDefault()
+                      submit()
+                    }
+                  }}
+                />
               </div>
             </div>
           )
         })}
-        <div className="perm-actions">
-          <button className="perm-btn allow" onClick={submit}>
-            提交选择
-          </button>
+        <div className="perm-actions ask-actions">
+          <span className={`ask-hint ${unanswered ? 'warn' : ''}`}>
+            {unanswered ? `还有 ${unanswered} 个问题未作答` : '按 Enter 或点右侧按钮提交'}
+          </span>
           <button
             className="perm-btn deny"
             onClick={() => onPermRespond?.(pendingPerm.toolUseID, 'deny', false, '用户跳过了这个问题')}
+            title="不回答，让 Claude 自行决定"
           >
             跳过
+          </button>
+          <button className="perm-btn allow" onClick={submit} disabled={unanswered > 0} title={unanswered ? '每题至少选一项或填写"其它"' : '提交答案'}>
+            提交选择
           </button>
         </div>
       </div>
@@ -1924,7 +1955,7 @@ export function ChatView({
     let cancelled = false
     const api = (window as any).cc2desk
     api
-      .listCommands(cwd, host, sshHost)
+      .listCommands(cwd, host, sshHost, wslUser)
       .then((names: string[]) => {
         if (!cancelled) setProjCmds(names)
       })
@@ -1932,7 +1963,7 @@ export function ChatView({
     return () => {
       cancelled = true
     }
-  }, [cwd, host, sshHost])
+  }, [cwd, host, sshHost, wslUser])
 
   // 载入本工作区历史输入（cwd 变时）：跨会话聚合的用户输入，最近在前。
   // 本次新发的消息在 onSend 里 push 到 history 头部，↑ 能翻到刚发过的。

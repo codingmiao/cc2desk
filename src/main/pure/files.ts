@@ -55,6 +55,11 @@ export interface DirEntry {
   isDir: boolean
 }
 
+// 写文本文件（查看器保存用）。
+export async function writeFilePure(cwd: string, filePath: string, content: string): Promise<void> {
+  await fs.writeFile(resolvePath(cwd, filePath), content, 'utf8')
+}
+
 // 列某目录直接子项（文件树用）。subpath 相对 cwd（'' = cwd 本身）。
 // 跳过 node_modules/.git 等重目录，目录在前、按名排序。
 export async function listDirPure(cwd: string, subpath: string): Promise<DirEntry[]> {

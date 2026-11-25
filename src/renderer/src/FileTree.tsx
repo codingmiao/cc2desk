@@ -1,7 +1,7 @@
 // 右侧文件树：懒加载。展开某目录时调 api.listDir(cwd, rel) 拉直接子项。
 // 节点用相对 cwd 的 rel 路径标识（'' = 根）。点文件 → onOpenFile(rel)。
 // 子项用扁平 map（rel → 已加载的直接子项）存，避免不可变树更新的脆弱性。
-import { useCallback, useEffect, useState } from 'react'
+import { useCallback, useEffect, useRef, useState } from 'react'
 
 const api = (window as any).cc2desk
 
@@ -38,17 +38,38 @@ export function FileTree({ cwd, onOpenFile, reveal, host, sshHost }: Props): JSX
   const [expanded, setExpanded] = useState<Set<string>>(new Set())
   const [collapsed, setCollapsed] = useState(false)
 
-  // 拉某目录的直接子项（rel 相对 cwd）
+  // 拉某目录的直接子项（rel 相对 cwd）。
+  // ssh：主进程只搭现有连接、不在后台触发首装（见 remote.ts fileConn）→ 选中会话到 daemon
+  // 就绪之间有窗口，这时报"远端未连接"。隔 1.5s 重试（冷 SSH 首装要一分多钟），最多 5 分钟。
+  // 重试期间 cwd/host 变了（loadDir 重建）→ 丢弃，别把旧工作区的子项写进新树。
+  const loadGen = useRef(0)
   const loadDir = useCallback(
     async (rel: string) => {
-      const entries = await api.listDir(cwd, rel, host, sshHost)
-      setChildren((prev) => ({ ...prev, [rel]: entries }))
+      const gen = loadGen.current
+      for (let i = 0; ; i++) {
+        let entries: Entry[]
+        try {
+          entries = await api.listDir(cwd, rel, host, sshHost)
+        } catch (e) {
+          const notReady = host === 'ssh' && /未连接/.test(String((e as Error)?.message ?? e))
+          if (notReady && i < 200) {
+            await new Promise((r) => setTimeout(r, 1500))
+            if (loadGen.current !== gen) return
+            continue
+          }
+          entries = []
+        }
+        if (loadGen.current !== gen) return
+        setChildren((prev) => ({ ...prev, [rel]: entries }))
+        return
+      }
     },
     [cwd, host, sshHost]
   )
 
   // 初始加载根（cwd 变时重置）
   useEffect(() => {
+    loadGen.current++
     setChildren({})
     setExpanded(new Set())
     loadDir('')

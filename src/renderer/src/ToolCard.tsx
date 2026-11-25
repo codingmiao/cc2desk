@@ -31,7 +31,8 @@ const VARIANT_ICON: Record<string, string> = {
   WebFetch: '🌐',
   WebSearch: '🌐',
   Task: '🧩',
-  Agent: '🧩'
+  Agent: '🧩',
+  AskUserQuestion: '❓'
 }
 const iconOf = (name: string): string => VARIANT_ICON[name] ?? '✨'
 
@@ -61,12 +62,45 @@ function summaryOf(t: ToolInfo): string {
       return inp?.url ?? ''
     case 'WebSearch':
       return inp?.query ?? ''
+    case 'AskUserQuestion': {
+      // 折叠行：问题 → 答案（答完后一眼看到选了什么）；没答完只显示第一问
+      const pairs = askAnswers(t)
+      const qs = askQuestions(t)
+      const first = qs[0]?.question ?? ''
+      // 没答（跳过 / 未作答 / 被拒）→ 显示原因
+      const a = pairs[first] ?? askNoAnswer(t)
+      if (a == null) return first
+      return qs.length > 1 ? `${first} → ${a} 等 ${qs.length} 项` : `${first} → ${a}`
+    }
     default: {
       if (typeof inp === 'string') return inp
       const s = JSON.stringify(inp ?? {})
       return s.length > 80 ? s.slice(0, 80) + '…' : s
     }
   }
+}
+
+// AskUserQuestion：入参里的问题列表
+function askQuestions(t: ToolInfo): { question: string; header?: string }[] {
+  const qs = (t.input as any)?.questions
+  return Array.isArray(qs) ? qs : []
+}
+// AskUserQuestion：从 tool_result 文本解析 "问题文本"="答案" 对。
+// CLI 实际回的是：Your questions have been answered: "Q1"="A1", "Q2"="A2". You can now ...
+const ANSWER_RE = /"([^"]*)"="([^"]*)"/g
+function askAnswers(t: ToolInfo): Record<string, string> {
+  const out: Record<string, string> = {}
+  for (const m of resultText(t.result).matchAll(ANSWER_RE)) out[m[1]] = m[2]
+  return out
+}
+// AskUserQuestion：没拿到答案时的原因（跳过 / 未作答 / 被拒）
+function askNoAnswer(t: ToolInfo): string | null {
+  if (t.state === 'running') return null
+  const r = resultText(t.result)
+  if (/跳过/.test(r)) return '已跳过'
+  if (/did not answer/i.test(r)) return '未作答'
+  if (!r.trim()) return null
+  return r.trim().length > 120 ? r.trim().slice(0, 120) + '…' : r.trim()
 }
 
 // 摘要里可点击的文件路径（Read/Write/Edit 的 file_path）
@@ -133,6 +167,43 @@ function ToolBody({ t, onOpenFile }: { t: ToolInfo; onOpenFile?: (p: string, l?:
             <pre className="tc-term">{result}</pre>
           </div>
         )}
+      </div>
+    )
+  }
+
+  // AskUserQuestion：问题 → 答案 一行一条（展开体）
+  if (t.name === 'AskUserQuestion') {
+    const pairs = askAnswers(t)
+    const qs = askQuestions(t)
+    const noAns = askNoAnswer(t)
+    if (qs.length === 0) {
+      return (
+        <div className="tc-body">
+          {result && <pre className="tc-term">{result}</pre>}
+        </div>
+      )
+    }
+    return (
+      <div className="tc-body">
+        <div className="tc-section">
+          <div className="tc-label">回答</div>
+          <div className="ask-result">
+            {qs.map((q, i) => {
+              const a = pairs[q.question]
+              return (
+                <div className="ask-result-row" key={i}>
+                  <div className="ask-result-q">
+                    {q.header && <span className="ask-q-chip">{q.header}</span>}
+                    <span>{q.question}</span>
+                  </div>
+                  <div className={`ask-result-a ${a == null ? 'skipped' : ''}`}>
+                    {a != null ? a : (noAns ?? '（等待回答）')}
+                  </div>
+                </div>
+              )
+            })}
+          </div>
+        </div>
       </div>
     )
   }

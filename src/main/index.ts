@@ -51,10 +51,11 @@ import {
   remoteReadFile,
   remoteStatFile,
   remoteCompleteFiles,
-  remoteIsDir
+  remoteIsDir,
+  remoteWriteText
 } from './remote'
 import { startPty, writePty, resizePty, stopPty, stopPtyBySession, stopAllPty, isPtyLive, livePtyIds, ptySessionId, adoptPty, sweepOrphanConhosts, sweepDeadParentConhosts } from './pty'
-import { readFile, statFile, isDir, completeFiles, writeFile, listDir, savePastedImage } from './files'
+import { readFile, statFile, isDir, completeFiles, writeFile, listDir, savePastedImage, listCommandsWsl } from './files'
 import {
   initHooks,
   setForeground,
@@ -498,10 +499,14 @@ function registerIpc(): void {
   ipcMain.handle('update:download', () => download(true))
   ipcMain.handle('update:install', () => install())
 
-  // 列项目自定义斜杠命令（/ 补全菜单用）。ssh 无 UNC 桥 → 走远端 daemon。
-  ipcMain.handle('commands:list', (_e, cwd: string, host?: string, sshHost?: string) =>
-    host === 'ssh' ? remoteListCommands(sshHost, cwd) : listCommands(cwd)
-  )
+  // 列项目自定义斜杠命令（/ 补全菜单用）。ssh 无 UNC 桥 → 远端 daemon；wsl 的 cwd 是
+  // linux 路径，直接 listCommands 会在 Windows 侧读 \home\... → 全部落空（项目命令永远
+  // 列不出来，只剩 Windows 用户的命令）→ 经 UNC/原生盘读。
+  ipcMain.handle('commands:list', (_e, cwd: string, host?: string, sshHost?: string, wslUser?: string) => {
+    if (host === 'ssh') return remoteListCommands(sshHost, cwd)
+    if (host === 'wsl') return listCommandsWsl(cwd, wslUser)
+    return listCommands(cwd)
+  })
 
   // P3 技能浏览器：列项目级 + 用户级技能（含 SKILL.md 全文）
   ipcMain.handle('skills:list', (_e, cwd: string) => listSkills(cwd))
@@ -567,8 +572,13 @@ function registerIpc(): void {
     host === 'ssh' ? remoteListDir(sshHost, cwd, subpath) : listDir(cwd, subpath)
   )
 
-  // 文件编辑器：写文件（Monaco 保存）
-  ipcMain.handle('files:write', (_e, cwd: string, filePath: string, content: string) => writeFile(cwd, filePath, content))
+  // 文件编辑器：写文件（Monaco 保存）。ssh 无 UNC 桥 → 远端 daemon（否则 linux 路径会被
+  // 当本地路径写：报错，或更糟——写进 WSL 的同名路径）。
+  ipcMain.handle(
+    'files:write',
+    (_e, cwd: string, filePath: string, content: string, host?: string, sshHost?: string) =>
+      host === 'ssh' ? remoteWriteText(sshHost, cwd, filePath, content) : writeFile(cwd, filePath, content)
+  )
   // 粘贴图片：存到磁盘，返回 claude 能 Read 到的路径（stream-json 内嵌不了图片块）。
   // ssh 无 UNC 桥 → 走远端 daemon（fname/ext 逻辑同 savePastedImage）。
   ipcMain.handle(

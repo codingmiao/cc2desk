@@ -107,7 +107,7 @@ export function FileViewer({ cwd, filePath, line, fullscreen, onToggleFullscreen
     if (!ed || !model) return
     setSaving(true)
     try {
-      await api.writeFile(cwd, filePath, model.getValue())
+      await api.writeFile(cwd, filePath, model.getValue(), host, sshHost)
       dirtySet.delete(filePath)
       setDirty(false)
       setStale(false)
