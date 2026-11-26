@@ -1,5 +1,6 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import type { HostKind, SessionMeta, TaskState, Workspace } from '../../shared/types'
+import { confirm } from './confirm'
 
 // 右键菜单要传给 App 的会话上下文
 export interface SessionSel {
@@ -475,9 +476,9 @@ export function Sidebar({
           </button>
           <button
             className="batch-btn danger"
-            onClick={() => {
+            onClick={async () => {
               const n = multiSel.size
-              if (window.confirm(`删除选中的 ${n} 个会话？\n\n这会删掉它们的记录（jsonl），不可恢复。`)) {
+              if (await confirm(`删除选中的 ${n} 个会话？\n\n这会删掉它们的记录（jsonl），不可恢复。`)) {
                 onBatchDelete([...multiSel.values()])
                 clearMultiSel()
               }
@@ -583,8 +584,8 @@ export function Sidebar({
                     </div>
                     <div
                       className="ctx-item danger"
-                      onClick={() => {
-                        if (window.confirm(`删除选中的 ${n} 个会话？\n\n这会删掉它们的记录（jsonl），不可恢复。`)) {
+                      onClick={async () => {
+                        if (await confirm(`删除选中的 ${n} 个会话？\n\n这会删掉它们的记录（jsonl），不可恢复。`)) {
                           onBatchDelete(sels)
                           clearMultiSel()
                         }

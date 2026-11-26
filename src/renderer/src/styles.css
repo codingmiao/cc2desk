@@ -3460,6 +3460,18 @@ body {
 }
 
 /* 新建会话弹窗 */
+.confirm-backdrop {
+  z-index: 100;
+}
+.confirm-modal {
+  width: 380px;
+}
+.confirm-msg {
+  font-size: 13px;
+  line-height: 1.6;
+  color: var(--c2d-text);
+  user-select: text;
+}
 .modal-backdrop {
   position: fixed;
   inset: 0;

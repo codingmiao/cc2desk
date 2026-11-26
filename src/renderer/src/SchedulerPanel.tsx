@@ -3,6 +3,7 @@
 // 运行在 main 进程（scheduler.ts），这里轮询 schedulerList 刷新任务 + 运行历史。
 import { useEffect, useState } from 'react'
 import type { ScheduledTask, ScheduledRun } from '../../shared/types'
+import { confirm } from './confirm'
 
 const api = (window as any).cc2desk
 
@@ -100,8 +101,8 @@ export function SchedulerPanel({ onClose }: { onClose: () => void }): JSX.Elemen
   const cancel = (t: ScheduledTask) => {
     void api.schedulerCancel(t.id)
   }
-  const remove = (t: ScheduledTask) => {
-    if (window.confirm(`删除定时任务「${t.name}」？`)) void api.schedulerRemove(t.id)
+  const remove = async (t: ScheduledTask) => {
+    if (await confirm(`删除定时任务「${t.name}」？`)) void api.schedulerRemove(t.id)
   }
 
   return (

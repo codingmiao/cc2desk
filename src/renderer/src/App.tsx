@@ -27,6 +27,7 @@ import { SettingsFilesPanel, SettingsFilePicker } from './SettingsFiles'
 import { UpdatePanel, type UpdateState } from './UpdatePanel'
 import { SchedulerPanel } from './SchedulerPanel'
 import { mergeMessages } from './merge'
+import { confirm } from './confirm'
 
 // preload 暴露的 API（见 preload/index.ts）
 const api = (window as any).cc2desk
@@ -305,7 +306,7 @@ export default function App(): JSX.Element {
     // 有回合在跑才确认（F6）：状态机 running/needs-confirm 且会话仍 live。
     const st = sessionState[sel.sessionId]
     const running = (st === 'running' || st === 'needs-confirm') && (await isSessionLive(sel))
-    if (running && !window.confirm('切换到终端会中断并重启该会话的进程，继续？')) return
+    if (running && !(await confirm('切换到终端会中断并重启该会话的进程，继续？'))) return
     api.kill(sel.sessionId) // 切到终端前真杀内置进程（同一会话 内置/终端 互斥）
     const pid = ptyIdOf(sel)
     setOpenTerminal((prev) => ({ ...prev, [pid]: sel }))
@@ -334,7 +335,7 @@ export default function App(): JSX.Element {
     // WSL/SSH 已解禁：内置走远端 daemon（remote.ts，DESIGN-REMOTE batch C/D）。
     const st = sessionState[sel.sessionId]
     const running = (st === 'running' || st === 'needs-confirm') && (await isSessionLive(sel))
-    if (running && !window.confirm('切换到内置会中断并重启该会话的进程，继续？')) return
+    if (running && !(await confirm('切换到内置会中断并重启该会话的进程，继续？'))) return
     const pid = ptyIdOf(sel)
     // 标记"因切模式而停"：ptyStop 会异步触发 pty:exit → onExit，见到就跳过卸载（保留 scrollback）。
     ptyStoppedRef.current.add(pid)
@@ -539,12 +540,12 @@ export default function App(): JSX.Element {
   )
 
   // 关闭全部：批量停掉所有 live 会话（可视化进程 + TUI pty），清空 openTerminal 与选中
-  const closeAllSessions = useCallback(() => {
+  const closeAllSessions = useCallback(async () => {
     const live = workspacesRef.current.flatMap((ws) =>
       ws.sessions.filter((s) => s.live).map((s) => s.sessionId)
     )
     if (live.length === 0) return
-    if (!window.confirm(`关闭全部 ${live.length} 个打开的会话？`)) return
+    if (!(await confirm(`关闭全部 ${live.length} 个打开的会话？`))) return
     for (const id of live) {
       api.kill(id)
       api.ptyStopBySession(id)
@@ -1178,7 +1179,7 @@ export default function App(): JSX.Element {
 
   // 右键菜单动作：开启/关闭、复制、重命名、删除
   const onSessionAction = useCallback(
-    (action: SessionAction, sel: SessionSel) => {
+    async (action: SessionAction, sel: SessionSel) => {
       if (action === 'toggle') {
         if (sel.live) {
           // 关闭：真杀可视化进程 + 停 TUI pty（按 sessionId 停，兼容新建会话的 tui-new-<tok>），
@@ -1253,7 +1254,7 @@ export default function App(): JSX.Element {
         return
       }
       if (action === 'delete') {
-        if (!window.confirm(`删除会话「${sel.title}」？\n\n这会删掉它的记录（jsonl），不可恢复。`)) return
+        if (!(await confirm(`删除会话「${sel.title}」？\n\n这会删掉它的记录（jsonl），不可恢复。`))) return
         if (sel.live) {
           api.kill(sel.sessionId)
           api.ptyStopBySession(sel.sessionId)
@@ -1929,7 +1930,7 @@ export default function App(): JSX.Element {
                   const live = sel.live || (await isSessionLive(sel))
                   if (changed && live) {
                     if (
-                      window.confirm(
+                      await confirm(
                         'settings 文件 / 额外参数 / 完全权限 / 预算已修改，但该会话正在运行。\n\n新配置需重启会话进程才生效（会中断当前回合）。\n\n现在重启吗？'
                       )
                     ) {

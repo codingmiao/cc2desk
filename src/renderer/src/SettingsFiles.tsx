@@ -2,6 +2,7 @@
 // 文件本体在 <数据目录>/settings-files/*.json（main 侧 settingsFiles.ts 管），
 // 会话里选用时填入的是完整路径——和手填路径完全同一条链路（resolveSettingsPath 合并钩子）。
 import { useEffect, useState } from 'react'
+import { confirm } from './confirm'
 
 const api = (window as any).cc2desk
 
@@ -302,8 +303,8 @@ export function SettingsFilesPanel(): JSX.Element {
               <button className="btn small" onClick={() => openEdit(f)}>编辑</button>
               <button
                 className="btn small"
-                onClick={() => {
-                  if (window.confirm(`删除配置文件 ${f.name}？`)) {
+                onClick={async () => {
+                  if (await confirm(`删除配置文件 ${f.name}？`)) {
                     void api.settingsFilesDelete(f.name).then(refresh)
                   }
                 }}
