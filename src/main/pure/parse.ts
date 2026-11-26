@@ -56,6 +56,50 @@ export function isInterruptMarker(c: unknown): boolean {
   return typeof c === 'string' && /^\[Request interrupted by user/.test(c)
 }
 
+// 压缩/续接后 CLI 自己写进 jsonl 的 user 条目（"This session is being continued from a previous…"）：
+// role 是 user，但不是人打的。渲染成"上下文续接摘要"折叠块（不是"你"气泡），也不进 ↑ 历史、不当标题。
+export function isCompactSummary(ev: any): boolean {
+  return !!ev && ev.isCompactSummary === true
+}
+
+// 程序写进 user 角色里的文本前缀：系统提醒、后台任务通知、队友消息、本地命令回显。
+// 实测本地 180 个会话文件：isMeta 的占大头（系统提醒 / 本地命令输出），非 meta 的有
+// <command-name> 包装、<task-notification>（带 origin.kind = task-notification）、[Request interrupted…]。
+const INJECTED_USER_TEXT = /^\s*<(system-reminder|task-notification|teammate-message|local-command-)/
+
+// 从一条 user 事件取"用户亲手敲的输入"，用于 ↑ 历史。不是人敲的 → undefined：
+//   - isMeta / isCompactSummary / origin.kind ≠ human
+//   - 文本以程序注入的标记开头（多块时取第一块人写的，其余通常是附带的 <system-reminder>）
+//   - 中断标记
+//   - 内置斜杠命令被展开成 <command-name>…</command-name> 包装 → 还原成他敲的那一行（"/model opus"）
+export function typedUserInput(ev: any): string | undefined {
+  if (!ev || ev.type !== 'user') return undefined
+  if (ev.isMeta || isCompactSummary(ev)) return undefined
+  if (ev.origin && ev.origin.kind !== 'human') return undefined
+  const c = ev.message?.content
+  let text: string | undefined
+  if (typeof c === 'string') {
+    text = c
+  } else if (Array.isArray(c)) {
+    for (const b of c) {
+      if (b?.type !== 'text' || typeof b.text !== 'string') continue
+      if (INJECTED_USER_TEXT.test(b.text) || isInterruptMarker(b.text)) continue
+      text = b.text
+      break
+    }
+  }
+  if (text === undefined || isInterruptMarker(text)) return undefined
+  const cmd = text.match(/^\s*<command-name>([\s\S]*?)<\/command-name>/)
+  if (cmd) {
+    const args = text.match(/<command-args>([\s\S]*?)<\/command-args>/)
+    const name = cmd[1].trim()
+    const rest = args ? args[1].trim() : ''
+    return rest ? `${name} ${rest}` : name || undefined
+  }
+  if (INJECTED_USER_TEXT.test(text)) return undefined
+  return text.trim() || undefined
+}
+
 // 把一条 jsonl 事件归一化成 0..n 条 ChatMessage（实时事件也复用这个）
 export function parseEvent(ev: any): ChatMessage[] {
   if (!ev || typeof ev !== 'object') return []
@@ -66,8 +110,10 @@ export function parseEvent(ev: any): ChatMessage[] {
       const c = ev.message?.content
       // 本地命令包装（/model priming 等）：不渲染成"你"气泡
       if (isLocalCommandWrapper(c)) return []
+      const compact = isCompactSummary(ev) ? true : undefined
+      const notice = (t: unknown) => (typeof t === 'string' && /^\s*<task-notification>/.test(t) ? true : undefined)
       if (typeof c === 'string') {
-        return [{ id: uid, kind: 'user', text: c, timestamp: ts, interrupted: isInterruptMarker(c) ? true : undefined }]
+        return [{ id: uid, kind: 'user', text: c, timestamp: ts, interrupted: isInterruptMarker(c) ? true : undefined, compactSummary: compact, taskNotice: notice(c) }]
       }
       if (Array.isArray(c)) {
         const out: ChatMessage[] = []
@@ -102,7 +148,9 @@ export function parseEvent(ev: any): ChatMessage[] {
               kind: 'user',
               text: String(b.text),
               timestamp: ts,
-              interrupted: isInterruptMarker(b.text) ? true : undefined
+              interrupted: isInterruptMarker(b.text) ? true : undefined,
+              compactSummary: compact,
+              taskNotice: notice(b.text)
             })
           }
         }

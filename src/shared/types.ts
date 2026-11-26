@@ -186,6 +186,11 @@ export interface ChatMessage {
   // "已停止"：result = 用户点"停止"中止的那一轮（live 才标）；user = CLI 落的
   // "[Request interrupted by user]" 标记消息（历史里也有）。都不画成常规样式。
   interrupted?: boolean
+  // user = 压缩/续接后 CLI 自己写入的摘要（"This session is being continued…"）：不是用户输入，
+  // 不画成"你"气泡，画成"上下文续接摘要"折叠块。
+  compactSummary?: boolean
+  // user = 后台任务完成通知（<task-notification>，CLI 写入）：同样不是用户输入，画成折叠块。
+  taskNotice?: boolean
 }
 
 // 每轮性能指标（相邻两条 result 的 usage 是累计值，做差得本轮）

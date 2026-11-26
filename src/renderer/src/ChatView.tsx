@@ -1579,6 +1579,24 @@ export const Message = memo(function Message({
     if (stopDup) return null
     return <div className="result-line">■ 已停止</div>
   }
+  // 压缩/续接后 CLI 写入的摘要（role 是 user 但不是用户打的）：不画成"你"气泡，
+  // 画成默认收起的"上下文续接摘要"块。
+  if (m.kind === 'user' && m.compactSummary) {
+    return (
+      <details className="think-block compact-summary">
+        <summary>📎 上下文续接摘要（压缩后由程序写入，非用户输入）</summary>
+        <div className="think-text">{m.text ?? ''}</div>
+      </details>
+    )
+  }
+  if (m.kind === 'user' && m.taskNotice) {
+    return (
+      <details className="think-block compact-summary">
+        <summary>🔔 后台任务通知（程序写入，非用户输入）</summary>
+        <div className="think-text">{m.text ?? ''}</div>
+      </details>
+    )
+  }
   const isUser = m.kind === 'user'
   return (
     <div
@@ -2108,6 +2126,37 @@ export function ChatView({
     requestAnimationFrame(() => taRef.current?.focus())
   }
 
+  // ↑ = 往更早翻一条，↓ = 往更新翻一条；翻回最末尾之后（idx -1）还原进历史前的草稿。
+  // 光标已在首行/尾行、默认行为动不了时由 onKey 调用（current = 当时的输入框文本）。
+  const stepHistory = (up: boolean, current: string) => {
+    let idx = histIdxRef.current
+    if (up) {
+      if (idx === -1) {
+        if (history.length === 0) return
+        draftRef.current = current
+        idx = 0
+      } else if (idx < history.length - 1) {
+        idx++
+      } else {
+        return // 已是最早一条
+      }
+    } else {
+      if (idx === -1) return
+      idx--
+    }
+    histIdxRef.current = idx
+    const text = idx === -1 ? draftRef.current : history[idx]
+    setInput(text)
+    requestAnimationFrame(() => {
+      const t = taRef.current
+      if (t) {
+        t.focus()
+        const n = text.length
+        t.setSelectionRange(n, n)
+      }
+    })
+  }
+
   const onKey = (e: React.KeyboardEvent) => {
     if (fileMenuOpen) {
       if (e.key === 'ArrowDown') {
@@ -2170,55 +2219,53 @@ export function ChatView({
       })
       return
     }
-    // ↑↓ 历史输入（对齐 TUI）：菜单开着时上面已处理；这里处理无菜单时。
-    // 多行：首行↑进历史 / 尾行↓进历史；中间行不拦，让光标在文本里上下移。
+    // ↑↓（对齐 TUI 终端）：光标能在文本里上下移就先移（多行按行，自动折行的长行按可视行）；
+    // 已经在首行按 ↑ / 尾行按 ↓ → 翻上一条/下一条历史输入。
+    // 当前文本就是一条没改动过的历史输入时，↑↓ 直接翻历史（终端行为：多行历史不必先把光标挪到首行）。
+    // "能不能移"自己同步判定（Selection.modify 按可视行移一次，看位置变没变），不用 textarea 默认行为：
+    // Chromium 在首行按 ↑ 会先把光标跳到行首（单行也是），按"位置变了"判断会误判 → 同一逻辑行内
+    // 落到行首/行尾的算"已在首行/尾行"。（已知边界：折行长行里光标恰好停在软换行处时会被当成行首/行尾，直接翻历史）
     if (e.key === 'ArrowUp' || e.key === 'ArrowDown') {
+      if (e.ctrlKey || e.altKey || e.metaKey || e.shiftKey || e.nativeEvent.isComposing) return
       const ta = taRef.current
       if (!ta) return
-      const s = ta.selectionStart ?? input.length
-      const en = ta.selectionEnd ?? input.length
-      const before = input.slice(0, s)
-      const lineStart = before.lastIndexOf('\n') + 1
-      const lineEnd = input.indexOf('\n', s)
-      const atLineStart = s === lineStart
-      const atLineEnd = en === (lineEnd === -1 ? input.length : lineEnd)
       const up = e.key === 'ArrowUp'
-      const apply = (text: string) => {
-        setInput(text)
-        requestAnimationFrame(() => {
-          const t = taRef.current
-          if (t) {
-            t.focus()
-            const n = text.length
-            t.setSelectionRange(n, n)
-          }
-        })
-      }
-      if (up && atLineStart) {
+      const idx = histIdxRef.current
+      if (idx !== -1 && ta.value !== history[idx]) histIdxRef.current = -1 // 翻出来又改过 → 当成新草稿
+      if (histIdxRef.current !== -1) {
         e.preventDefault()
-        if (history.length === 0) return
-        if (histIdxRef.current === -1) {
-          draftRef.current = input
-          histIdxRef.current = 0
-        } else if (histIdxRef.current < history.length - 1) {
-          histIdxRef.current++
-        }
-        apply(history[histIdxRef.current])
+        stepHistory(up, ta.value)
         return
       }
-      if (!up && atLineEnd) {
-        e.preventDefault()
-        if (histIdxRef.current === -1) return
-        if (histIdxRef.current > 0) {
-          histIdxRef.current--
-          apply(history[histIdxRef.current])
-        } else {
-          histIdxRef.current = -1
-          apply(draftRef.current)
+      e.preventDefault()
+      const s = ta.selectionStart
+      const en = ta.selectionEnd
+      const sel = window.getSelection()
+      if (sel && typeof sel.modify === 'function') {
+        // 逻辑行号 + 行首/行尾位置：用来识别"还在同一行、只是被踢到行首/行尾"的假移动
+        const lines = ta.value.split('\n')
+        const starts: number[] = []
+        let acc = 0
+        for (const l of lines) {
+          starts.push(acc)
+          acc += l.length + 1
         }
-        return
+        const lineAt = (pos: number) => {
+          let i = 0
+          while (i + 1 < starts.length && starts[i + 1] <= pos) i++
+          return i
+        }
+        const l0 = lineAt(s)
+        sel.modify('move', up ? 'backward' : 'forward', 'line')
+        const ns = ta.selectionStart
+        if (ns !== s || ta.selectionEnd !== en) {
+          // 同一逻辑行且落在行首（↑）/ 行尾（↓）= 首行/尾行的假移动，不是真的在文本里上下移
+          const toEdge = lineAt(ns) === l0 && ns === (up ? starts[l0] : starts[l0] + lines[l0].length)
+          if (!toEdge) return // 光标动了：在文本里移动
+          ta.setSelectionRange(s, en)
+        }
       }
-      // 中间行：不拦，光标上下移（默认行为）
+      stepHistory(up, ta.value)
       return
     }
     if (e.key === 'Enter' && !e.shiftKey) {

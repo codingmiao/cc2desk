@@ -8,7 +8,7 @@ import os from 'os'
 import path from 'path'
 import { HISTORY_RENDER_CAP } from '../../shared/types'
 import type { ChatMessage, HostKind, SessionMeta, Workspace } from '../../shared/types'
-import { parseEvent, computeTurnMetrics, isLocalCommandWrapper } from './parse'
+import { parseEvent, computeTurnMetrics, isLocalCommandWrapper, isCompactSummary, typedUserInput } from './parse'
 
 // projects 根：~/.claude/projects（daemon 在远端就是远端 home；主进程在 Windows 是
 // Windows home）。支持 CC2DESK_HOME 覆盖（纯 node 测试时绕开 electron）。
@@ -51,7 +51,8 @@ export async function readHead(file: string): Promise<{ title: string; cwd?: str
         continue
       }
       if (!cwd && typeof ev.cwd === 'string' && ev.cwd) cwd = ev.cwd
-      if (title === '(无标题)' && ev.type === 'user' && ev.message?.role === 'user' && !ev.isMeta) {
+      // 压缩续接后的新 jsonl 第一条 user 就是摘要（"This session is being continued…"）→ 跳过，不当标题
+      if (title === '(无标题)' && ev.type === 'user' && ev.message?.role === 'user' && !ev.isMeta && !isCompactSummary(ev)) {
         const t = titleText(ev.message.content)
         if (t) title = t
       }
@@ -296,8 +297,8 @@ export async function readHistory(
 }
 
 // ↑ 输入历史：本工作区所有会话的用户输入（跨会话聚合，最近在前）。
-// 换个会话也能翻到之前问过的。按 jsonl mtime 只读最近 maxFiles 个；每文件复用
-// parseEvent 抽 kind:'user' 文本（本地命令包装已被过滤），总量截到 maxInputs，去重。
+// 换个会话也能翻到之前问过的。按 jsonl mtime 只读最近 maxFiles 个；每条 user 事件经
+// typedUserInput 取"用户亲手敲的"（压缩摘要/系统提醒/任务通知/中断标记都排除），总量截到 maxInputs，去重。
 export async function readUserInputs(
   workspaceDir: string,
   maxFiles = 8,
@@ -339,12 +340,12 @@ export async function readUserInputs(
       } catch {
         continue
       }
-      if (ev.type !== 'user') continue
-      for (const m of parseEvent(ev)) {
-        if (m.kind === 'user' && typeof m.text === 'string' && m.text.trim() && !seen.has(m.text)) {
-          seen.add(m.text)
-          out.push(m.text)
-        }
+      // 只收用户亲手敲的（typedUserInput）：压缩续接摘要、系统提醒、后台任务通知、中断标记、
+      // 本地命令回显都不是人输入的，进了 ↑ 历史纯干扰。
+      const typed = typedUserInput(ev)
+      if (typed && !seen.has(typed)) {
+        seen.add(typed)
+        out.push(typed)
       }
     }
   }
