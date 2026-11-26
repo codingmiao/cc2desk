@@ -1933,6 +1933,8 @@ export function ChatView({
   const [history, setHistory] = useState<string[]>([])
   const histIdxRef = useRef(-1) // -1 = 不在历史里（当前是正在编辑的草稿）
   const draftRef = useRef('') // 进历史前暂存的草稿，退出历史时恢复
+  // 历史时间线上被改过的位置 → 改后的文本（readline 语义：改过仍停在该位置，↑↓ 走开后回来还是改过的版本）
+  const editRef = useRef(new Map<number, string>())
 
   // 自适应高度
   useEffect(() => {
@@ -1991,6 +1993,10 @@ export function ChatView({
   // （旧实现误把原始 cwd 当 workspaceDir、sessionId 传空串 → 永远读不到文件，
   //  ↑ 历史只剩本次运行发过的消息；改走 main 侧专用 IPC，按 encodeCwd 定位。）
   useEffect(() => {
+    // 换了工作区/会话：历史时间线归零（上一次翻到的位置、改过的版本、暂存草稿都不跨会话）
+    histIdxRef.current = -1
+    editRef.current.clear()
+    draftRef.current = ''
     if (!cwd) {
       setHistory([])
       return
@@ -2007,6 +2013,14 @@ export function ChatView({
       cancelled = true
     }
   }, [cwd, host, wslUser, sshHost])
+
+  // 同一工作区里切到另一个会话：输入草稿换成了那个会话的（App 按会话存），↑ 历史时间线也要归零 ——
+  // 否则留着的是上个会话翻到的位置/暂存草稿，按 ↓ 会把它写进这个会话的草稿里。历史本身（按工作区）不用重载。
+  useEffect(() => {
+    histIdxRef.current = -1
+    editRef.current.clear()
+    draftRef.current = ''
+  }, [sessionId])
 
   const hit = detectTrigger(input, caret)
   const menuOpen = hit?.trigger === '/' && !dismissed && hasSelection && !readOnly
@@ -2118,6 +2132,9 @@ export function ChatView({
     if (preparing) return
     // 远端连接断开、重连中：没人接消息（与按钮 disabled 一致）
     if (connNotice) return
+    // 发送后回到时间线末尾（下一条新输入从最新一条历史开始翻）。
+    histIdxRef.current = -1
+    editRef.current.clear()
     const t = input.trim()
     if (t) setHistory((h) => [t, ...h])
     onSend()
@@ -2127,7 +2144,7 @@ export function ChatView({
   }
 
   // ↑ = 往更早翻一条，↓ = 往更新翻一条；翻回最末尾之后（idx -1）还原进历史前的草稿。
-  // 光标已在首行/尾行、默认行为动不了时由 onKey 调用（current = 当时的输入框文本）。
+  // 光标已在首行/尾行时由 onKey 调用（current = 当时的输入框文本）。
   const stepHistory = (up: boolean, current: string) => {
     let idx = histIdxRef.current
     if (up) {
@@ -2145,7 +2162,7 @@ export function ChatView({
       idx--
     }
     histIdxRef.current = idx
-    const text = idx === -1 ? draftRef.current : history[idx]
+    const text = idx === -1 ? draftRef.current : (editRef.current.get(idx) ?? history[idx])
     setInput(text)
     requestAnimationFrame(() => {
       const t = taRef.current
@@ -2158,7 +2175,7 @@ export function ChatView({
   }
 
   const onKey = (e: React.KeyboardEvent) => {
-    if (fileMenuOpen) {
+    if (fileMenuOpen && histIdxRef.current === -1) {
       if (e.key === 'ArrowDown') {
         e.preventDefault()
         setFileHl((h) => (fileItems.length ? (h + 1) % fileItems.length : 0))
@@ -2180,7 +2197,9 @@ export function ChatView({
         return
       }
     }
-    if (menuOpen) {
+    // 翻出来的历史输入以 / 开头（如 /model）会顺带弹出命令菜单；此时 ↑↓ 仍归历史时间线，
+    // 否则被菜单抢走移高亮，↓ 回不到草稿、卡在这条历史里。回到草稿位（idx -1）后菜单才接管 ↑↓。
+    if (menuOpen && histIdxRef.current === -1) {
       if (e.key === 'ArrowDown') {
         e.preventDefault()
         setHl((h) => (items.length ? (h + 1) % items.length : 0))
@@ -2221,7 +2240,8 @@ export function ChatView({
     }
     // ↑↓（对齐 TUI 终端）：光标能在文本里上下移就先移（多行按行，自动折行的长行按可视行）；
     // 已经在首行按 ↑ / 尾行按 ↓ → 翻上一条/下一条历史输入。
-    // 当前文本就是一条没改动过的历史输入时，↑↓ 直接翻历史（终端行为：多行历史不必先把光标挪到首行）。
+    // 翻出来的历史输入（哪怕多行）同样先在文本里移，到首行/尾行才翻下一条。改过它也仍停在历史时间线的
+    // 这个位置上（readline 语义）：↑ 去更早一条，↓ 去更新一条，回来时还是改过的版本。
     // "能不能移"自己同步判定（Selection.modify 按可视行移一次，看位置变没变），不用 textarea 默认行为：
     // Chromium 在首行按 ↑ 会先把光标跳到行首（单行也是），按"位置变了"判断会误判 → 同一逻辑行内
     // 落到行首/行尾的算"已在首行/尾行"。（已知边界：折行长行里光标恰好停在软换行处时会被当成行首/行尾，直接翻历史）
@@ -2231,12 +2251,7 @@ export function ChatView({
       if (!ta) return
       const up = e.key === 'ArrowUp'
       const idx = histIdxRef.current
-      if (idx !== -1 && ta.value !== history[idx]) histIdxRef.current = -1 // 翻出来又改过 → 当成新草稿
-      if (histIdxRef.current !== -1) {
-        e.preventDefault()
-        stepHistory(up, ta.value)
-        return
-      }
+      if (idx !== -1 && ta.value !== history[idx]) editRef.current.set(idx, ta.value) // 改过 → 记在原位置上
       e.preventDefault()
       const s = ta.selectionStart
       const en = ta.selectionEnd

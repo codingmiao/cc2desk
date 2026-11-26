@@ -1,4 +1,4 @@
-import { lazy, Suspense, useCallback, useEffect, useMemo, useRef, useState } from 'react'
+import { lazy, Suspense, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react'
 import type {
   BgTask,
   ChatMessage,
@@ -112,7 +112,41 @@ export default function App(): JSX.Element {
   const [sideStatus, setSideStatus] = useState<SessionStatus>('idle')
   const [sideBusy, setSideBusy] = useState(false)
   const [sideErrMsg, setSideErrMsg] = useState('')
-  const [input, setInput] = useState('')
+  // 输入草稿按会话存（键 = sessionId）：在 A 会话打到一半切去 B 输入，A 的半句话留着，切回来还在
+  // （对齐终端：每个 pty 各有一行输入）。sessionId 是 UUID，自身唯一，不需要再拼主机/WSL 用户。
+  // 首条消息发出前的新会话还没有 id（空串），用 ptyId 顶替；发出后 selection 回填 id，此时草稿已清空。
+  // 只在内存里，不落盘。
+  const [drafts, setDrafts] = useState<Record<string, string>>({})
+  const draftKey = selection ? selection.sessionId || 'new:' + (selection.ptyId ?? '') : ''
+  const draftKeyRef = useRef('')
+  useLayoutEffect(() => {
+    draftKeyRef.current = draftKey
+  }, [draftKey])
+  const input = drafts[draftKey] ?? ''
+  // 稳定引用（ChatView 的回调以它为依赖）；写入时按"当前会话"归档
+  const setInput = useCallback((s: string): void => {
+    const k = draftKeyRef.current
+    setDrafts((prev) => {
+      if ((prev[k] ?? '') === s) return prev
+      const next = { ...prev }
+      if (s) next[k] = s
+      else delete next[k] // 空草稿不占位
+      return next
+    })
+  }, [])
+  // 新会话的 id 是异步回填的（init 之后才有）：回填前用户已经打了字的话，草稿还挂在 'new:' 键下，
+  // 必须跟着挪到 id 名下，否则 selection 一换键草稿就"消失"了。只在选中的仍是这个新会话时调。
+  const adoptDraft = useCallback((id: string): void => {
+    const k = draftKeyRef.current
+    if (!k.startsWith('new:')) return
+    setDrafts((prev) => {
+      if (prev[k] === undefined) return prev
+      const next = { ...prev }
+      next[id] = prev[k]
+      delete next[k]
+      return next
+    })
+  }, [])
   const [showNew, setShowNew] = useState(false)
   const [busy, setBusy] = useState(false)
   const [errMsg, setErrMsg] = useState('')
@@ -1069,6 +1103,7 @@ export default function App(): JSX.Element {
               // projects 根目录（不存在的位置），sidecar 实际没落盘。
               const upd = { ...selObj, sessionId: id, wsDir: cwd.replace(/[^a-zA-Z0-9]/g, '-') }
               selectionRef.current = upd
+              adoptDraft(id)
               setSelection(upd)
             }
             // 与 Windows/WSL 可视化新建对齐：持久化额外参数 / settings / 全权限 / 预算到 sidecar
@@ -1116,6 +1151,7 @@ export default function App(): JSX.Element {
               if (selectionRef.current === selObj && !selObj.sessionId) {
                 const upd = { ...selObj, sessionId: id, wsDir: cwd.replace(/[^a-zA-Z0-9]/g, '-') }
                 selectionRef.current = upd
+                adoptDraft(id)
                 setSelection(upd)
               }
               // 持久化 extraArgs + settingsPath + fullPermissions + maxBudgetUsd 到 sidecar（下次开启带上）。
