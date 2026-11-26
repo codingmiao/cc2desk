@@ -79,6 +79,11 @@ function PreparingBanner({ since, progress }: Preparing) {
   )
 }
 
+export interface QueuedMsg {
+  id: string
+  text: string
+}
+
 interface Props {
   messages: ChatMessage[]
   status: SessionStatus
@@ -91,6 +96,15 @@ interface Props {
   setInput: (s: string) => void
   onSend: (override?: string) => void
   onStop: () => void
+  // 消息排队：生成中 Enter → 文本进队列（onEnqueue），本轮结束后自动按顺序发送。
+  // 列表显示在输入框上方；每条可删除，不忙时可手动发送。queueHeld = 停止/出错后不自动发。
+  queue?: QueuedMsg[]
+  queueHeld?: boolean
+  // 返回 false = 没入队（无选中会话/空文本）→ 调用方不清输入框
+  onEnqueue: (text: string) => boolean
+  onQueueRemove: (id: string) => void
+  onQueueSend: (id: string) => void
+  onQueueClear: () => void
   onOpenFile?: (path: string, line?: number) => void
   bottomRef: React.RefObject<HTMLDivElement>
   hasSelection: boolean
@@ -1697,6 +1711,12 @@ export function ChatView({
   setInput,
   onSend,
   onStop,
+  queue = [],
+  queueHeld = false,
+  onEnqueue,
+  onQueueRemove,
+  onQueueSend,
+  onQueueClear,
   onOpenFile,
   bottomRef,
   hasSelection,
@@ -2125,9 +2145,6 @@ export function ChatView({
 
   // 发送并记入历史（↑ 能翻到刚发过的）。onSend 内部会 trim + 判空。
   const doSend = () => {
-    // busy 中不发送（与按钮一致：生成中按钮已换成"停止"）。保留输入不清空。
-    // 键盘 Enter 若不拦，会在运行中的回合里再压一条消息进泵（与 UI 意图相悖）。
-    if (busy) return
     // 远端环境准备中：进程还没起来，发了也没人接（与按钮 disabled 一致）
     if (preparing) return
     // 远端连接断开、重连中：没人接消息（与按钮 disabled 一致）
@@ -2136,8 +2153,14 @@ export function ChatView({
     histIdxRef.current = -1
     editRef.current.clear()
     const t = input.trim()
+    if (!t) return
     if (t) setHistory((h) => [t, ...h])
-    onSend()
+    // busy 中不直接发送（与按钮一致：生成中按钮已换成"停止"）——键盘 Enter 若不拦，会在
+    // 运行中的回合里再压一条消息进泵、UI 上看不见。改为进排队列表，本轮结束后按顺序发。
+    if (busy) {
+      // 入队成功才清输入框（没入队就留着，别把用户打的内容吞了）
+      if (onEnqueue(t)) setInput('')
+    } else onSend()
     // 点"发送"按钮发送时焦点在按钮上；input 清空后按钮变 disabled → 焦点掉到 body，
     // 接着敲字没反应。这里把焦点拉回输入框（Enter 发送时焦点本就在 textarea，重复 focus 无害）。
     requestAnimationFrame(() => taRef.current?.focus())
@@ -2296,7 +2319,7 @@ export function ChatView({
       : connNotice
       ? '远端连接中断，正在重连… 恢复后即可发送'
       : busy
-      ? '正在生成… 点停止可中断'
+      ? '正在生成… 现在输入的内容会排队，本轮结束后发送（⏹ 可中断）'
       : hasSelection
         ? '输入消息，/ 命令，Enter 发送，Shift+Enter 换行'
         : '先选一个会话'
@@ -2575,6 +2598,34 @@ export function ChatView({
       )}
       <div className="composer">
         <div className="box-wrap">
+          {/* 排队消息列表：生成中输入的内容。本轮结束后按顺序自动发；held（停止/出错后）只等手动发送 */}
+          {(queue?.length ?? 0) > 0 && (
+            <div className="queue" data-testid="queue">
+              <div className="queue-head">
+                <span>
+                  排队 {queue!.length} 条
+                  {queueHeld ? ' · 已暂停自动发送（点某条的「发送」继续）' : ' · 本轮结束后按顺序发送'}
+                </span>
+                <button className="queue-clear" onClick={onQueueClear} title="删除全部排队消息">
+                  清空
+                </button>
+              </div>
+              {queue!.map((m, i) => (
+                <div className="queue-item" key={m.id} data-qid={m.id} title={m.text}>
+                  <span className="queue-idx">{i + 1}</span>
+                  <span className="queue-text">{m.text}</span>
+                  {!busy && (
+                    <button className="queue-send" onClick={() => onQueueSend(m.id)} title="现在发送">
+                      发送
+                    </button>
+                  )}
+                  <button className="queue-del" onClick={() => onQueueRemove(m.id)} title="删除">
+                    ✕
+                  </button>
+                </div>
+              ))}
+            </div>
+          )}
           {fileMenuOpen && (
             <FileMenu
               open={fileMenuOpen}

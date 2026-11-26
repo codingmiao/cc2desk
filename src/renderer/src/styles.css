@@ -2912,6 +2912,74 @@ body {
   font-family: var(--c2d-font-mono);
 }
 
+/* 排队消息列表（输入框上方）：生成中输入的内容，本轮结束后按顺序自动发 */
+.composer .queue {
+  margin-bottom: 8px;
+  border: 1px solid var(--c2d-border);
+  border-radius: var(--c2d-radius-md);
+  background: var(--c2d-bg-elev);
+  max-height: 200px;
+  overflow-y: auto;
+}
+.composer .queue-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  padding: 5px 10px;
+  font-size: 11px;
+  color: var(--c2d-text-faint);
+  font-family: var(--c2d-font-mono);
+  border-bottom: 1px solid var(--c2d-border);
+}
+.composer .queue-item {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  padding: 4px 10px;
+  font-size: 12.5px;
+}
+.composer .queue-item + .queue-item {
+  border-top: 1px solid var(--c2d-border);
+}
+.composer .queue-idx {
+  flex: none;
+  min-width: 16px;
+  text-align: center;
+  color: var(--c2d-text-faint);
+  font-family: var(--c2d-font-mono);
+  font-size: 11px;
+}
+.composer .queue-text {
+  flex: 1;
+  min-width: 0;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  color: var(--c2d-text);
+}
+.composer .queue-item button,
+.composer .queue-head button {
+  flex: none;
+  background: transparent;
+  border: 1px solid var(--c2d-border);
+  color: var(--c2d-text-faint);
+  padding: 1px 7px;
+  font-size: 11px;
+  font-weight: 500;
+  border-radius: var(--c2d-radius-sm);
+}
+.composer .queue-item button:hover,
+.composer .queue-head button:hover {
+  filter: none;
+  color: var(--c2d-text);
+  border-color: var(--c2d-text-faint);
+}
+.composer .queue-item .queue-send {
+  color: var(--c2d-accent);
+  border-color: var(--c2d-accent);
+}
+
 /* / 命令菜单（弹在输入框上方）*/
 .cmdmenu {
   position: absolute;

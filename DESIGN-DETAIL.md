@@ -839,6 +839,34 @@ cc2desk 把**打开的会话状态**归并成一个事件发给它，让桌子�
 - [x] P3-11h〔静〕错误路径修复：`execute` 的 catch 原用 `running.has(t.id)` 判"是否取消"，但**真出错的 query 也还在 running 里**（只有 `removeTask` 才删）→ 坏 cwd 等真错误被误标成"已取消"。改用一个显式 `cancelled` Set：`cancelRun`/`removeTask` 关 query 时 `cancelled.add(id)`，catch 据此区分"用户取消"（cancelled）vs"真出错"（error），`finally` 里 `cancelled.delete`。另修：任务运行中被删时 `finally` 不再 `scheduleNext`（`store.tasks.some(id)` 守卫），否则删了还继续排 timer 烧钱（2026-11-21 live `_pw/verify-p3-scheduler-error.cjs` 4/4：坏 cwd → 记"失败"非"已取消"；主路径 `_pw/verify-p3-scheduler.cjs` 复跑 8/8 不回归）
 - [x] P3-11i〔静〕退出清理修复：`stopScheduler` 原只清 timer、不杀正在跑的 headless query（注释写"让它自然结束"）。但进程退出后 SDK 起的 claude CLI 子进程会变孤儿（Windows 不自动杀）→ 继续烧钱。改为退出即 `q.close()` 所有在跑 query（与 `stopAllSessions` 的"防 CLI 子进程漏网"一致），并置 `cancelled` 让 catch 记 cancelled 而非 error（2026-11-21 主路径复跑 8/8 不回归）
 
+### Q-验收. 消息排队（§Q；live `_pw/queue_e2e.cjs --wsl`）
+
+- [x] Q1〔运〕忙时输入 + Enter → 入队、不发送、不画"你"气泡、输入框清空；排队列表（序号 + 文本 + 删除）出现在输入框上方，头部"排队 N 条 · 本轮结束后按顺序发送"；占位文案提示会排队
+- [x] Q2〔运〕本轮结束（`status: idle`）→ 队首自动发出并画气泡、忙；多条按入队顺序逐条发；发完队列空（A/B/C 组）
+- [x] Q3〔运〕列表操作：单条「✕ 删除」只去那一条（后续照常自动发）、「清空」全去且之后不自动发；不忙时单条「发送」立即发出（D/E 组）
+- [x] Q4〔运〕点「停止」→ 队列保留、头部变"已暂停自动发送"、后续不自动发；用户再主动发一轮后解除暂停（C 组）
+- [x] Q5〔运〕后台会话：切到别的会话，后台会话的队列照样自动推进；切回队列空、回复在（F 组）
+- [x] Q6〔运〕新会话首条发出后 id 未回填（键 `new:<ptyId>`）时入队 → id 回填后 rekey 到真 id 名下，本轮结束照常自动发 + 画气泡；id 已回填的常见路径同样通过（G 组，两条路径都验到）
+- [x] Q7〔运〕用户主动杀会话（`status: stopped`，前面没出错）→ 该会话队列清掉、`busy` 复位（H 组）
+- [x] Q8〔运〕出错 / 进程崩溃：杀掉 claude.exe 模拟崩溃 → 队列保留 + 暂停自动发、不忙；等 5s 不自动发；手动点「发送」重新拉起会话续跑并出气泡；跑完队列空、暂停解除（X 组）
+- [x] Q9〔运〕WSL 内置会话（远端 daemon）：入队 / 自动发 / 删除 / 停止后暂停 / 手动发送 全链路与 Windows 一致（W0–W4）
+- [x] Q10〔静〕`npm run typecheck` 绿；main / daemon / 远端协议零改动（队列纯渲染层）；TUI 模式与旁聊不受影响（2026-11-26）
+
+> 说明：入队发生在渲染层、队列随窗口生命周期存在（不落盘）——关掉应用队列即丢，这是简化版的既定取舍。
+
+### Q. 消息排队（简化版：渲染层队列，只排队不插队）
+
+需求（2026-11-26）：生成中输入的消息进队列、按顺序执行，不做插队；有个地方能看到排队消息并删除。
+
+- **落点 = 渲染层**（`App.tsx` 的 `queueMap`/`queueRef`/`holdRef` + `ChatView.tsx` 的排队列表）。不改 main / daemon / 远端协议——Windows / WSL / SSH 三种内置会话同一套逻辑（都走现成的 `isLive` + `send`）。
+- **队列键** = sessionId；首条消息发出后 id 未回填的新会话用 `'new:<ptyId>'` 顶替（与草稿同法），id 回填的三处（`send` 的 startSession / priming 路径、事件接线的采纳路径）`rekeyQueue` 挪到真 id 名下。
+- **入队**：`ChatView.doSend` 在 `busy` 时改为 `onEnqueue(text)`（输入清空、↑ 历史照记、不画"你"气泡）。`preparing` / `connNotice` 时仍然不收（没人接）。占位文案改成"正在生成… 现在输入的内容会排队，本轮结束后发送（⏹ 可中断）"。
+- **自动发送**：事件接线在"是否选中"守卫**之前**处理（后台会话的队列也要推进）——`status: idle` → `fireQueue(sessionId)`：弹出队首 → `isLive` 复核（await 期间再核对队首 id / hold）→ 选中会话画气泡 + `busy` → `api.send`。进程已不在 → 留在队列并 hold。
+- **hold（队列保留但不自动发）**：点「停止」（`onStop` 立即置）、被中止的那一轮 result（`interrupted`）/ 出错的 result（`subtype` 以 `error` 开头）、`status: error`、远端掉线重连（`conn`）。只有**用户主动发起一轮**才解除（正常发送、手动「发送」某条排队消息）——"刚叫停不能立刻又自己跑起来"，之后用户想继续就点一下。
+- **出错**：`error` 事件 / `status: error` → 队列保留并 hold。进程因出错而退出时（`error` 之后紧跟 `status: stopped`）队列同样保留并暂停——用户点一下某条的「发送」即可重新拉起会话续跑，不打丢已输入的内容。
+- **清掉**：用户主动杀会话的 `status: stopped`（前面没有出错）→ 该会话队列与 hold 一并清；同时复位 `busy`（被杀后不会再有 `idle`，旧版停止按钮会一直挂着）。
+- **UI**（输入框上方 `.queue`）：头部"排队 N 条 · 本轮结束后按顺序发送 / 已暂停自动发送"+「清空」；每条序号 + 单行文本（完整内容看 title）+「发送」（仅不忙时）+「✕ 删除」。旁聊（SideChat）不排队，行为不变；TUI 模式不涉及。
+
 > P2/P3 开工前，按同格式在本文档追加对应组的验收要点，再按本工作流执行。
 
 ---

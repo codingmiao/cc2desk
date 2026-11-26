@@ -291,6 +291,94 @@ export default function App(): JSX.Element {
   // 新会话回填 id 时只采纳从没见过的来源，防止把后台会话的事件认成新会话的（串台）。
   const foreignIdsRef = useRef(new Set<string>())
   const prevSelIdRef = useRef('')
+  // ---- 消息排队（渲染层，按会话分桶；Windows / WSL / SSH 同一套逻辑，不改 daemon 协议）----
+  // 生成中（busy）Enter → 进队列而不是被忽略；本轮"正常"结束（status idle 且没被停止/出错）
+  // → 自动发队首一条；用户点"停止"、本轮出错、远端掉线重连 → hold（队列保留但不自动发，
+  // 每条可手动「发送」/「删除」）；会话被杀（stopped）→ 队列清掉。
+  // hold 只由"用户主动发起的一轮"解除（正常发送 / 手动发送某条排队消息）。
+  interface QueuedMsg {
+    id: string
+    text: string
+  }
+  // 队列键 = sessionId；首条消息发出后 id 还没回填的新会话用 'new:<ptyId>' 顶替（与草稿同法），
+  // id 回填时 rekeyQueue 挪过去。
+  const queueKeyOf = (sel: { sessionId: string; ptyId?: string } | null | undefined): string =>
+    sel?.sessionId || 'new:' + (sel?.ptyId ?? '')
+  const queueRef = useRef<Record<string, QueuedMsg[]>>({})
+  const holdRef = useRef(new Set<string>())
+  // 最近一轮是出错的（error 事件 / status error）：随后的 stopped 不清队列
+  const erroredRef = useRef(new Set<string>())
+  const [queueMap, setQueueMap] = useState<Record<string, QueuedMsg[]>>({})
+  const qSeqRef = useRef(0)
+  // ref 为准、state 只为触发重渲染（事件接线/回调里读的是 ref，闭包不会旧）
+  const bumpQueue = useCallback(() => setQueueMap({ ...queueRef.current }), [])
+  const updQueue = useCallback((key: string, fn: (q: QueuedMsg[]) => QueuedMsg[]) => {
+    const next = fn(queueRef.current[key] ?? [])
+    if (next.length) queueRef.current[key] = next
+    else delete queueRef.current[key]
+    bumpQueue()
+  }, [bumpQueue])
+  const setHold = useCallback((key: string, on: boolean) => {
+    if (on) holdRef.current.add(key)
+    else holdRef.current.delete(key)
+    bumpQueue()
+  }, [bumpQueue])
+  const rekeyQueue = useCallback((from: string, to: string) => {
+    if (from === to || !to) return
+    if (queueRef.current[from]) {
+      queueRef.current[to] = [...(queueRef.current[to] ?? []), ...queueRef.current[from]]
+      delete queueRef.current[from]
+    }
+    if (holdRef.current.has(from)) {
+      holdRef.current.delete(from)
+      holdRef.current.add(to)
+    }
+    bumpQueue()
+  }, [bumpQueue])
+  // 生成中输入 → 入队（输入框由 ChatView 清空，↑ 历史也在 ChatView 记）
+  const enqueue = useCallback((text: string) => {
+    const t = text.trim()
+    const sel = selectionRef.current
+    if (!t || !sel) return false
+    updQueue(queueKeyOf(sel), (q) => [...q, { id: `q-${Date.now()}-${qSeqRef.current++}`, text: t }])
+    return true
+  }, [updQueue])
+  // 本轮结束 → 没被 hold 就把队首一条发出去（后台会话也发；只在选中会话上画"你"气泡）
+  const fireQueue = useCallback((sessionId: string) => {
+    if (holdRef.current.has(sessionId)) return
+    const q = queueRef.current[sessionId]
+    if (!q || q.length === 0) return
+    const cur = selectionRef.current
+    const isCur = !!cur && cur.sessionId === sessionId
+    void (async () => {
+      let live = false
+      try {
+        live = await api.isLive(sessionId)
+      } catch {
+        live = false
+      }
+      // await 期间用户可能删了队首 / 清空 / 点了停止：逐项复核
+      if (holdRef.current.has(sessionId)) return
+      const now = queueRef.current[sessionId]
+      if (!now || now.length === 0 || now[0].id !== q[0].id) return
+      if (!live) {
+        // 进程已不在：留在队列里等用户手动发（重开会话后点「发送」）
+        setHold(sessionId, true)
+        return
+      }
+      updQueue(sessionId, (list) => list.slice(1))
+      if (isCur) {
+        setBusy(true)
+        setStatus('running')
+        setErrMsg('')
+        setMessages((prev) => [
+          ...prev,
+          { id: `local-${Date.now()}`, kind: 'user', text: now[0].text, timestamp: Date.now() }
+        ])
+      }
+      api.send(sessionId, now[0].text)
+    })()
+  }, [updQueue, setHold])
   // 旁聊引用（事件接线里读，避免闭包旧值）
   const sideChatRef = useRef<{ baseSel: Selection; mode: SideChatMode; forkPoint: string | null; sessionId: string | null } | null>(null)
   useEffect(() => {
@@ -467,6 +555,8 @@ export default function App(): JSX.Element {
   const onStop = useCallback(() => {
     const sel = selectionRef.current
     if (sel?.sessionId) api.stop(sel.sessionId)
+    // 停止后排队消息不自动发（用户刚叫停，不能立刻又自己跑起来）；留在列表里等手动发送/删除
+    setHold(queueKeyOf(sel), true)
     setBusy(false)
     setStatus('stopped')
   }, [])
@@ -877,7 +967,36 @@ export default function App(): JSX.Element {
             setStream(null)
           }
         }
+        // 远端掉线：正在跑的那一轮丢了，重连后会话是重新拉起的 → 排队消息不自动发
+        if (ev.state !== 'reconnected') setHold(ev.sessionId, true)
         return
+      }
+      // ---- 消息排队（每会话，先于"是否选中"守卫：后台会话的队列也要推进）----
+      // 被停止的那一轮（result 标 interrupted）/ 出错的 result：不自动发
+      if (ev.type === 'event' && ev.event.kind === 'result' && (ev.event.interrupted || ev.event.subtype?.startsWith('error'))) {
+        setHold(ev.sessionId, true)
+      }
+      // 出错（query 抛错 / 重连恢复失败等）：队列保留并暂停，不自动发
+      if (ev.type === 'error') {
+        erroredRef.current.add(ev.sessionId)
+        setHold(ev.sessionId, true)
+      }
+      if (ev.type === 'status') {
+        if (ev.status === 'idle') {
+          erroredRef.current.delete(ev.sessionId)
+          fireQueue(ev.sessionId)
+        } else if (ev.status === 'error') {
+          erroredRef.current.add(ev.sessionId)
+          setHold(ev.sessionId, true)
+        } else if (ev.status === 'stopped') {
+          // 进程因出错而退出（error 之后紧跟 stopped）：队列留着并暂停，用户点「发送」重新拉起会话续跑；
+          // 用户主动杀会话：队列没意义了，清掉
+          if (erroredRef.current.delete(ev.sessionId)) setHold(ev.sessionId, true)
+          else {
+            updQueue(ev.sessionId, () => [])
+            setHold(ev.sessionId, false)
+          }
+        }
       }
       // P2 settings 事件（模型/权限/思考强度变化）：按会话分桶，后台会话也同步。
       if (ev.type === 'settings') {
@@ -966,6 +1085,8 @@ export default function App(): JSX.Element {
         curId = ev.sessionId
         selectionRef.current = { ...sel, sessionId: curId }
         setSelection((p) => (p ? { ...p, sessionId: curId } : p))
+        // 新会话 id 回填：排队期间挂在 'new:' 键下的消息挪到真 id 名下
+        rekeyQueue(queueKeyOf(sel), curId)
       }
       if (ev.sessionId !== curId) {
         // 非选中会话的事件：记下它的 id（它属于"别人"，以后不能被新会话采纳）
@@ -988,6 +1109,11 @@ export default function App(): JSX.Element {
         if (ev.event.kind === 'assistant') setStream(null)
       } else if (ev.type === 'status') {
         setStatus(ev.status)
+        if (ev.status === 'stopped') {
+          // 会话被杀（侧栏杀进程等）：不会再有 idle 了，busy 在这里复位
+          setBusy(false)
+          setStream(null)
+        }
         if (ev.status === 'idle') {
           setBusy(false)
           setStream(null)
@@ -1410,6 +1536,8 @@ export default function App(): JSX.Element {
     const text = (override ?? input).trim()
     const sel = selectionRef.current
     if (!text || !sel) return
+    // 用户主动发起一轮 → 这个会话的排队队列恢复自动发送
+    setHold(queueKeyOf(sel), false)
     setInput('')
     setBusy(true)
     setStatus('running')
@@ -1429,6 +1557,7 @@ export default function App(): JSX.Element {
           const upd = { ...sel, sessionId: spawned }
           selectionRef.current = upd
           setSelection((prev) => (prev && !prev.sessionId ? { ...prev, sessionId: spawned } : prev))
+          rekeyQueue(queueKeyOf(sel), spawned)
           api.send(spawned, text)
           // jsonl 首条消息后落盘 → 稍等片刻刷新侧栏（新会话进列表）
           setTimeout(() => void refreshFull(), 2000)
@@ -1454,6 +1583,7 @@ export default function App(): JSX.Element {
         // 回填真实 session_id
         setSelection((prev) => (prev ? { ...prev, sessionId: id } : prev))
         selectionRef.current = { ...sel, sessionId: id }
+        rekeyQueue(queueKeyOf(sel), id)
         // 新建会话（非 resume）：把 extraArgs + settingsPath + fullPermissions + maxBudgetUsd 落 sidecar。
         // 这是"首条消息触发 startSession"路径的兜底持久化——覆盖 TUI 建→切内置→首条消息 这类
         // 既不走 ptyAdopt（pty 已被停）也不走 idle 回填 的流程。resume 已有 sidecar，不重复写。
@@ -1487,7 +1617,34 @@ export default function App(): JSX.Element {
       setBusy(false)
       setErrMsg(e?.message ?? String(e))
     }
-  }, [input, refreshFull])
+  }, [input, refreshFull, setHold, rekeyQueue])
+
+  // 排队消息的手动操作（只在选中会话的输入区显示）
+  // 删除：直接出队。发送：出队后走正常 send（不忙时才可点；同时解除 hold → 其余排队消息恢复自动发送）。
+  const queueRemove = useCallback(
+    (id: string) => {
+      const sel = selectionRef.current
+      if (!sel) return
+      updQueue(queueKeyOf(sel), (q) => q.filter((m) => m.id !== id))
+    },
+    [updQueue]
+  )
+  const queueClear = useCallback(() => {
+    const sel = selectionRef.current
+    if (!sel) return
+    updQueue(queueKeyOf(sel), () => [])
+  }, [updQueue])
+  const queueSend = useCallback(
+    (id: string) => {
+      const sel = selectionRef.current
+      if (!sel || busy) return
+      const m = (queueRef.current[queueKeyOf(sel)] ?? []).find((x) => x.id === id)
+      if (!m) return
+      updQueue(queueKeyOf(sel), (q) => q.filter((x) => x.id !== id))
+      void send(m.text)
+    },
+    [busy, updQueue, send]
+  )
 
   // 权限卡片答复（内置模式）：允许 / 拒绝 / 总是允许。
   // 总是允许 = 把 SDK 给的 suggestions 作为 updatedPermissions 回传（同类后续不再弹卡，E3）。
@@ -1712,6 +1869,12 @@ export default function App(): JSX.Element {
               setInput={setInput}
               onSend={send}
               onStop={onStop}
+              queue={queueMap[queueKeyOf(selection)] ?? []}
+              queueHeld={holdRef.current.has(queueKeyOf(selection))}
+              onEnqueue={enqueue}
+              onQueueRemove={queueRemove}
+              onQueueSend={queueSend}
+              onQueueClear={queueClear}
               onOpenFile={onOpenFile}
               bottomRef={bottomRef}
               hasSelection={!!selection}
