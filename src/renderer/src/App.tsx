@@ -13,6 +13,7 @@ import type {
   Workspace
 } from '../../shared/types'
 import { HISTORY_RENDER_CAP } from '../../shared/types'
+import { mochiEventOf, type MochiCfg } from '../../shared/mochi'
 import { Sidebar, type SessionAction, type SessionSel } from './Sidebar'
 import { ChatView, type Preparing } from './ChatView'
 import { SideChat, type SideChatMode } from './SideChat'
@@ -481,6 +482,12 @@ export default function App(): JSX.Element {
   // 默认显示模式（打开会话时该会话没设 mode 就按它来）。'tui' | 'visual'，缺省 'tui'。
   const [defaultMode, setDefaultMode] = useState<'tui' | 'visual'>('tui')
   const [defaultModeInput, setDefaultModeInput] = useState<'tui' | 'visual'>('tui')
+  // ClawdMochi 桌面状态灯：生效中的配置（来自应用设置）+ 设置弹窗里的输入/测试结果。
+  const [mochi, setMochi] = useState<MochiCfg>({ enabled: false, url: '' })
+  const [mochiOnInput, setMochiOnInput] = useState(false)
+  const [mochiUrlInput, setMochiUrlInput] = useState('')
+  // 测试连接的结果：ok=true 绿（含"连接中…"）/ false 红
+  const [mochiTest, setMochiTest] = useState<{ ok: boolean; msg: string } | null>(null)
   const defaultModeRef = useRef<'tui' | 'visual'>('tui')
   useEffect(() => {
     defaultModeRef.current = defaultMode
@@ -603,15 +610,40 @@ export default function App(): JSX.Element {
 
   // 启动时读应用设置：轮询间隔 + WSL 监听用户 + 默认显示模式（回显到设置弹窗）。
   useEffect(() => {
-    api.settingsGet().then((s: { refreshMs: number; wslUsers: string[]; defaultMode?: 'tui' | 'visual' }) => {
+    api
+      .settingsGet()
+      .then((s: { refreshMs: number; wslUsers: string[]; defaultMode?: 'tui' | 'visual'; mochi?: MochiCfg }) => {
       setRefreshMs(s.refreshMs)
       setRefreshMsInput(String(s.refreshMs))
       setWslUsers(s.wslUsers)
       const dm = s.defaultMode === 'visual' ? 'visual' : 'tui'
       setDefaultMode(dm)
       setDefaultModeInput(dm)
+      const mo = s.mochi ?? { enabled: false, url: '' }
+      setMochi(mo)
+      setMochiOnInput(mo.enabled)
+      setMochiUrlInput(mo.url)
     })
   }, [])
+
+  // ClawdMochi 桌面状态灯：把打开的会话状态归并成一个设备事件（优先级见 shared/mochi.ts），
+  // 变了才发（main 侧去重 + 1 秒超时，失败即丢，不影响会话）。
+  // 口径跟侧边栏圆点一致：只看活着的会话（dotClass(live, state)）；还没进会话列表的
+  // （刚新建、列表没刷到）按活着算。"点开看过"不用另判：切到会话时 completed/needs-confirm
+  // 已被状态机清成 idle。没开 → 不发任何请求。
+  const mochiEvent = useMemo(() => {
+    const liveOf = new Map<string, boolean>()
+    for (const ws of workspaces) for (const s of ws.sessions) liveOf.set(s.sessionId, s.live)
+    return mochiEventOf(
+      Object.entries(sessionState)
+        .filter(([id]) => liveOf.get(id) !== false)
+        .map(([, st]) => st)
+    )
+  }, [workspaces, sessionState])
+  useEffect(() => {
+    if (!mochi.enabled) return
+    api.mochiEvent(mochiEvent).catch(() => {})
+  }, [mochiEvent, mochi])
 
   // 应用更新（DESIGN-UPDATE.md §5）：挂载即取一次，之后由 main 推送。
   // updateGet 兼作"新版存活信号"——自更新后的验证实例里，这次调用让应用器知道新版能跑。
@@ -2160,6 +2192,55 @@ export default function App(): JSX.Element {
                 添加
               </button>
             </div>
+            <label>ClawdMochi 桌面状态灯（把会话状态发给局域网里的小固件）</label>
+            <div className="mochi-row">
+              <label className="mochi-on">
+                <input
+                  type="checkbox"
+                  checked={mochiOnInput}
+                  onChange={(e) => {
+                    setMochiOnInput(e.target.checked)
+                    setMochiTest(null)
+                  }}
+                />
+                开启
+              </label>
+              <input
+                value={mochiUrlInput}
+                onChange={(e) => {
+                  setMochiUrlInput(e.target.value)
+                  setMochiTest(null)
+                }}
+                placeholder="设备地址，如 http://192.168.1.20/"
+                disabled={!mochiOnInput}
+              />
+              <button
+                className="btn"
+                disabled={!mochiUrlInput.trim()}
+                onClick={() => {
+                  setMochiTest({ ok: true, msg: '连接中…' })
+                  api
+                    .mochiTest(mochiUrlInput)
+                    .then((r: { ok: boolean; error?: string; state?: unknown }) => {
+                      setMochiTest(
+                        r.ok
+                          ? { ok: true, msg: `连接正常（画面 ${String((r.state as { view?: unknown })?.view ?? '?')}）` }
+                          : { ok: false, msg: `连不上：${r.error ?? ''}` }
+                      )
+                    })
+                    .catch((e: any) => setMochiTest({ ok: false, msg: String(e?.message ?? e) }))
+                }}
+              >
+                测试
+              </button>
+            </div>
+            <div className="form-hint">
+              都空闲 → sleep；有跑完没看的 → done；有等你确认没看的 → waiting（优先）；有在跑的 → coding。
+              只发 /event，1 秒超时、失败即丢，不影响会话。
+            </div>
+            {mochiTest && (
+              <div className={`form-hint mochi-test-msg ${mochiTest.ok ? 'ok' : 'err'}`}>{mochiTest.msg}</div>
+            )}
             <SettingsFilesPanel />
             <UpdatePanel state={update} onInstall={() => api.updateInstall()} />
             <div className="actions">
@@ -2171,13 +2252,19 @@ export default function App(): JSX.Element {
                 onClick={() => {
                   const ms = Math.max(1000, parseInt(refreshMsInput, 10) || 5000)
                   setRefreshMsInput(String(ms))
+                  const mo = { enabled: mochiOnInput, url: mochiUrlInput.trim() }
+                  setMochiTest(null)
                   api
-                    .settingsSet({ refreshMs: ms, wslUsers, defaultMode: defaultModeInput })
-                    .then((s: { refreshMs: number; defaultMode?: 'tui' | 'visual' }) => {
+                    .settingsSet({ refreshMs: ms, wslUsers, defaultMode: defaultModeInput, mochi: mo })
+                    .then((s: { refreshMs: number; defaultMode?: 'tui' | 'visual'; mochi?: MochiCfg }) => {
                       setRefreshMs(s.refreshMs)
                       const dm = s.defaultMode === 'visual' ? 'visual' : 'tui'
                       setDefaultMode(dm)
                       setDefaultModeInput(dm)
+                      // 地址不合法会被 main 清空 → 回显清空后的
+                      const m = s.mochi ?? mo
+                      setMochi(m)
+                      setMochiUrlInput(m.url)
                     })
                   setShowSettings(false)
                 }}

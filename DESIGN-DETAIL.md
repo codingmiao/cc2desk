@@ -552,7 +552,51 @@ const [pendingPerms, setPendingPerms] = useState<Record<string, PermissionReques
 
 （P1-9 全部改动就在 index.ts 一个 handler + claude/pty 各一个查询函数。）
 
----
+### 3.6 ClawdMochi 桌面状态灯（被动指示器，只出不进）
+
+局域网里的小固件（ESP32 + 屏），只认 `GET <地址>/event?s=<事件>`，成功回 `{"ok":1}`。
+cc2desk 把**打开的会话状态**归并成一个事件发给它，让桌子上的小东西跟着会话变表情。
+设备地址等本地信息只留在本地（`_local/`），不进仓库。
+
+```
+ 状态机（hooks.ts，§3.3）──session:event {state}──► App.tsx sessionState（每会话四态）
+                                                            │ + workspaces 的 live（侧边栏圆点同一口径）
+                                                            ▼
+                                              shared/mochi.ts mochiEventOf()
+            needs-confirm（没点开看过）→ waiting   ＞ completed（没点开看过）→ done
+            ＞ running → coding   ＞ 其它（都空闲 / 没有会话）→ sleep
+                                                            │ 归并结果变了才发（useMemo 字符串比较）
+                                                            ▼
+                                     preload mochiEvent ──► main/mochi.ts mochiSendEvent
+                                                            │ 没开 / 地址空 → 直接跳过
+                                                            │ 与上次成功发出的相同 → 跳过（去重）
+                                                            │ fetch 1 秒超时；失败只记一次日志，不重试
+                                                            ▼
+                                                  GET <地址>/event?s=<事件>
+```
+
+规则：
+
+- **归并在渲染层**：`sessionState` 只在渲染层是全的（本地钩子、内置 SDK、WSL/SSH 远端
+  daemon 的 `state` 事件都汇到这儿）；主进程的 tracker 看不到远端会话。
+- **只看活着的会话**：已关闭会话的陈旧 `completed` 不算（否则关掉一个跑完的会话，设备永远停在 done）。
+  会话列表里还没有的（刚新建）按活着算。
+- **"点开看过"不另判**：切到某会话时状态机已把 `completed/needs-confirm` 清成 `idle`（§3.3 前台切换），
+  所以"没点开看过"= 它还留在 `completed/needs-confirm`。
+- **设置**：`mochi: { enabled, url }`（应用设置，缺省关闭、地址空）。地址只认 `http(s)://`，
+  别的协议落盘时清空。设置弹窗里：开关 + 地址 + 「测试」（读设备 `/state`，不改画面，
+  用弹窗里正在填的地址，不必先保存）。保存后作废去重记录 → 立刻按当前状态重发一次对齐。
+- **设备不能影响应用**：请求全部 1 秒超时、失败即丢、不排队、不重试，永远不抛到会话事件流；
+  设备不在线是常态（关机/换网），主进程只记一次日志，恢复后再记。
+- **只碰两个接口**：`/event`（发事件）和 `/state`（测试）。`/wifi*` 等设备管理接口一律不调
+  （`/wifi/save` 把 Wi-Fi 密码放在 URL 里）。
+- 只用 4 个事件；设备一共认 13 个（`shared/mochi.ts` `MOCHI_EVENTS`，主进程按它校验，别的值不发）。
+- 已知限制：`done` 在设备上是一次性动画（文档说约 5 秒后回待机），cc2desk 不重复提醒——
+  状态不变不重发。设备离线期间的状态变化会丢，要等下一次变化才对齐。
+
+验证：`npm run typecheck`；`_pw/_t_mochi.ts`（归并规则 12 项）；
+`_pw/_dbg_mochi.cjs`（dev 实例 + 真机：设置弹窗走通、关闭不发、开启自动 sleep、测试连接、
+去重、未知事件、1 秒超时；`--live` 另跑真实会话看 coding/done/waiting，要花模型额度）。
 
 ## 4. IPC 契约总表（★=新增）
 
@@ -564,6 +608,7 @@ const [pendingPerms, setPendingPerms] = useState<Record<string, PermissionReques
 | ★`session:setPermissionMode` | r→m send | `(sessionId, mode)` | P2 |
 | ★`session:setModel` | r→m send | `(sessionId, model)` | P2 |
 | ★`session:supportedModels` | r→m invoke | `(sessionId)` → `string[]` | P2 |
+| ★`mochi:event` / ★`mochi:test` | r→m invoke | `(state)` → `{ok, sent, error?}`；`(url)` → `{ok, error?, state?}`（§3.6） | 后加 |
 | `pty:*` / `ws:*` / `files:*` / `settings:*` / `settingsFiles:*` / `commands:list` / `clipboard:*` / `hooks:fallback` / `hooks:notifyClick` | — | 不变 | 现有 |
 
 ---

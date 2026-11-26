@@ -79,7 +79,11 @@ contextBridge.exposeInMainWorld('cc2desk', {
     updateChannel?: string
     updateAutoCheck?: boolean
     updateAutoDownload?: boolean
+    mochi?: { enabled: boolean; url: string }
   }) => ipcRenderer.invoke('settings:set', patch),
+  // ClawdMochi 桌面状态灯：发事件（设备 GET /event?s=）/ 测连接（读 /state）。
+  mochiEvent: (state: string) => ipcRenderer.invoke('mochi:event', state),
+  mochiTest: (url: string) => ipcRenderer.invoke('mochi:test', url),
   // 自更新（DESIGN-UPDATE.md §5）：状态 / 检查 / 下载 / 重启并安装；状态变化由 main 推送。
   // updateGet 在"验证实例"里兼作新版的存活信号（渲染层挂载了才会调到）。
   updateGet: () => ipcRenderer.invoke('update:get'),

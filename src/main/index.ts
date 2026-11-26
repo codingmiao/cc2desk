@@ -22,6 +22,7 @@ import {
 import { listSkills } from './skills'
 import { listMcpServers } from './mcp'
 import { listAgents } from './agents'
+import { mochiSendEvent, mochiTest, mochiForget } from './mochi'
 import { wslProjectsRoot, wslHome } from './wsl'
 import { getSettings, loadSettings, updateSettings, type RemoteHostCfg } from './settings'
 import {
@@ -514,10 +515,16 @@ function registerIpc(): void {
     const prevKey = key(before)
     const prevAuto = before.updateAutoCheck
     const r = updateSettings(patch)
+    if (patch.mochi) mochiForget()
     // 更新服务器/通道变了 → 旧结论作废并重查；只是把自动检查打开 → 排一次延迟检查
     onSettingsChanged(key(r) !== prevKey || (r.updateAutoCheck && !prevAuto))
     return r
   })
+
+  // ClawdMochi 桌面状态灯（shared/mochi.ts + main/mochi.ts）：发事件 / 测连接。
+  // 都是 1 秒超时快速失败，永不抛到渲染层。
+  ipcMain.handle('mochi:event', (_e, state: string) => mochiSendEvent(state))
+  ipcMain.handle('mochi:test', (_e, url: string) => mochiTest(url))
 
   // 自更新（DESIGN-UPDATE.md §5）。
   // update:get 兼作"验证信号"：应用器拉起的验证实例里，renderer 挂载后发来这条 = 新版能跑。

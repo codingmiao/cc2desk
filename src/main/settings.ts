@@ -3,6 +3,7 @@
 //   refreshMs    会话列表轮询间隔（毫秒）。renderer 读走（setInterval），main 不关心。
 //   wslUsers     WSL 监听用户列表（空 = 只默认用户）。main 进程读走（listWorkspacesWsl 遍历）。
 //   defaultMode  打开会话的默认显示模式（'tui' | 'visual'，缺省 = 'tui'）。renderer 读走。
+//   mochi        ClawdMochi 桌面状态灯：{ enabled, url }。renderer 按会话状态归并后经 main/mochi.ts 发给设备。
 // 改 wslUsers 会 setMonitoredUsers（清 home 缓存，新增用户要重算 home）。
 // 改 refreshMs 是 renderer 侧动态生效（重设 interval）；wslUsers 也是动态生效（下次轮询就按新用户读）。
 import { app } from 'electron'
@@ -45,6 +46,12 @@ function saneHosts(v: unknown): RemoteHostCfg[] | null {
   return out
 }
 
+// ClawdMochi 桌面状态灯（shared/mochi.ts）：enabled 开关 + url 设备地址（http(s)）。
+export interface MochiCfg {
+  enabled: boolean
+  url: string
+}
+
 export interface AppSettings {
   refreshMs: number
   wslUsers: string[]
@@ -55,6 +62,8 @@ export interface AppSettings {
   updateChannel: string
   updateAutoCheck: boolean
   updateAutoDownload: boolean
+  // ClawdMochi 状态灯：缺省关闭、地址空（不发任何请求）。
+  mochi: MochiCfg
 }
 
 const DEFAULTS: AppSettings = {
@@ -65,7 +74,8 @@ const DEFAULTS: AppSettings = {
   updateServer: '',
   updateChannel: 'stable',
   updateAutoCheck: true,
-  updateAutoDownload: true
+  updateAutoDownload: true,
+  mochi: { enabled: false, url: '' }
 }
 
 // 自更新相关字段：只认类型正确的值。
@@ -74,6 +84,16 @@ function readUpdate(o: Record<string, unknown>): void {
   if (o.updateChannel === 'stable' || o.updateChannel === 'beta' || o.updateChannel === 'dev') settings.updateChannel = o.updateChannel
   if (typeof o.updateAutoCheck === 'boolean') settings.updateAutoCheck = o.updateAutoCheck
   if (typeof o.updateAutoDownload === 'boolean') settings.updateAutoDownload = o.updateAutoDownload
+}
+
+// ClawdMochi：地址只认 http(s)（不给别的协议留口），最长 500。
+function saneMochi(v: unknown): MochiCfg | null {
+  if (!v || typeof v !== 'object') return null
+  const o = v as Record<string, unknown>
+  if (typeof o.enabled !== 'boolean' || typeof o.url !== 'string') return null
+  let url = o.url.trim().slice(0, 500)
+  if (!/^https?:\/\/[^/\s]+/i.test(url)) url = ''
+  return { enabled: o.enabled, url }
 }
 
 let settings: AppSettings = { ...DEFAULTS }
@@ -97,6 +117,8 @@ export function loadSettings(): void {
     const rh = saneHosts(j.remoteHosts)
     if (rh) settings.remoteHosts = rh
     readUpdate(j)
+    const mo = saneMochi(j.mochi)
+    if (mo) settings.mochi = mo
   } catch {
     /* 文件不存在 / 损坏 → 用默认 */
   }
@@ -114,6 +136,8 @@ export function updateSettings(patch: Partial<AppSettings>): AppSettings {
   const rh = saneHosts(patch.remoteHosts)
   if (rh) settings.remoteHosts = rh
   readUpdate(patch as Record<string, unknown>)
+  const mo = saneMochi((patch as Record<string, unknown>).mochi)
+  if (mo) settings.mochi = mo
   try {
     fs.writeFileSync(settingsFile(), JSON.stringify(settings, null, 2), 'utf8')
   } catch {

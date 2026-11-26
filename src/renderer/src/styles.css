@@ -3798,6 +3798,30 @@ body {
   flex: 1;
   min-width: 0;
 }
+/* 设置弹窗：ClawdMochi 开关 + 地址 + 测试 一行 */
+.mochi-row {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  margin-top: 8px;
+}
+.mochi-row .mochi-on {
+  display: flex;
+  align-items: center;
+  gap: 4px;
+  white-space: nowrap;
+  margin: 0;
+}
+.mochi-row input:not([type='checkbox']) {
+  flex: 1;
+  min-width: 0;
+}
+.mochi-test-msg.ok {
+  color: var(--c2d-ok);
+}
+.mochi-test-msg.err {
+  color: var(--c2d-err);
+}
 /* WSL 目录简单导航器 */
 .wsl-nav {
   position: fixed;
