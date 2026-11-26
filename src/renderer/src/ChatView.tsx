@@ -2189,7 +2189,8 @@ export function ChatView({
     setInput(text)
     requestAnimationFrame(() => {
       const t = taRef.current
-      if (t) {
+      // rAF 被节流（窗口被遮挡）时可能晚到：用户已经改了内容就别再把光标拽到行尾
+      if (t && t.value === text) {
         t.focus()
         const n = text.length
         t.setSelectionRange(n, n)
@@ -2256,6 +2257,7 @@ export function ChatView({
       setInput(next)
       const pos = s + 1
       requestAnimationFrame(() => {
+        if (ta.value !== next) return // 同上：内容已变就不动光标
         ta.focus()
         ta.setSelectionRange(pos, pos)
       })
