@@ -635,6 +635,7 @@ const [pendingPerms, setPendingPerms] = useState<Record<string, PermissionReques
 | WSL 老会话 `mode:'visual'` | 读时回退终端 + 一次性提示（§2.7-3），sidecar 不改写 |
 | renderer 刷新（dev 热重载） | LiveSession 在 main，不丢；renderer 重挂后经 isLive/startSessionIdle 幂等恢复（现状机制，SDK 路径同语义） |
 | **原生 `window.confirm` 之后输入框打不了字**（2026-11-26 实测，Win10 + 中文输入法） | Electron 把 `window.confirm` 转成原生 TaskDialog（独立线程、以主窗口为 owner）。它关闭后主窗口只剩 keydown/keyup、不再产生字符输入（keypress/beforeinput/input 全无），`document.hasFocus()` / `activeElement` / OS 前台都正常；点输入框、关会话重开都没用，几十秒后自行恢复。**渲染层一律禁止 `window.confirm / alert / prompt`**，确认框统一用 `renderer/src/confirm.tsx` 的 `await confirm(msg)`（HTML 实现，独立 React root）。原生文件夹选择器（`dialog.showOpenDialog`）实测不触发 |
+| **WSL 侧以用户身份写文件写到了 exe 目录**（2026-11-26 发现：安装目录里 9 个名为 `\\wsl.localhost\kali-linux\…\x.jsonl` 的文件，共 683MB） | `uncToLinux` 只认正斜杠 UNC，而调用方传的都是 `path.join` 的结果（反斜杠），原样进了 bash 单引号 = 一个"名字里带反斜杠的相对路径"，`cat >` 落在 WSL 继承的进程 cwd（exe 目录）且退出码 0。于是 WSL 会话的**复制会话 / 迁移工作区 / 迁移用户**全部"假成功"：副本没进项目目录（只剩 sidecar），迁移时目标没写、源没删、cwd 没改写。修复：`uncToLinux` 先把反斜杠归一，认不出返回 `undefined`；storage.ts 的三个 WSL 写/删/建目录 helper 经 `toLinuxAbs` **非绝对路径直接抛错**。规则：交给远端 shell 的路径必须先校验是绝对路径 |
 
 ---
 

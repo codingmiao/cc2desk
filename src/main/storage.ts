@@ -103,19 +103,26 @@ async function exists(p: string): Promise<boolean> {
 // 仅 WSL 用；Windows 侧仍走 9P（Windows 无此属主问题）。
 
 // 以目标用户身份在 WSL 内写一个文件（stdin 喂内容）。返回是否成功。
+// 路径必须是绝对 Linux 路径：认不出就抛，绝不把相对路径交给 bash（相对路径 = 写到进程 cwd）。
+function toLinuxAbs(uncPath: string): string {
+  const p = uncToLinux(uncPath)
+  if (!p || !p.startsWith('/')) throw new Error(`不是 WSL 的 UNC 路径：${uncPath}`)
+  return p
+}
+
 async function wslWriteFileAsUser(uncPath: string, content: string, user: string): Promise<boolean> {
-  const r = await wslExecAsUser(user, `cat > ${shQuote(uncToLinux(uncPath))}`, content)
+  const r = await wslExecAsUser(user, `cat > ${shQuote(toLinuxAbs(uncPath))}`, content)
   return r.code === 0
 }
 
 // 以目标用户身份在 WSL 内删一个文件（幂等）。
 async function wslUnlinkAsUser(uncPath: string, user: string): Promise<void> {
-  await wslExecAsUser(user, `rm -f ${shQuote(uncToLinux(uncPath))}`)
+  await wslExecAsUser(user, `rm -f ${shQuote(toLinuxAbs(uncPath))}`)
 }
 
 // 以目标用户身份在 WSL 内建目录（幂等）。
 async function wslMkdirAsUser(uncPath: string, user: string): Promise<void> {
-  await wslExecAsUser(user, `mkdir -p ${shQuote(uncToLinux(uncPath))}`)
+  await wslExecAsUser(user, `mkdir -p ${shQuote(toLinuxAbs(uncPath))}`)
 }
 
 // 冲突判定：目标已有同名文件时，size+mtime 相同 = 同一份（留目标、删源）；

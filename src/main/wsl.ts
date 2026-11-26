@@ -86,9 +86,14 @@ export async function wslProjectsRoot(user?: string): Promise<string | undefined
 // UNC 路径 → WSL 内 Linux 路径（//wsl.localhost/<distro>/<rest> → /<rest>）。
 // 9P/UNC 写入的文件属主固定是 root（实测），claude 以普通用户跑时写不了 → /compact EACCES。
 // 所以"写 jsonl"这类要 claude 能原地重写的操作，改走 wslExecAsUser 在 WSL 内以目标用户身份落盘。
-export function uncToLinux(unc: string): string {
-  const m = unc.match(/^\/\/wsl\.localhost\/[^/]+\/(.*)$/)
-  return m ? '/' + m[1] : unc
+// 调用方传进来的都是 path.join 的结果（Windows 上分隔符是反斜杠：\\wsl.localhost\<distro>\...），
+// 所以先把反斜杠归一成正斜杠再匹配。之前只认正斜杠形式，反斜杠 UNC 原样返回，进了 bash 的单引号
+// 就成了一个"名字里带反斜杠的相对路径"——cat > 落在进程 cwd（exe 目录），写到 app 安装目录里
+// 一堆 100MB+ 的假 jsonl，而真正的目标文件根本没写。认不出 UNC 时返回 undefined，让调用方直接报错。
+export function uncToLinux(unc: string): string | undefined {
+  const norm = unc.replace(/\\/g, '/')
+  const m = norm.match(/^\/\/wsl(?:\.localhost|\$)\/[^/]+\/(.*)$/)
+  return m ? '/' + m[1] : undefined
 }
 
 // 在 WSL 内以指定用户身份跑一条 bash 命令（stdin 喂数据，stdout 收结果）。
