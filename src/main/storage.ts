@@ -1,10 +1,21 @@
 // 读取 ~/.claude/projects/ 下的会话存储（jsonl）。
 // 真相源就是 jsonl 文件，这里只负责"列目录"和"解析历史"。
 import { promises as fs } from 'fs'
+import { randomBytes } from 'crypto'
 import path from 'path'
-import { wslProjectsRoot, effectiveMonitoredUsers, uncToLinux, wslExecAsUser, shQuote } from './wsl'
+import { wslDistro, wslProjectsRoot, effectiveMonitoredUsers, uncToLinux, wslExecAsUser, shQuote } from './wsl'
 import type { HostKind, Workspace } from '../shared/types'
-import { readHead, sidecarPath, readSessionMeta, listWorkspacesIn, projectsRoot } from './pure/projects'
+import {
+  readHead,
+  HEAD_BYTES,
+  sidecarPath,
+  readSessionMeta,
+  listWorkspacesIn,
+  projectsRoot,
+  planDumpReads,
+  listWorkspacesFromDump,
+  type DumpEntry
+} from './pure/projects'
 import { copySessionPure } from './pure/session-meta'
 
 // ↑ 上面 import 的纯函数（readHead/sidecarPath/readSessionMeta/listWorkspacesIn/projectsRoot）
@@ -313,16 +324,207 @@ export async function listWorkspaces(liveIds: Set<string>, poll: boolean): Promi
 
 // WSL 工作区：遍历每个监听用户，读各自的 projects 根（UNC），合并。
 // 监听用户列表为空 → 只读默认用户。无 WSL/发行版时对应 root 为 undefined，跳过。
+// UNC 读不到（9P 共享 \\wsl.localhost 坏掉时所有路径都报 UNKNOWN，实测 VM 跑了几天后会出现，
+// wsl --shutdown 后恢复）→ 不再静默返回空：改用 wsl 命令在 WSL 内列目录（listWslViaExec），
+// 让 WSL 会话仍然能列出来；并在 getWslIssue() 留一条提示给侧栏。
 export async function listWorkspacesWsl(liveIds: Set<string>, poll: boolean): Promise<Workspace[]> {
   const all: Workspace[] = []
+  let issue: string | null = null
+  const hasDistro = !!(await wslDistro())
   for (const u of effectiveMonitoredUsers()) {
     const root = await wslProjectsRoot(u)
-    if (!root) continue
-    all.push(...(await listWorkspacesIn(root, liveIds, 'wsl', poll, u)))
+    if (!root) {
+      // 有发行版却取不到 $HOME：WSL 卡住 / 正在冷启动，下轮再试
+      if (hasDistro && !issue) issue = ISSUE_WSL_HUNG
+      continue
+    }
+    // 测试钩子：UNC 明明是好的也要走降级路径（E2E 验证降级列举和侧栏提示；平时不设）。
+    if (!FORCE_WSL_FALLBACK && (await uncDirReadable(root))) {
+      all.push(...(await listWorkspacesIn(root, liveIds, 'wsl', poll, u)))
+      continue
+    }
+    const r = await listWslViaExec(u, root, liveIds, poll)
+    if (!issue) issue = r.ok ? ISSUE_FALLBACK_OK : ISSUE_FALLBACK_FAIL
+    all.push(...r.workspaces)
   }
+  wslIssue = issue
   // 跨用户按最近活动排序
   all.sort((a, b) => (b.sessions[0]?.mtime ?? 0) - (a.sessions[0]?.mtime ?? 0))
   return all
+}
+
+// ---- WSL 降级列举 + 侧栏提示 ----
+
+const FORCE_WSL_FALLBACK = process.env.CC2DESK_WSL_FORCE_FALLBACK === '1'
+
+let wslIssue: string | null = null
+// 最近一轮列举里 WSL 侧的异常（侧栏横幅用）。null = 一切正常 / 本机没有 WSL。
+export function getWslIssue(): string | null {
+  return wslIssue
+}
+
+// 最近一轮降级读取的统计（按用户；排障用：要读几个 / 读回几个 / 输出大小 / 两条命令各花多久）
+export const dumpStats = new Map<string, { entries: number; need: number; got: number; outBytes: number; code: number; missing: string[]; msList: number; msRead: number }>()
+
+const ISSUE_FALLBACK_OK =
+  'WSL 会话目录通过 \\\\wsl.localhost 读不到，已改用 wsl 命令列出。会话可以打开和使用，但文件树、改名、迁移等依赖该共享的功能会受影响。重启 WSL 可恢复：wsl --shutdown'
+const ISSUE_FALLBACK_FAIL = 'WSL 会话目录读不到（\\\\wsl.localhost 和 wsl 命令都失败），WSL 会话暂时列不出来。重启 WSL 可恢复：wsl --shutdown'
+const ISSUE_WSL_HUNG = 'WSL 没有响应（取不到 $HOME），WSL 会话暂时列不出来。重启 WSL 可恢复：wsl --shutdown'
+
+// UNC 探测超时：共享"卡住"而不是"报错"时 stat 会挂住，不能让 5s 轮询跟着挂死。
+const UNC_PROBE_MS = 8000
+// 降级命令超时：find 只列两层，正常 1s 内返回；给到 20s 留冷启动余量。
+const DUMP_TIMEOUT_MS = 20000
+// 降级命令失败后（超时 / 非 0 退出）的重试间隔：WSL 卡死时每次轮询都 spawn 一个要等满超时的
+// wsl.exe，会堆积。间隔内直接用上一次成功的结果。
+const DUMP_BACKOFF_MS = 30000
+
+// 清单：projects 根下两层的 jsonl + sidecar，tab 分隔 相对路径(目录/文件) / mtime(s) / size。
+// exit 3 = 该用户没有 projects 目录。
+const DUMP_LIST_CMD =
+  'cd "$HOME/.claude/projects" 2>/dev/null || exit 3\n' +
+  "find . -mindepth 2 -maxdepth 2 \\( -name '*.jsonl' -o -name '*.cc2desk.json' \\) -printf '%P\\t%T@\\t%s\\n'"
+
+// 取各文件头部：stdin = 相对路径列表（每行一个），每个文件前打一行带随机 token 的标记，调用方按标记切分。
+// token 每次随机：jsonl 内容里不可能碰巧出现"换行 + 标记 + 本次 token"，切分不会被正文干扰。
+const dumpReadCmd = (token: string): string =>
+  'cd "$HOME/.claude/projects" 2>/dev/null || exit 3\n' +
+  'while IFS= read -r f; do\n' +
+  '  [ -n "$f" ] || continue\n' +
+  `  printf '\\n%s\\n' '@@@MARK:${token}:'"$f"\n` +
+  `  head -c ${HEAD_BYTES} -- "$f" 2>/dev/null || true\n` +
+  'done'
+
+const lastDump = new Map<string, Workspace[]>() // 用户 → 上一次成功的降级结果（失败/退避期间沿用）
+const backoffUntil = new Map<string, number>()
+const inflight = new Map<string, Promise<{ ok: boolean; workspaces: Workspace[] }>>()
+
+// 同一 root 同时只留一个探测在飞：共享"卡住"时 stat 要等满超时，5s 轮询叠上来会让挂起的 stat
+// 在 libuv 线程池里堆积、饿死别的 fs 操作。后来的调用共用同一个探测结果。
+const probeInflight = new Map<string, Promise<boolean>>()
+
+function uncDirReadable(root: string): Promise<boolean> {
+  const running = probeInflight.get(root)
+  if (running) return running
+  const p = (async () => {
+    let timer: NodeJS.Timeout | undefined
+    try {
+      const st = await Promise.race([
+        fs.stat(root),
+        new Promise<null>((r) => {
+          timer = setTimeout(() => r(null), UNC_PROBE_MS)
+        })
+      ])
+      return !!st && st.isDirectory()
+    } catch {
+      return false
+    } finally {
+      if (timer) clearTimeout(timer)
+      probeInflight.delete(root)
+    }
+  })()
+  probeInflight.set(root, p)
+  return p
+}
+
+function parseDumpListing(stdout: string): DumpEntry[] {
+  const out: DumpEntry[] = []
+  for (const line of stdout.split('\n')) {
+    const t = line.trim()
+    if (!t) continue
+    const parts = t.split('\t')
+    if (parts.length < 3) continue // wsl.exe 自己的提示行等
+    const [rel, mt, size] = parts
+    const slash = rel.indexOf('/')
+    if (slash <= 0 || slash === rel.length - 1) continue // 不是 目录/文件
+    const dir = rel.slice(0, slash)
+    const file = rel.slice(slash + 1)
+    if (dir.split('/').includes('..') || file.split('/').includes('..')) continue
+    // 与 fs.stat().mtimeMs 同口径（毫秒，带小数）；deadCache 的比对容差见 planDumpReads
+    const mtime = parseFloat(mt) * 1000
+    if (!Number.isFinite(mtime)) continue
+    out.push({ dir, file, mtime, size: Number.parseInt(size, 10) || 0 })
+  }
+  return out
+}
+
+// 按标记切分取回的头部文本：相对路径 → 文本（jsonl = 头 64KB，sidecar = 全文）。
+export function parseDumpTexts(stdout: string, token: string): Map<string, string> {
+  const texts = new Map<string, string>()
+  const sep = `\n@@@MARK:${token}:`
+  const pieces = stdout.split(sep)
+  for (let i = 1; i < pieces.length; i++) {
+    const p = pieces[i]
+    const nl = p.indexOf('\n')
+    if (nl < 0) continue
+    texts.set(p.slice(0, nl), p.slice(nl + 1))
+  }
+  return texts
+}
+
+// live 标记按当前 liveIds 重算（沿用的旧结果里 live 可能过期）
+function relive(ws: Workspace[], liveIds: Set<string>): Workspace[] {
+  return ws.map((w) => ({ ...w, sessions: w.sessions.map((s) => ({ ...s, live: liveIds.has(s.sessionId) })) }))
+}
+
+async function listWslViaExec(
+  u: string,
+  root: string,
+  liveIds: Set<string>,
+  poll: boolean
+): Promise<{ ok: boolean; workspaces: Workspace[] }> {
+  const running = inflight.get(u)
+  if (running) return running
+  const p = (async () => {
+    if (Date.now() < (backoffUntil.get(u) ?? 0)) return { ok: false, workspaces: relive(lastDump.get(u) ?? [], liveIds) }
+    const cached = () => ({ ok: false, workspaces: relive(lastDump.get(u) ?? [], liveIds) })
+    const t0 = Date.now()
+    const listing = await wslExecAsUser(u, DUMP_LIST_CMD, undefined, DUMP_TIMEOUT_MS)
+    const msList = Date.now() - t0
+    if (listing.code === 3) {
+      // 该用户没有 projects 目录：真的没有会话，不算异常
+      lastDump.delete(u)
+      return { ok: true, workspaces: [] }
+    }
+    if (listing.code !== 0) {
+      backoffUntil.set(u, Date.now() + DUMP_BACKOFF_MS)
+      return cached()
+    }
+    const entries = parseDumpListing(listing.stdout)
+    const need = planDumpReads(root, entries, liveIds, poll)
+    const texts = new Map<string, string>()
+    if (need.length > 0) {
+      const token = randomBytes(8).toString('hex')
+      // 末尾必须补换行：read 读到没有换行结尾的最后一行时返回非 0，while 循环体不执行，最后一个文件会被漏掉。
+      const t1 = Date.now()
+      const r = await wslExecAsUser(u, dumpReadCmd(token), need.join('\n') + '\n', DUMP_TIMEOUT_MS)
+      const msRead = Date.now() - t1
+      for (const [k, v] of parseDumpTexts(r.stdout, token)) texts.set(k, v)
+      dumpStats.set(u, {
+        entries: entries.length,
+        need: need.length,
+        got: texts.size,
+        outBytes: r.stdout.length,
+        code: r.code,
+        missing: need.filter((k) => !texts.has(k)).slice(0, 5),
+        msList,
+        msRead
+      })
+      if (r.code !== 0) {
+        backoffUntil.set(u, Date.now() + DUMP_BACKOFF_MS)
+        return cached()
+      }
+    }
+    const workspaces = listWorkspacesFromDump(root, liveIds, 'wsl', poll, u, entries, texts)
+    lastDump.set(u, workspaces)
+    return { ok: true, workspaces }
+  })()
+  inflight.set(u, p)
+  try {
+    return await p
+  } finally {
+    inflight.delete(u)
+  }
 }
 
 // parseEvent / computeTurnMetrics moved to pure/parse.ts; listCommands / readHistory /

@@ -625,21 +625,30 @@ export default function App(): JSX.Element {
   // 避免每 5s 无条件重渲 App+Sidebar+ChatView（新数组引用 → 整棵重渲）。数据没变时跳过是安全的：
   // 任何真实变化（新会话 / live 状态 / 标题 / mtime）都会改签名 → 正常更新。
   const wsSigRef = useRef<string>('')
+  // WSL 目录读不到时的降级提示（侧栏横幅）。签名去重之前先取：列表没变时提示也可能变了
+  // （比如 WSL 的共享刚坏掉 / 刚恢复）。
+  const [wslIssue, setWslIssue] = useState<string | null>(null)
+  const pullWslIssue = useCallback(async () => {
+    const issue: string | null = await api.wslIssue()
+    setWslIssue((prev) => (prev === issue ? prev : issue))
+  }, [])
   const refresh = useCallback(async () => {
     const ws = await api.listWorkspaces(true)
+    void pullWslIssue()
     const sig = JSON.stringify(ws)
     if (sig === wsSigRef.current) return
     wsSigRef.current = sig
     setWorkspaces(ws)
-  }, [])
+  }, [pullWslIssue])
   // 手动刷新 / 变更后：poll=false，全量重读并重建死会话缓存（rename/saveMeta 改了死会话的
   // sidecar，poll=true 会吃旧缓存，所以变更后的刷新必须走全量）。同步更新签名，让后续轮询
   // 以它为基线比较（否则轮询会拿旧签名比，多渲一次）。
   const refreshFull = useCallback(async () => {
     const ws = await api.listWorkspaces(false)
+    void pullWslIssue()
     wsSigRef.current = JSON.stringify(ws)
     setWorkspaces(ws)
-  }, [])
+  }, [pullWslIssue])
 
   // 重启某会话的进程（settings 文件 / 额外参数变了才需要——它们只在 spawn 时读，
   // 改完不重启，活着的进程继续用老配置，用户会觉得"没生效"）。
@@ -1913,6 +1922,7 @@ export default function App(): JSX.Element {
           onBatchClose={onBatchClose}
           onBatchDelete={onBatchDelete}
           sessionState={sessionState}
+          wslIssue={wslIssue}
         />
         <div className="main-area">
           {/* 内置视图：当前会话在终端时隐藏（不卸载，保留输入/滚动状态） */}

@@ -7,6 +7,7 @@
 // 侧边栏遍历每个监听用户读各自的 ~/.claude/projects；每个会话记住自己的 wslUser（sidecar），
 // 起 claude / 定位会话文件都按该会话的用户，不再用全局单值（修掉"resume 用错用户"的 bug）。
 import { execFile, spawn } from 'child_process'
+import { StringDecoder } from 'string_decoder'
 import { promisify } from 'util'
 
 const sleep = (ms: number) => new Promise<void>((r) => setTimeout(r, ms))
@@ -122,11 +123,16 @@ export function wslExecAsUser(
       let out = ''
       let err = ''
       let done = false
+      // 按 utf8 增量解码：中文等多字节字符可能被切在两个 chunk 之间，逐 chunk toString 会出乱码
+      // （降级列举取回的会话标题里有中文）。
+      const outDec = new StringDecoder('utf8')
+      const errDec = new StringDecoder('utf8')
       const finish = (r: { code: number; stdout: string; stderr: string }) => {
         if (done) return
         done = true
         clearTimeout(t)
-        resolve(r)
+        out += outDec.end()
+        resolve({ code: r.code, stdout: out, stderr: r.stderr + errDec.end() })
       }
       const t = setTimeout(() => {
         try {
@@ -136,8 +142,8 @@ export function wslExecAsUser(
         }
         finish({ code: 1, stdout: out, stderr: err + `\nwsl exec 超时（${Math.round(timeoutMs / 1000)}s）` })
       }, timeoutMs)
-      p.stdout.on('data', (c: Buffer) => (out += c.toString('utf8')))
-      p.stderr.on('data', (c: Buffer) => (err += c.toString('utf8')))
+      p.stdout.on('data', (c: Buffer) => (out += outDec.write(c)))
+      p.stderr.on('data', (c: Buffer) => (err += errDec.write(c)))
       p.on('error', (e) => finish({ code: 1, stdout: out, stderr: err + String(e.message) }))
       p.on('close', (code) => finish({ code: code ?? 1, stdout: out, stderr: err }))
       const si = p.stdin

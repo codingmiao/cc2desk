@@ -35,33 +35,43 @@ function titleText(c: unknown): string | null {
 // 原来 readTitle / readCwd 各读一遍 64KB 头（两次 IO）；合并成一次读，省一半 IO。
 // WSL 走 UNC（9P）时每次读都跨边界，这很关键。
 export async function readHead(file: string): Promise<{ title: string; cwd?: string }> {
+  return parseHead(await readHeadText(file))
+}
+
+// 读文件头 64KB（utf8 文本）。降级列举（wsl 命令取头部）与这里取的是同一份数据。
+export async function readHeadText(file: string): Promise<string> {
   const fh = await fs.open(file, 'r')
   try {
-    const buf = Buffer.alloc(64 * 1024)
+    const buf = Buffer.alloc(HEAD_BYTES)
     const { bytesRead } = await fh.read(buf, 0, buf.length, 0)
-    const text = buf.toString('utf8', 0, bytesRead)
-    let title = '(无标题)'
-    let cwd: string | undefined
-    for (const line of text.split('\n')) {
-      if (!line.trim()) continue
-      let ev: any
-      try {
-        ev = JSON.parse(line)
-      } catch {
-        continue
-      }
-      if (!cwd && typeof ev.cwd === 'string' && ev.cwd) cwd = ev.cwd
-      // 压缩续接后的新 jsonl 第一条 user 就是摘要（"This session is being continued…"）→ 跳过，不当标题
-      if (title === '(无标题)' && ev.type === 'user' && ev.message?.role === 'user' && !ev.isMeta && !isCompactSummary(ev)) {
-        const t = titleText(ev.message.content)
-        if (t) title = t
-      }
-      if (cwd && title !== '(无标题)') break // 两个都拿到，提前停
-    }
-    return { title, cwd }
+    return buf.toString('utf8', 0, bytesRead)
   } finally {
     await fh.close()
   }
+}
+export const HEAD_BYTES = 64 * 1024
+
+// 从 jsonl 头部文本算 title + cwd（见上方 readHead 的说明）。
+export function parseHead(text: string): { title: string; cwd?: string } {
+  let title = '(无标题)'
+  let cwd: string | undefined
+  for (const line of text.split('\n')) {
+    if (!line.trim()) continue
+    let ev: any
+    try {
+      ev = JSON.parse(line)
+    } catch {
+      continue
+    }
+    if (!cwd && typeof ev.cwd === 'string' && ev.cwd) cwd = ev.cwd
+    // 压缩续接后的新 jsonl 第一条 user 就是摘要（"This session is being continued…"）→ 跳过，不当标题
+    if (title === '(无标题)' && ev.type === 'user' && ev.message?.role === 'user' && !ev.isMeta && !isCompactSummary(ev)) {
+      const t = titleText(ev.message.content)
+      if (t) title = t
+    }
+    if (cwd && title !== '(无标题)') break // 两个都拿到，提前停
+  }
+  return { title, cwd }
 }
 
 // 死会话缓存：key = jsonl 全路径 → 冻结的 meta（live 每次从内存算，不进缓存）。
@@ -69,6 +79,44 @@ export async function readHead(file: string): Promise<{ title: string; cwd?: str
 // 手动刷新 / 变更后（poll=false）全量重读并重建缓存。
 // 死会话的字段在进程死后就冻结了，所以缓存值一直有效，直到文件被删（readdir 不再列出）或会话重新变 live（重读覆盖）。
 const deadCache = new Map<string, Omit<SessionMeta, 'live'>>()
+
+// 一条会话的 meta（live 由调用方补）。head / side 是 jsonl 头部与 sidecar 的文本，
+// null = 没读到（文件没了 / 无权限）——能算多少算多少，与"stat 成功、读头失败"的老行为一致。
+function buildMeta(
+  sessionId: string,
+  mtime: number,
+  size: number,
+  host: HostKind,
+  wslUser: string | undefined,
+  head: string | null,
+  side: string | null
+): Omit<SessionMeta, 'live'> {
+  let title = sessionId.slice(0, 8)
+  let cwd: string | undefined
+  if (head !== null) {
+    const h = parseHead(head)
+    title = h.title
+    cwd = h.cwd
+  }
+  // sidecar 覆盖：用户自定义标题 + 额外参数 + settings 文件路径 + 完全权限 + 预算上限 + 显示模式 + 旁聊隐藏
+  const custom = side === null ? {} : parseSidecar(side)
+  if (custom.title) title = custom.title
+  return {
+    sessionId,
+    title,
+    mtime,
+    size,
+    cwd,
+    host,
+    wslUser,
+    extraArgs: custom.extraArgs,
+    settingsPath: custom.settingsPath,
+    fullPermissions: custom.fullPermissions,
+    maxBudgetUsd: custom.maxBudgetUsd,
+    mode: custom.mode,
+    side: custom.side
+  }
+}
 
 export async function listSessionsIn(
   dir: string,
@@ -96,53 +144,131 @@ export async function listSessionsIn(
     }
     let mtime = 0
     let size = 0
-    let title = sessionId.slice(0, 8)
-    let cwd: string | undefined
-    let extraArgs: string[] | undefined
-    let settingsPath: string | undefined
-    let fullPermissions: boolean | undefined
-    let maxBudgetUsd: number | undefined
-    let mode: 'tui' | 'visual' | undefined
-    let side: boolean | undefined
+    let head: string | null = null
+    let side: string | null = null
     try {
       const st = await fs.stat(full)
       mtime = st.mtimeMs
       size = st.size
-      const head = await readHead(full)
-      title = head.title
-      cwd = head.cwd
-      // sidecar 覆盖：用户自定义标题 + 额外参数 + settings 文件路径 + 完全权限 + 预算上限 + 显示模式 + 旁聊隐藏
-      const custom = await readSessionMeta(dir, sessionId)
-      if (custom.title) title = custom.title
-      extraArgs = custom.extraArgs
-      settingsPath = custom.settingsPath
-      fullPermissions = custom.fullPermissions
-      maxBudgetUsd = custom.maxBudgetUsd
-      mode = custom.mode
-      side = custom.side
+    } catch {
+      /* 文件在但 stat 不到（被删 / 无权限）：按老行为留着，标题回落到 id 前 8 位 */
+    }
+    try {
+      head = await readHeadText(full)
     } catch {
       /* ignore */
     }
-    const meta: Omit<SessionMeta, 'live'> = {
-      sessionId,
-      title,
-      mtime,
-      size,
-      cwd,
-      host,
-      wslUser,
-      extraArgs,
-      settingsPath,
-      fullPermissions,
-      maxBudgetUsd,
-      mode,
-      side
+    try {
+      side = await fs.readFile(sidecarPath(dir, sessionId), 'utf8')
+    } catch {
+      side = null // 没有 sidecar / 读不到 → 用 jsonl 推导
     }
+    const meta = buildMeta(sessionId, mtime, size, host, wslUser, head, side)
     deadCache.set(full, meta)
     out.push({ ...meta, live })
   }
   out.sort((a, b) => b.mtime - a.mtime)
   return out
+}
+
+// ---- 降级列举（WSL 的 UNC 共享 \\wsl.localhost 读不到时）----
+// 调用方用 wsl 命令把 projects 根下的"文件清单 + 各文件头部"取回来，这里按同一套规则算 meta。
+// deadCache 与正常路径共用（key 同为 UNC 全路径），所以 UNC 恢复前后、降级期间多次轮询都不会重复读。
+
+export interface DumpEntry {
+  dir: string // projects 根下的目录名
+  file: string // 目录下的文件名（*.jsonl / *.cc2desk.json）
+  mtime: number // ms
+  size: number
+}
+
+// 降级列举里哪些文件要取头部：live 会话 / 没缓存 / mtime 或 size 变了的 jsonl；sidecar 很小且
+// 改名只动它，一律重取。返回相对 projects 根的路径（dir/file）。
+export function planDumpReads(root: string, entries: DumpEntry[], liveIds: Set<string>, poll: boolean): string[] {
+  const need: string[] = []
+  for (const e of entries) {
+    if (!e.file.endsWith('.cc2desk.json')) {
+      if (poll) {
+        const sessionId = e.file.replace(/\.jsonl$/, '')
+        const cached = deadCache.get(path.join(root, e.dir, e.file))
+        // mtime 容差 2ms：UNC 路径（fs.stat）与降级路径（find %T@）的小数位可能差一点
+        if (!liveIds.has(sessionId) && cached && Math.abs(cached.mtime - e.mtime) < 2 && cached.size === e.size) continue
+      }
+    }
+    need.push(`${e.dir}/${e.file}`)
+  }
+  return need
+}
+
+export function listWorkspacesFromDump(
+  root: string,
+  liveIds: Set<string>,
+  host: HostKind,
+  poll: boolean,
+  wslUser: string | undefined,
+  entries: DumpEntry[],
+  texts: Map<string, string> // 相对路径 → 文件文本（jsonl = 头 64KB，sidecar = 全文）
+): Workspace[] {
+  const byDir = new Map<string, SessionMeta[]>()
+  for (const e of entries) {
+    if (!e.file.endsWith('.jsonl')) continue // sidecar 只是 meta 来源，不是会话
+    const sessionId = e.file.replace(/\.jsonl$/, '')
+    const full = path.join(root, e.dir, e.file)
+    const rel = `${e.dir}/${e.file}`
+    const live = liveIds.has(sessionId)
+    if (poll && !live && deadCache.has(full)) {
+      const list = byDir.get(e.dir) ?? []
+      list.push({ ...deadCache.get(full)!, live: false, host, wslUser })
+      byDir.set(e.dir, list)
+      continue
+    }
+    const sideRel = `${e.dir}/${sessionId}.cc2desk.json`
+    const side = entries.some((x) => x.dir === e.dir && x.file === `${sessionId}.cc2desk.json`) ? texts.get(sideRel) ?? null : null
+    const meta = buildMeta(sessionId, e.mtime, e.size, host, wslUser, texts.get(rel) ?? null, side)
+    deadCache.set(full, meta)
+    const list = byDir.get(e.dir) ?? []
+    list.push({ ...meta, live })
+    byDir.set(e.dir, list)
+  }
+  return assembleWorkspaces(
+    host,
+    wslUser,
+    [...byDir].map(([name, sessions]) => ({ name, sessions: sessions.sort((a, b) => b.mtime - a.mtime) }))
+  )
+}
+
+// 目录 → 会话 的列表收成工作区（side 隐藏 / 孤儿过滤 / 最近活动排序），fs 路径与降级路径共用。
+function assembleWorkspaces(host: HostKind, wslUser: string | undefined, dirs: { name: string; sessions: SessionMeta[] }[]): Workspace[] {
+  const workspaces: Workspace[] = []
+  for (const { name, sessions: raw } of dirs) {
+    // Side Chat 隐藏会话（sidecar side:true）不进侧栏（jsonl 留在磁盘但永不显示）
+    let sessions = raw.filter((s) => !s.side)
+    // Windows 根里出现 Linux cwd 的会话是"存错根"的孤儿（真正归属 WSL 根，
+    // 常见于早期 SSH 实验留下的 ssh-<id> 目录）。从 Windows 列表去掉：
+    // 既避免和 WSL 列表重复，也避免被当成 Windows 会话去驱动（Linux cwd 会让 cmd.exe ENOENT）。
+    if (host === 'windows') {
+      sessions = sessions.filter((s) => !s.cwd || /^[A-Za-z]:[\\/]/.test(s.cwd))
+    }
+    if (sessions.length === 0) continue
+    // 真实 cwd 取最近一条会话里读到的（sessions 已按 mtime 倒序）
+    const cwd = sessions.find((s) => s.cwd)?.cwd ?? name
+    workspaces.push({
+      // wsl 的 id 带用户（wsl:<user>:<dir>，user 空 = 默认用户），同一目录在不同用户下不冲突。
+      id: host === 'wsl' ? `wsl:${wslUser ?? ''}:${name}` : `${host}:${name}`,
+      host,
+      dir: name,
+      cwd,
+      label: path.basename(cwd) || name,
+      sessions
+    })
+  }
+  // 按最近活动排序
+  workspaces.sort((a, b) => {
+    const am = a.sessions[0]?.mtime ?? 0
+    const bm = b.sessions[0]?.mtime ?? 0
+    return bm - am
+  })
+  return workspaces
 }
 
 // 用户自定义标题的 sidecar：<dir>/<sessionId>.cc2desk.json。
@@ -165,7 +291,16 @@ export type SidecarMeta = {
 // 读整个 sidecar。sidecar 不存在 / 损坏 → 空对象。
 export async function readSessionMeta(dir: string, sessionId: string): Promise<SidecarMeta> {
   try {
-    const text = await fs.readFile(sidecarPath(dir, sessionId), 'utf8')
+    return parseSidecar(await fs.readFile(sidecarPath(dir, sessionId), 'utf8'))
+  } catch {
+    return {}
+  }
+}
+
+// 从 sidecar 文本解析我们自己的字段（降级列举从 WSL 内取到的是同一份文本）。
+// 损坏 → 空对象。
+export function parseSidecar(text: string): SidecarMeta {
+  try {
     const obj = JSON.parse(text)
     const out: SidecarMeta = {}
     if (typeof obj.title === 'string' && obj.title) out.title = obj.title
@@ -192,45 +327,18 @@ export async function listWorkspacesIn(
   poll: boolean,
   wslUser?: string
 ): Promise<Workspace[]> {
-  let dirs: Dirent[]
+  let listing: Dirent[]
   try {
-    dirs = await fs.readdir(root, { withFileTypes: true })
+    listing = await fs.readdir(root, { withFileTypes: true })
   } catch {
     return []
   }
-  const workspaces: Workspace[] = []
-  for (const d of dirs) {
+  const dirs: { name: string; sessions: SessionMeta[] }[] = []
+  for (const d of listing) {
     if (!d.isDirectory()) continue
-    const dirPath = path.join(root, d.name)
-    let sessions = await listSessionsIn(dirPath, liveIds, host, poll, wslUser)
-    // Side Chat 隐藏会话（sidecar side:true）不进侧栏（jsonl 留在磁盘但永不显示）
-    sessions = sessions.filter((s) => !s.side)
-    // Windows 根里出现 Linux cwd 的会话是"存错根"的孤儿（真正归属 WSL 根，
-    // 常见于早期 SSH 实验留下的 ssh-<id> 目录）。从 Windows 列表去掉：
-    // 既避免和 WSL 列表重复，也避免被当成 Windows 会话去驱动（Linux cwd 会让 cmd.exe ENOENT）。
-    if (host === 'windows') {
-      sessions = sessions.filter((s) => !s.cwd || /^[A-Za-z]:[\\/]/.test(s.cwd))
-    }
-    if (sessions.length === 0) continue
-    // 真实 cwd 取最近一条会话里读到的（sessions 已按 mtime 倒序）
-    const cwd = sessions.find((s) => s.cwd)?.cwd ?? d.name
-    workspaces.push({
-      // wsl 的 id 带用户（wsl:<user>:<dir>，user 空 = 默认用户），同一目录在不同用户下不冲突。
-      id: host === 'wsl' ? `wsl:${wslUser ?? ''}:${d.name}` : `${host}:${d.name}`,
-      host,
-      dir: d.name,
-      cwd,
-      label: path.basename(cwd) || d.name,
-      sessions
-    })
+    dirs.push({ name: d.name, sessions: await listSessionsIn(path.join(root, d.name), liveIds, host, poll, wslUser) })
   }
-  // 按最近活动排序
-  workspaces.sort((a, b) => {
-    const am = a.sessions[0]?.mtime ?? 0
-    const bm = b.sessions[0]?.mtime ?? 0
-    return bm - am
-  })
-  return workspaces
+  return assembleWorkspaces(host, wslUser, dirs)
 }
 
 // 列斜杠命令：项目级 <cwd>/.claude/commands/*.md + 用户级 ~/.claude/commands/*.md（对齐 TUI）。

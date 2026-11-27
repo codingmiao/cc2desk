@@ -50,6 +50,8 @@ interface Props {
   onBatchDelete: (sels: SessionSel[]) => void
   // 每会话任务状态（钩子驱动，四态）：sessionId → idle/running/completed/needs-confirm
   sessionState: Record<string, TaskState>
+  // WSL 目录读不到时的降级提示（null = 不显示）。见 main/storage.ts getWslIssue。
+  wslIssue?: string | null
 }
 
 // 三个选项卡：所有会话 / 打开的会话（有活进程）/ 最近使用（按 mtime 取前 N）
@@ -190,8 +192,11 @@ export function Sidebar({
   onRefresh,
   onBatchClose,
   onBatchDelete,
-  sessionState
+  sessionState,
+  wslIssue = null
 }: Props): JSX.Element {
+  // 降级横幅可关；记"关掉的是哪条"，提示内容变了（比如从"已降级"变成"彻底失败"）会重新出现。
+  const [dismissedIssue, setDismissedIssue] = useState<string | null>(null)
   const [tab, setTab] = useState<Tab>('all')
   const [query, setQuery] = useState('')
   // P2B⑤：状态过滤（持久化到 localStorage，默认"全部"）
@@ -430,6 +435,14 @@ export function Sidebar({
           </button>
         ))}
       </div>
+      {wslIssue && wslIssue !== dismissedIssue && (
+        <div className="wsl-issue" role="alert">
+          <span className="wsl-issue-text">⚠ {wslIssue}</span>
+          <button className="wsl-issue-close" title="不再提示（WSL 状态变化后会重新出现）" onClick={() => setDismissedIssue(wslIssue)}>
+            ×
+          </button>
+        </div>
+      )}
       {/* P2B⑤：状态过滤条（全部 / 进行中 / 需确认 / 已完成） */}
       <div className="status-filter">
         {STATUS_FILTERS.map((f) => (

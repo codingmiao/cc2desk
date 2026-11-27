@@ -219,6 +219,38 @@ body {
   background: var(--c2d-bg-hover);
   color: var(--c2d-text);
 }
+/* WSL 降级横幅：UNC 共享坏掉、改用 wsl 命令列目录时提示（可关） */
+.sidebar .wsl-issue {
+  display: flex;
+  align-items: flex-start;
+  gap: 6px;
+  margin: 8px 8px 0;
+  padding: 6px 8px;
+  border: 1px solid var(--c2d-warn);
+  border-radius: var(--c2d-radius-xs);
+  background: var(--c2d-accent-soft);
+  color: var(--c2d-text-dim);
+  font-size: 11px;
+  line-height: 1.5;
+}
+.sidebar .wsl-issue-text {
+  flex: 1;
+  word-break: break-word;
+  user-select: text;
+}
+.sidebar .wsl-issue-close {
+  background: transparent;
+  border: none;
+  color: var(--c2d-text-faint);
+  font-size: 14px;
+  line-height: 1;
+  cursor: pointer;
+  padding: 0;
+  flex-shrink: 0;
+}
+.sidebar .wsl-issue-close:hover {
+  color: var(--c2d-text);
+}
 .sidebar .tree {
   flex: 1;
   overflow-y: auto;

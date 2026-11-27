@@ -6,6 +6,8 @@ import { contextBridge, ipcRenderer } from 'electron'
 contextBridge.exposeInMainWorld('cc2desk', {
   // poll=true（自动轮询）→ 死会话吃缓存；poll=false（手动刷新/变更）→ 全量重读。
   listWorkspaces: (poll: boolean) => ipcRenderer.invoke('ws:list', poll),
+  // WSL 目录读不到时的降级提示（string；null = 正常或本机没有 WSL）。
+  wslIssue: () => ipcRenderer.invoke('ws:wslIssue'),
   // tail = 只渲染最近 N 条（防大会话卡死）；不传 = 全量（输入历史等内部用途）。
   // sshHost：ssh 会话走远端 daemon 时定位连接用（wsl/windows 忽略）。
   readHistory: (wsDir: string, sessionId: string, host: string, wslUser?: string, tail?: number, sshHost?: string) =>

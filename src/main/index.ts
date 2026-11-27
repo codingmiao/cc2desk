@@ -6,6 +6,7 @@ import os from 'os'
 import {
   listWorkspaces,
   listWorkspacesWsl,
+  getWslIssue,
   readHistory,
   readUserInputs,
   encodeCwd,
@@ -250,6 +251,8 @@ function registerIpc(): void {
     setSessionIndex(idx)
     return all
   })
+  // WSL 目录读不到时的降级提示（listWorkspacesWsl 每轮更新）。渲染层每次刷新列表后取一次。
+  ipcMain.handle('ws:wslIssue', () => getWslIssue())
 
   // 迁移目录（Windows + WSL）：整工作区挪到新路径编码目录 + 改写 jsonl 里的 cwd。
   ipcMain.handle(
