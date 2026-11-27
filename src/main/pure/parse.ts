@@ -161,6 +161,10 @@ export function parseEvent(ev: any): ChatMessage[] {
     case 'assistant': {
       const c = ev.message?.content
       if (!Array.isArray(c)) return []
+      // CLI 自己合成的占位（model = "<synthetic>"，目前只见 "No response requested."）：
+      // 那一轮被中断（点停止 / 权限挂起时掉线）后补的，不是模型说的话 → 不画成 Claude 气泡。
+      // "已停止"细线已由 [Request interrupted…] 标记表达。
+      if (ev.message?.model === '<synthetic>') return []
       const out: ChatMessage[] = []
       for (const b of c) {
         if (b?.type === 'text' && b.text) {

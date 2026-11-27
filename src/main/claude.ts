@@ -713,7 +713,9 @@ export function startSessionIdle(opts: StartSessionOpts, emit: (e: LiveEvent) =>
         reject(e instanceof Error ? e : new Error(String(e)))
         return
       }
-      // priming：本地 /model 命令（CLI 本地回复，不产生 API 调用）→ 触发 init
+      // priming：本地 /model 命令（CLI 本地回复，不产生 API 调用）→ 触发 init。
+      // 注意：它会落 jsonl（<local-command-caveat> + <command-name>/model</command-name> + system 三条，
+      // 也进 API 上下文），每次打开/重连恢复会话都会追加一组；历史回放由 isLocalCommandWrapper 丢弃不显示。
       pump.push({ type: 'user', message: { role: 'user', content: '/model' }, parent_tool_use_id: null })
       // resume：id 已知，立即 resolve（不等 priming；priming init 只是补 settings）
       if (opts.resumeId) resolve(opts.resumeId)

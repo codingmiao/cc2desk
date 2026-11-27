@@ -90,6 +90,25 @@ export default function App(): JSX.Element {
   // 权限卡片（内置模式）：sessionId → 挂起的权限请求。按会话分桶，后台会话也存
   // （切过去卡片还在，E4）；会话被杀（status:stopped）或答复后清掉。
   const [pendingPerms, setPendingPerms] = useState<Record<string, PermissionRequest>>({})
+  // 同步镜像：事件回调（只建一次）里要问"这条会话此刻有没有挂着的卡"，不能读 state
+  const pendingPermsRef = useRef<Record<string, PermissionRequest>>({})
+  const putPendingPerm = (sessionId: string, request: PermissionRequest) => {
+    pendingPermsRef.current = { ...pendingPermsRef.current, [sessionId]: request }
+    setPendingPerms(pendingPermsRef.current)
+  }
+  const dropPendingPerm = (sessionId: string): boolean => {
+    if (!(sessionId in pendingPermsRef.current)) return false
+    const n = { ...pendingPermsRef.current }
+    delete n[sessionId]
+    pendingPermsRef.current = n
+    setPendingPerms(n)
+    return true
+  }
+  // 卡片失效的统一说辞（掉线 / 进程没了 / resolver 已不在）
+  const deadPermNotice = (request: PermissionRequest, cause: string): string =>
+    request.toolName === 'AskUserQuestion'
+      ? `${cause}等待回答的提问已失效（那一轮已中止），请重新发送消息，Claude 会再问一次。`
+      : `${cause}等待确认的操作已被取消（那一轮已中止），需要时请重新发送消息。`
   // P2 状态栏：每会话 settings（settings 事件驱动，含后台会话）；ctxUsage 只存当前会话
   const [settingsMap, setSettingsMap] = useState<Record<string, SessionSettings>>({})
   const [ctxUsage, setCtxUsage] = useState<ContextUsage | null>(null)
@@ -927,16 +946,11 @@ export default function App(): JSX.Element {
       // 权限卡片（内置模式）：按会话分桶，后台会话也存（切过去卡片还在，E4）。
       // 在"是否选中"守卫之前处理，跟 state 一样无条件应用。
       if (ev.type === 'permission') {
-        setPendingPerms((prev) => ({ ...prev, [ev.sessionId]: ev.request }))
+        putPendingPerm(ev.sessionId, ev.request)
         return
       }
       if (ev.type === 'permission-resolved') {
-        setPendingPerms((prev) => {
-          if (!(ev.sessionId in prev)) return prev
-          const n = { ...prev }
-          delete n[ev.sessionId]
-          return n
-        })
+        dropPendingPerm(ev.sessionId)
         return
       }
       // P3 后台任务面板：REPLACE 语义，按会话分桶（后台会话也存，切过去面板还在）。
@@ -965,6 +979,27 @@ export default function App(): JSX.Element {
             setErrMsg(ev.message)
             setBusy(false)
             setStream(null)
+          }
+        }
+        // 承载断了 = daemon 进程没了，挂着的权限卡 / 提问卡的 resolver 跟着没了（CLI 已把那一轮
+        // 作废，jsonl 里落了 "rejected + [Request interrupted by user for tool use]"）。
+        // 不摘卡就是一张死卡：点"允许/提交"无人应答（2026-11-26 用户实测：两问的提问卡挂了一夜）。
+        // 重连成功与否都摘：后台会话也摘（切过去不该再看到它）；当前会话给出原因。
+        const dead = pendingPermsRef.current[ev.sessionId]
+        if (dead && dropPendingPerm(ev.sessionId) && isCur) {
+          setErrMsg(deadPermNotice(dead, ev.state === 'failed' ? '连接断开且重试失败。' : ev.state === 'reconnecting' ? '连接断开。' : '连接中断后已恢复。'))
+        }
+        // 重连成功：会话在远端是重新拉起的，掉线前那一轮的尾巴（被拒的 tool_result、"已停止"标记）
+        // 只在 jsonl 里、没经过事件流 → 重读一次历史，让视图与 jsonl 一致（只对当前选中的会话）。
+        if (ev.state === 'reconnected' && isCur) {
+          const c = selectionRef.current
+          if (c) {
+            api
+              .readHistory(c.wsDir, ev.sessionId, c.host, c.wslUser, HISTORY_RENDER_CAP, c.sshHost)
+              .then((h: ChatMessage[]) => {
+                if (selectionRef.current?.sessionId === ev.sessionId) setMessages(h)
+              })
+              .catch(() => {})
           }
         }
         // 远端掉线：正在跑的那一轮丢了，重连后会话是重新拉起的 → 排队消息不自动发
@@ -1659,16 +1694,27 @@ export default function App(): JSX.Element {
     ) => {
       const sel = selectionRef.current
       if (!sel?.sessionId) return
-      void api.permRespond({
-        sessionId: sel.sessionId,
-        toolUseID,
-        behavior,
-        message,
-        cwd: sel.cwd,
-        persist,
-        updatedInput,
-        updatedPermissions: always && behavior === 'allow' ? (pendingPerms[sel.sessionId]?.suggestions as unknown[]) : undefined
-      })
+      const sid = sel.sessionId
+      void api
+        .permRespond({
+          sessionId: sid,
+          toolUseID,
+          behavior,
+          message,
+          cwd: sel.cwd,
+          persist,
+          updatedInput,
+          updatedPermissions: always && behavior === 'allow' ? (pendingPerms[sid]?.suggestions as unknown[]) : undefined
+        })
+        .then((ok: unknown) => {
+          // 没人接（resolver 已不在：会话在等答复时被中断 / 进程退出 / 掉线后重连）：
+          // 摘掉死卡并说明，别让按钮"点了没反应"。
+          if (ok !== false) return
+          const dead = pendingPermsRef.current[sid]
+          dropPendingPerm(sid)
+          if (selectionRef.current?.sessionId === sid) setErrMsg(dead ? deadPermNotice(dead, '会话已被中断，') : '该请求已失效（会话已被中断），请重新发送消息。')
+        })
+        .catch(() => {})
     },
     [pendingPerms]
   )
