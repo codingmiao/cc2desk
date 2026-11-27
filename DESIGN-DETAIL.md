@@ -583,6 +583,14 @@ cc2desk 把**打开的会话状态**归并成一个事件发给它，让桌子�
   会话列表里还没有的（刚新建）按活着算。
 - **"点开看过"不另判**：切到某会话时状态机已把 `completed/needs-confirm` 清成 `idle`（§3.3 前台切换），
   所以"没点开看过"= 它还留在 `completed/needs-confirm`。
+- **优先级：正在跑 > 需确认 > 刚完成 > 休眠**（`running → coding`，`needs-confirm → waiting`，
+  `completed → done`，其余 `sleep`）。`completed / needs-confirm` 都是"不点开就一直留着"的未读态，
+  所以 `running` 必须排最前——否则只要有一个后台会话没点开，灯就钉在 `done` / `waiting`，
+  之后别的会话跑不跑都不再变化（归并结果不变 → 不发）。实测踩过：更新后用户以为灯坏了。
+- **done 有有效期**（`MOCHI_DONE_LINGER_MS` = 60 秒，从该 `completed` 到达渲染层算起）：
+  设备上的 done 本来就是一次性动画（约 5 秒回待机），过期后按空闲重新归并（发一次 `sleep`）。
+  渲染层记每条状态的到达时间（`stateAtRef`），到期用定时器触发一次重算；没有到达时间的
+  `completed` 一律当过期。
 - **设置**：`mochi: { enabled, url }`（应用设置，缺省关闭、地址空）。地址只认 `http(s)://`，
   别的协议落盘时清空。设置弹窗里：开关 + 地址 + 「测试」（读设备 `/state`，不改画面，
   用弹窗里正在填的地址，不必先保存）。保存后作废去重记录 → 立刻按当前状态重发一次对齐。
@@ -594,7 +602,8 @@ cc2desk 把**打开的会话状态**归并成一个事件发给它，让桌子�
 - 已知限制：`done` 在设备上是一次性动画（文档说约 5 秒后回待机），cc2desk 不重复提醒——
   状态不变不重发。设备离线期间的状态变化会丢，要等下一次变化才对齐。
 
-验证：`npm run typecheck`；`_pw/_t_mochi.ts`（归并规则 12 项）；
+验证：`npm run typecheck`；`_pw/_t_mochi.ts`（归并规则 17 项）；`_pw/mochi_unpin_e2e.cjs`
+（dev 实例 + 本机假设备：后台会话跑完 → done；期间新回合 → coding；60 秒后没人点开 → sleep）；
 `_pw/_dbg_mochi.cjs`（dev 实例 + 真机：设置弹窗走通、关闭不发、开启自动 sleep、测试连接、
 去重、未知事件、1 秒超时；`--live` 另跑真实会话看 coding/done/waiting，要花模型额度）。
 

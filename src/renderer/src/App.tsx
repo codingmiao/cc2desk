@@ -13,7 +13,7 @@ import type {
   Workspace
 } from '../../shared/types'
 import { HISTORY_RENDER_CAP } from '../../shared/types'
-import { mochiEventOf, type MochiCfg } from '../../shared/mochi'
+import { mochiEventOf, MOCHI_DONE_LINGER_MS, type MochiCfg } from '../../shared/mochi'
 import { Sidebar, type SessionAction, type SessionSel } from './Sidebar'
 import { ChatView, type Preparing } from './ChatView'
 import { SideChat, type SideChatMode } from './SideChat'
@@ -84,6 +84,8 @@ export default function App(): JSX.Element {
   const [status, setStatus] = useState<SessionStatus>('idle')
   // 每会话任务状态（钩子驱动，四态）：sessionId → idle/running/completed/needs-confirm
   const [sessionState, setSessionState] = useState<Record<string, TaskState>>({})
+  // 上表每条状态的到达时间（ms）：ClawdMochi 状态灯算 done 的有效期用（shared/mochi.ts）
+  const stateAtRef = useRef<Record<string, number>>({})
   // 上表的 ref 镜像：openSession（deps []，不随状态机事件重建）切会话时要读最新值
   // 重 derive busy
   const sessStateRef = useRef<Record<string, TaskState>>({})
@@ -740,15 +742,25 @@ export default function App(): JSX.Element {
   // 口径跟侧边栏圆点一致：只看活着的会话（dotClass(live, state)）；还没进会话列表的
   // （刚新建、列表没刷到）按活着算。"点开看过"不用另判：切到会话时 completed/needs-confirm
   // 已被状态机清成 idle。没开 → 不发任何请求。
-  const mochiEvent = useMemo(() => {
+  // completed 带到达时间：done 只在 MOCHI_DONE_LINGER_MS 内有效，到期要重新归并一次
+  // （mochiTick 只是用来触发这次重算），否则没点开的后台会话会把灯钉在 done。
+  const [mochiTick, setMochiTick] = useState(0)
+  const mochiInputs = useMemo(() => {
     const liveOf = new Map<string, boolean>()
     for (const ws of workspaces) for (const s of ws.sessions) liveOf.set(s.sessionId, s.live)
-    return mochiEventOf(
-      Object.entries(sessionState)
-        .filter(([id]) => liveOf.get(id) !== false)
-        .map(([, st]) => st)
-    )
-  }, [workspaces, sessionState])
+    void mochiTick
+    return Object.entries(sessionState)
+      .filter(([id]) => liveOf.get(id) !== false)
+      .map(([id, st]) => ({ state: st, at: stateAtRef.current[id] }))
+  }, [workspaces, sessionState, mochiTick])
+  const mochiEvent = useMemo(() => mochiEventOf(mochiInputs, Date.now()), [mochiInputs])
+  useEffect(() => {
+    if (mochiEvent !== 'done') return
+    // 最新的那个 completed 过期的时刻再归并一次
+    const latest = Math.max(-Infinity, ...mochiInputs.filter((x) => x.state === 'completed').map((x) => x.at ?? -Infinity))
+    const t = setTimeout(() => setMochiTick((n) => n + 1), Math.max(0, latest + MOCHI_DONE_LINGER_MS - Date.now()) + 50)
+    return () => clearTimeout(t)
+  }, [mochiEvent, mochiInputs])
   useEffect(() => {
     if (!mochi.enabled) return
     api.mochiEvent(mochiEvent).catch(() => {})
@@ -940,6 +952,7 @@ export default function App(): JSX.Element {
       // 所以 state 先于"是否选中会话"的守卫处理，无条件应用。
       if (ev.type === 'state') {
         sessStateRef.current = { ...sessStateRef.current, [ev.sessionId]: ev.state }
+        stateAtRef.current[ev.sessionId] = Date.now() // 状态灯：done 的有效期从这里算
         setSessionState((prev) => ({ ...prev, [ev.sessionId]: ev.state }))
         return
       }
