@@ -100,5 +100,9 @@ ink-ghost-char-issue.md
 *.log.in
 DESIGN-REMOTE.md
 
+# 内网安装指南及其专属截图（含内网服务器地址，不入库）
+docs/GUIDE.md
+docs/guide-img/
+
 # daemon bundle（npm run build:daemon 产物，打进便携包时由打包脚本拷贝）
 resources/daemon/
