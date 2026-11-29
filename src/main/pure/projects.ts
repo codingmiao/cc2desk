@@ -9,6 +9,8 @@ import path from 'path'
 import { HISTORY_RENDER_CAP } from '../../shared/types'
 import type { ChatMessage, HostKind, SessionMeta, Workspace } from '../../shared/types'
 import { parseEvent, computeTurnMetrics, isLocalCommandWrapper, isCompactSummary, typedUserInput } from './parse'
+import { PEER_PREFIX } from '../../shared/peers'
+import { collabNoticeBody } from '../../shared/collab'
 
 // projects 根：~/.claude/projects（daemon 在远端就是远端 home；主进程在 Windows 是
 // Windows home）。支持 CC2DESK_HOME 覆盖（纯 node 测试时绕开 electron）。
@@ -28,6 +30,9 @@ function titleText(c: unknown): string | null {
   const s = raw.replace(/\s+/g, ' ').trim()
   if (!s || isLocalCommandWrapper(c)) return null
   if (/^(<task-notification>|<local-command-stdout>|<system-reminder>|\[Request interrupted)/.test(s)) return null
+  if (s.startsWith(PEER_PREFIX) || s.startsWith('<cross-session-message')) return null
+  // cc2desk 协作组配置通知（改组时注入的 user 消息）同理
+  if (collabNoticeBody(s)) return null
   return s.slice(0, 60)
 }
 

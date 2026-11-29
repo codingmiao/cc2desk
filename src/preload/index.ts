@@ -1,6 +1,9 @@
 // Preload：在 main 与 renderer 之间架一座桥。
 // 用 contextBridge 暴露最小 API，renderer 不直接碰 Node。
 import { contextBridge, ipcRenderer } from 'electron'
+import type { PeerSession } from '../shared/peers'
+import type { CollabGroup } from '../shared/collab'
+import type { GroupSaveResult } from '../main/collab'
 
 // 把 main 的能力暴露成 window.cc2desk
 contextBridge.exposeInMainWorld('cc2desk', {
@@ -117,6 +120,12 @@ contextBridge.exposeInMainWorld('cc2desk', {
   // P3 子代理浏览器：列项目级 + 用户级自定义子代理（含 .md 全文）
   listAgents: (cwd: string, host?: string, sshHost?: string, wslUser?: string) =>
     ipcRenderer.invoke('agents:list', cwd, host, sshHost, wslUser),
+  // 多会话协作：花名册（Windows / WSL / SSH 各侧在线会话）
+  listPeers: (): Promise<PeerSession[]> => ipcRenderer.invoke('peers:list'),
+  // 协作组：列 / 保存（新建或修改，返回 ok 或错误文案）/ 删除
+  collabList: (): Promise<CollabGroup[]> => ipcRenderer.invoke('collab:list'),
+  collabSave: (input: unknown): Promise<GroupSaveResult> => ipcRenderer.invoke('collab:save', input),
+  collabDelete: (id: string): Promise<{ ok: boolean }> => ipcRenderer.invoke('collab:delete', id),
   // P3 定时任务：列任务 + 运行历史
   schedulerList: () => ipcRenderer.invoke('scheduler:list'),
   schedulerAdd: (input: {

@@ -191,6 +191,11 @@ export interface ChatMessage {
   compactSummary?: boolean
   // user = 后台任务完成通知（<task-notification>，CLI 写入）：同样不是用户输入，画成折叠块。
   taskNotice?: boolean
+  // user = 别的 Claude 会话发来的跨会话消息（原生入站 / cc2desk 中继）：画成"来自 X"气泡，
+  // text 只含内层正文。peerHost 空 = 同侧原生（host 由 hostLabel 决定）。见 shared/peers.ts。
+  peerFrom?: string
+  peerHost?: string
+  peerRaw?: string // 发送方收件箱地址（title 里显示）
 }
 
 // 每轮性能指标（相邻两条 result 的 usage 是累计值，做差得本轮）
@@ -336,6 +341,8 @@ export interface StartSessionOpts {
   maxBudgetUsd?: number
   // Side Chat 带上下文分叉：resume = forkFrom 且 forkSession: true → 新 sessionId，原会话不动。
   forkFrom?: string
+  // 协作组成员会话：追加进系统提示的"协作组"一节（主进程 collabAppendForOpts 算好，随 opts 带给远端 daemon）。非成员不设。
+  collabAppend?: string
 }
 
 // ---- P3 定时任务（scheduler）----

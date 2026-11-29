@@ -62,6 +62,16 @@ function summaryOf(t: ToolInfo): string {
       return inp?.url ?? ''
     case 'WebSearch':
       return inp?.query ?? ''
+    // 多会话协作：原生 SendMessage / ListAgents + cc2desk 的 peer_send / peers_list
+    case 'SendMessage':
+    case 'mcp__cc2desk__peer_send': {
+      const to = inp?.to ?? ''
+      const body = inp?.message ?? inp?.content ?? ''
+      return to ? `→ ${to}：${String(body).slice(0, 80)}` : String(body).slice(0, 80)
+    }
+    case 'ListAgents':
+    case 'mcp__cc2desk__peers_list':
+      return ''
     case 'AskUserQuestion': {
       // 折叠行：问题 → 答案（答完后一眼看到选了什么）；没答完只显示第一问
       const pairs = askAnswers(t)
@@ -268,6 +278,37 @@ function ToolBody({ t, onOpenFile }: { t: ToolInfo; onOpenFile?: (p: string, l?:
     )
   }
 
+  // 多会话协作：发消息（原生 SendMessage / cc2desk peer_send）= 收件人 + 正文 + 回执；
+  // 花名册（ListAgents / peers_list）= 结果清单
+  if (t.name === 'SendMessage' || t.name === 'mcp__cc2desk__peer_send') {
+    const to = inp?.to ?? ''
+    const body = inp?.message ?? inp?.content ?? ''
+    return (
+      <div className="tc-body">
+        <div className="tc-section">
+          <div className="tc-label">
+            发给
+            {to && <code>{String(to)}</code>}
+          </div>
+          <pre className="tc-term">{typeof body === 'string' ? body : JSON.stringify(body, null, 2)}</pre>
+        </div>
+        {result && (
+          <div className="tc-section">
+            <div className="tc-label">回执</div>
+            <pre className="tc-term">{result}</pre>
+          </div>
+        )}
+      </div>
+    )
+  }
+  if (t.name === 'ListAgents' || t.name === 'mcp__cc2desk__peers_list') {
+    return (
+      <div className="tc-body">
+        {result ? <pre className="tc-term">{result}</pre> : <div className="tc-dim">（等待结果）</div>}
+      </div>
+    )
+  }
+
   // Grep / Glob：命中列表
   if (t.name === 'Grep' || t.name === 'Glob') {
     return (
@@ -451,7 +492,9 @@ function DiffCard({ m, onOpenFile }: { m: ChatMessage; onOpenFile?: (p: string, 
         <div className="tc-head" onClick={() => setOpen((o) => !o)}>
           <span className="tc-caret">{open ? '▾' : '▸'}</span>
           <span className="tc-icon">✎</span>
-          <span className="tc-name">{t.name}</span>
+          <span className="tc-name" title={t.name}>
+          {t.name.startsWith('mcp__cc2desk__') ? `cc2desk:${t.name.slice('mcp__cc2desk__'.length)}` : t.name}
+        </span>
           <span className={`tc-summary ${running ? 'shimmer' : ''}`}>
             {fp ? (
               <a
@@ -485,7 +528,9 @@ function DiffCard({ m, onOpenFile }: { m: ChatMessage; onOpenFile?: (p: string, 
       <div className="tc-head" onClick={() => setOpen((o) => !o)}>
         <span className="tc-caret">{open ? '▾' : '▸'}</span>
         <span className="tc-icon">{isCreate ? '＋' : '✎'}</span>
-        <span className="tc-name">{t.name}</span>
+        <span className="tc-name" title={t.name}>
+          {t.name.startsWith('mcp__cc2desk__') ? `cc2desk:${t.name.slice('mcp__cc2desk__'.length)}` : t.name}
+        </span>
         <span className={`tc-summary ${running ? 'shimmer' : ''}`}>
           {fp ? (
             <a
@@ -632,7 +677,9 @@ export function ToolCard({ m, onOpenFile, subagentLog, latestTodo }: Props): JSX
       <div className="tc-head" onClick={() => setOpen((o) => !o)}>
         <span className="tc-caret">{open ? '▾' : '▸'}</span>
         <span className="tc-icon">{iconOf(t.name)}</span>
-        <span className="tc-name">{t.name}</span>
+        <span className="tc-name" title={t.name}>
+          {t.name.startsWith('mcp__cc2desk__') ? `cc2desk:${t.name.slice('mcp__cc2desk__'.length)}` : t.name}
+        </span>
         <span className={`tc-summary ${running ? 'shimmer' : ''}`}>
           {fp ? (
             <a

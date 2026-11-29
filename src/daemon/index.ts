@@ -25,12 +25,25 @@ import path from 'path'
 import {
   NdjsonReader,
   REMOTE_PROTOCOL_VERSION,
+  REVERSE_ID_BASE,
   encodeFrame,
   type RemoteFrame,
+  type RemoteOp,
   type RemoteRequest
 } from '../shared/remote-protocol'
 import { parseEvent, computeTurnMetrics } from '../main/pure/parse'
-import { InputPump, StreamAssembler } from '../main/pure/stream'
+import {
+  peerNameFor,
+  readPeerRegistry,
+  toPeerSession,
+  surfaceNativeInbound,
+  injectRelay,
+  buildPeerMcp,
+  peerJsonl,
+  type PeerEngineDeps
+} from '../main/pure/peers'
+import { peerBubble, type PeerInbound, type PeerSession, type PeerToolContext, type RelayPayload } from '../shared/peers'
+import { InputPump, StreamAssembler, holdIfQueued as holdIfQueuedPure, isToolResultOnly, noteQueued, onPromptStarted, releaseQueuedHold } from '../main/pure/stream'
 import { TaskStateTracker } from '../main/pure/task-state'
 import { extractSettingsArg } from '../main/pure/settings-args'
 import { readHistory, readUserInputs, listCommands, listWorkspacesIn, projectsRoot } from '../main/pure/projects'
@@ -121,12 +134,57 @@ interface RemoteSess {
   interruptedAt?: number // 点"停止"的时刻：其后第一条 result 标记成"已停止"（发新消息时清）
   priming?: boolean
   primingTimer?: ReturnType<typeof setTimeout>
+  queued: string[] // 回合进行中推进泵、去向还没定的消息正文；回合结束时还有 → 保持 running（见 pure/stream.ts）
+  queuedTimer?: ReturnType<typeof setTimeout> // 回合结束但还排着 → 保持 running 的兜底计时
   stream?: StreamAssembler
   agentToolUseIds?: Set<string>
+  // 多会话协作（pure/peers.ts PeerCapable；字段含义见 claude.ts LiveSession）
+  cwd: string
+  seenPeers: Set<string>
+  bypass: boolean
+  peerName: string
+  peerPollAt?: number
+  lastResultAt?: number
 }
 
 const sessions = new Map<string, RemoteSess>()
 const pendingSessions = new Set<RemoteSess>()
+
+// pure/peers.ts 的引擎回调（daemon 版：气泡 / 状态走 push）
+const peerDeps: PeerEngineDeps<RemoteSess> = {
+  emitPeer: (s, p: PeerInbound, key: string, ts: number) => push({ type: 'event', sessionId: s.id, event: peerBubble(p, '', key, ts) }),
+  setStatus: (s, status) => setStatus(s, status),
+  applyStreamEvent: (sessionId, event) => applyStreamEvent(sessionId, event)
+}
+
+// ---- 反向请求（daemon → 主进程）：peers_list / peer_send 要查全局花名册 / 找别的侧的目标 ----
+// id 从 REVERSE_ID_BASE 起编号（与主进程发来的请求 id 不撞车），响应帧从 stdin 回来（见下方 reader）。
+const reversePending = new Map<number, { resolve: (v: unknown) => void; reject: (e: Error) => void; timer: ReturnType<typeof setTimeout> }>()
+let reverseNextId = REVERSE_ID_BASE
+function reverseRequest<T>(op: RemoteOp, args: Record<string, unknown>, ms = 15000): Promise<T> {
+  return new Promise<T>((resolve, reject) => {
+    const id = reverseNextId++
+    const timer = setTimeout(() => {
+      reversePending.delete(id)
+      reject(new Error('主进程没有响应（15s 超时）'))
+    }, ms)
+    reversePending.set(id, {
+      resolve: (v) => resolve(v as T),
+      reject,
+      timer
+    })
+    writeFrame({ id, op, args })
+  })
+}
+function onReverseResponse(f: RemoteFrame): void {
+  const r = f as { id: number; ok: boolean; result?: unknown; error?: string }
+  const p = reversePending.get(r.id)
+  if (!p) return
+  reversePending.delete(r.id)
+  clearTimeout(p.timer)
+  if (r.ok) p.resolve(r.result)
+  else p.reject(new Error(r.error ?? '主进程返回错误'))
+}
 
 function liveSessionIds(): Set<string> {
   return new Set(sessions.keys())
@@ -138,6 +196,19 @@ function isLive(sessionId: string): boolean {
 function setStatus(s: RemoteSess, status: SessionStatus): void {
   s.status = status
   push({ type: 'status', sessionId: s.id, status })
+}
+
+// 回合结束但流里还排着消息（peer 中继 / 协作组通知落在收尾瞬间）→ 保持 running（pure/stream.ts，与 claude.ts 同）
+function holdIfQueued(s: RemoteSess): boolean {
+  return holdIfQueuedPure(
+    s,
+    peerJsonl(s.cwd, s.id),
+    () => sessions.get(s.id) === s,
+    () => {
+      applyStreamEvent(s.id, 'Stop')
+      setStatus(s, 'idle')
+    }
+  )
 }
 
 // permRespond 用：取出并删除某条权限请求的 resolver（取出即删 → 重复提交幂等）。
@@ -328,7 +399,13 @@ interface StartEnv {
   env?: Record<string, string>
 }
 
-function buildSdkOptions(opts: StartSessionOpts, canUseTool: CanUseTool, relayEnv?: Record<string, string>): Options {
+function buildSdkOptions(
+  opts: StartSessionOpts,
+  canUseTool: CanUseTool,
+  relayEnv: Record<string, string> | undefined,
+  sdkMod: typeof import('@anthropic-ai/claude-agent-sdk'),
+  s: RemoteSess
+): Options {
   const { rest: extraArgs, settingsPath: settingsFromArgs } = extractSettingsArg(opts.extraArgs)
   const extra: Record<string, string | null> = {}
   for (let i = 0; i < extraArgs.length; i++) {
@@ -342,13 +419,42 @@ function buildSdkOptions(opts: StartSessionOpts, canUseTool: CanUseTool, relayEn
   }
   const settingsPath = opts.settingsPath || settingsFromArgs
   if (settingsPath) extra['settings'] = settingsPath
+  // 多会话协作（与 claude.ts 同构）：按目录起名 + 协作组提示（主进程算好放在 opts.collabAppend；非成员没有）
+  // + 进程内 cc2desk MCP server。协作组数据与路由都在主进程 hub → 这里的工具走反向请求。
+  s.peerName = typeof extra['name'] === 'string' && extra['name'] ? extra['name'] : peerNameFor(opts.cwd)
+  if (extra['name'] === undefined) extra['name'] = s.peerName
+  s.bypass = !!opts.fullPermissions
 
   const o: Options = {
     cwd: opts.cwd,
     includePartialMessages: true,
     canUseTool,
     extraArgs: extra,
-    env: { ...process.env, ...relayEnv }
+    env: { ...process.env, ...relayEnv },
+    systemPrompt:
+      typeof opts.collabAppend === 'string' && opts.collabAppend
+        ? { type: 'preset', preset: 'claude_code', append: opts.collabAppend }
+        : { type: 'preset', preset: 'claude_code' },
+    mcpServers: {
+      cc2desk: buildPeerMcp(sdkMod, {
+        context: async () => {
+          try {
+            const r = await reverseRequest<PeerToolContext>('peerContext', { sessionId: s.id })
+            return r && typeof r === 'object' ? r : { inGroup: false, roster: [] }
+          } catch {
+            return { inGroup: false, roster: [] }
+          }
+        },
+        send: async (to, message, summary) => {
+          try {
+            const r = await reverseRequest<string>('peerSend', { sessionId: s.id, bypass: s.bypass, to, message, summary })
+            return typeof r === 'string' ? r : '未送达：主进程返回异常'
+          } catch (e) {
+            return `未送达：联系主进程失败（${e instanceof Error ? e.message : String(e)}）`
+          }
+        }
+      })
+    }
   }
   if (opts.resumeId) o.resume = opts.resumeId
   if (opts.forkFrom) {
@@ -387,11 +493,14 @@ async function runMessageLoop(
     for await (const msg of q) {
       if (msg.type === 'system' && msg.subtype === 'init') {
         const sid = (msg as { session_id?: string }).session_id
+        // 第二个 init（且不在 priming）= CLI 刚收下别的会话的消息，本体只在 jsonl → 补读（同 claude.ts）
+        const secondInit = settled && !s.priming
         if (sid && !s.id) {
           s.id = sid
           sessions.set(s.id, s)
           pendingSessions.delete(s)
         }
+        if (secondInit) surfaceNativeInbound(s, peerDeps)
         if (!settled) {
           settled = true
           if (timeout) clearTimeout(timeout)
@@ -403,11 +512,14 @@ async function runMessageLoop(
           permissionMode: typeof im.permissionMode === 'string' ? im.permissionMode : 'default',
           effort: typeof im.effort === 'string' ? im.effort : null
         }
+        s.bypass = s.settings.permissionMode === 'bypassPermissions'
         emitSettings(s)
         void fetchSupportedModels(s)
         void fetchSupportedCommands(s)
         continue
       }
+      // CLI 拿排队的消息开了新回合（回放一条 user 提示，不是 tool_result）→ 销账（pure/stream.ts）
+      if (msg.type === 'user' && !isToolResultOnly(msg)) onPromptStarted(s, msg)
       // priming 轮（/model 本地命令）：init 外的消息整体吞掉
       if (s.priming) {
         if (msg.type === 'result') {
@@ -423,6 +535,7 @@ async function runMessageLoop(
         const pm = (msg as { permissionMode?: unknown }).permissionMode
         if (typeof pm === 'string' && s.settings && s.settings.permissionMode !== pm) {
           s.settings.permissionMode = pm
+          s.bypass = pm === 'bypassPermissions'
           emitSettings(s)
         }
       }
@@ -481,6 +594,7 @@ async function runMessageLoop(
         }
       }
       if (msg.type === 'result') {
+        s.lastResultAt = Date.now()
         // 用户点"停止"之后的第一条 result = 被中止的那一轮：标成"已停止"（与 claude.ts 相同）
         const interrupted = !!s.interruptedAt && Date.now() - s.interruptedAt < 60000
         s.interruptedAt = 0
@@ -509,8 +623,10 @@ async function runMessageLoop(
           applyStreamEvent(s.id, 'PreToolUse')
         }
       } else if (msg.type === 'result') {
-        applyStreamEvent(s.id, 'Stop')
-        setStatus(s, 'idle')
+        if (!holdIfQueued(s)) {
+          applyStreamEvent(s.id, 'Stop')
+          setStatus(s, 'idle')
+        }
       }
     }
   } catch (e) {
@@ -529,6 +645,7 @@ async function runMessageLoop(
       rejectId(new Error('会话进程已退出'))
     }
     if (s.primingTimer) clearTimeout(s.primingTimer)
+    releaseQueuedHold(s)
     pendingSessions.delete(s)
     if (sessions.get(s.id) === s) {
       sessions.delete(s.id)
@@ -540,6 +657,7 @@ async function runMessageLoop(
 // ---- canUseTool（权限中介，claude.ts 逐字移植）----
 function makeCanUseTool(s: RemoteSess): CanUseTool {
   return async (toolName, input, o) => {
+    if (toolName.startsWith('mcp__cc2desk__')) return { behavior: 'allow', updatedInput: input }
     s.status = 'waiting-permission'
     applyStreamEvent(s.id, 'Notification', 'permission_prompt')
     push({ type: 'status', sessionId: s.id, status: 'waiting-permission' })
@@ -602,12 +720,17 @@ function startSession(opts: StartSessionOpts, firstMessage: string, relayEnv?: R
     const s: RemoteSess = {
       id: '',
       status: 'running',
+      queued: [],
       pump,
       pendingPerms: new Map(),
-      retriesSinceResult: 0
+      retriesSinceResult: 0,
+      cwd: opts.cwd,
+      seenPeers: new Set(),
+      bypass: !!opts.fullPermissions,
+      peerName: ''
     }
     const canUseTool = makeCanUseTool(s)
-    const options = buildSdkOptions(opts, canUseTool, relayEnv)
+    const options = buildSdkOptions(opts, canUseTool, relayEnv, sdkMod, s)
     pump.push({ type: 'user', message: { role: 'user', content: firstMessage }, parent_tool_use_id: null })
     pendingSessions.add(s)
     try {
@@ -641,16 +764,21 @@ function startSessionIdle(opts: StartSessionOpts, relayEnv?: Record<string, stri
       const s: RemoteSess = {
         id: opts.resumeId ?? '',
         status: 'idle',
+        queued: [],
         pump,
         pendingPerms: new Map(),
         retriesSinceResult: 0,
-        priming: true
+        priming: true,
+        cwd: opts.cwd,
+        seenPeers: new Set(),
+        bypass: !!opts.fullPermissions,
+        peerName: ''
       }
       s.primingTimer = setTimeout(() => {
         s.priming = false
       }, 10000)
       const canUseTool = makeCanUseTool(s)
-      const options = buildSdkOptions(opts, canUseTool, relayEnv)
+      const options = buildSdkOptions(opts, canUseTool, relayEnv, sdkMod, s)
       if (opts.resumeId) sessions.set(s.id, s)
       else pendingSessions.add(s)
       try {
@@ -673,6 +801,7 @@ function startSessionIdle(opts: StartSessionOpts, relayEnv?: Record<string, stri
 function sendUserMessage(sessionId: string, text: string): void {
   const s = sessions.get(sessionId)
   if (!s) return
+  noteQueued(s, text) // 先记再置 running：本回合还在跑 → 这条在 CLI 那边排队
   if (s.status === 'idle' || s.status === 'running') setStatus(s, 'running')
   s.interruptedAt = 0 // 新回合开始：上一轮没等到 result 的"停止"不再算数
   s.pump.push({ type: 'user', message: { role: 'user', content: text }, parent_tool_use_id: null })
@@ -966,6 +1095,47 @@ async function handleRequest(req: RemoteRequest): Promise<void> {
     case 'listAgents':
       respond(id, await listAgents(cwdArg(op, args)))
       return
+    // ---- 多会话协作（docs/DESIGN-COLLAB.md）----
+    // listPeers：本侧注册表（远端 home）+ 本 daemon 托管的会话标 ours / canRelay。
+    // hostLabel 由主进程按连接补。
+    case 'listPeers': {
+      const out: PeerSession[] = []
+      const seen = new Set<string>()
+      for (const j of await readPeerRegistry()) {
+        const s = sessions.get(j.sessionId!)
+        seen.add(j.sessionId!)
+        out.push(toPeerSession(j, 'wsl', '', s ? { bypass: s.bypass, busy: s.status === 'running' || s.status === 'waiting-permission', name: s.peerName, entrypoint: 'sdk-ts' } : undefined))
+      }
+      for (const s of sessions.values()) {
+        if (!s.id || seen.has(s.id)) continue
+        out.push({
+          id: s.id,
+          name: s.peerName || peerNameFor(s.cwd),
+          nameSource: 'user',
+          cwd: s.cwd,
+          host: 'wsl',
+          hostLabel: '',
+          busy: s.status === 'running' || s.status === 'waiting-permission',
+          entrypoint: 'sdk-ts',
+          ours: true,
+          canRelay: !s.bypass
+        })
+      }
+      respond(id, out)
+      return
+    }
+    // relaySend：主进程把别的侧的会话发来的消息注进本 daemon 的某个会话。result：null = 已投递，否则是回执。
+    case 'relaySend': {
+      const payload = args['payload'] as RelayPayload | undefined
+      if (!payload || typeof payload.fromSessionId !== 'string' || typeof payload.body !== 'string') throw new Error('relaySend 缺少 payload')
+      const s = sessions.get(String(payload.toSessionId ?? ''))
+      if (!s) {
+        respond(id, '未送达：目标会话已关闭')
+        return
+      }
+      respond(id, injectRelay(s, payload, peerDeps))
+      return
+    }
     case 'shutdown':
       stopAllSessions()
       respond(id, null)
@@ -994,8 +1164,13 @@ function shutdown(code: number): void {
 
 // ---- stdio 主循环 ----
 const reader = new NdjsonReader((f) => {
-  // 只处理请求帧（响应/推送不会出现在 stdin）。id 非数字 / op 非字符串的畸形帧无处回包，丢弃并记 stderr。
   const raw = f as unknown as Record<string, unknown>
+  // 反向请求的响应（主进程 → daemon）：{ id, ok, result|error }，id ≥ REVERSE_ID_BASE
+  if (typeof raw['id'] === 'number' && raw['id'] >= REVERSE_ID_BASE && typeof raw['ok'] === 'boolean' && !('op' in raw)) {
+    onReverseResponse(f)
+    return
+  }
+  // 只处理请求帧（推送不会出现在 stdin）。id 非数字 / op 非字符串的畸形帧无处回包，丢弃并记 stderr。
   if (typeof raw['id'] !== 'number' || typeof raw['op'] !== 'string') {
     if ('id' in f || 'op' in f) console.error('[daemon] malformed request frame dropped:', JSON.stringify(f).slice(0, 200))
     return

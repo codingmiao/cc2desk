@@ -23,6 +23,8 @@ import {
 import { listSkills } from './skills'
 import { listMcpServers } from './mcp'
 import { listAgents } from './agents'
+import { listPeers, collabNotifySoon } from './peers'
+import { getGroups, saveGroup, deleteGroup } from './collab'
 import { mochiSendEvent, mochiTest, mochiForget } from './mochi'
 import { wslProjectsRoot, wslHome } from './wsl'
 import { getSettings, loadSettings, updateSettings, type RemoteHostCfg } from './settings'
@@ -578,6 +580,20 @@ function registerIpc(): void {
     if (host === 'ssh') return remoteListAgents(sshHost, cwd)
     if (host === 'wsl') return listAgents(await resolveWinPath(cwd, '.'), await browserHome(host, wslUser))
     return listAgents(cwd)
+  })
+  // 多会话协作：全局花名册（Windows + 各远端侧），渲染层"协作"面板用
+  ipcMain.handle('peers:list', async () => listPeers())
+  // 协作组管理（docs/DESIGN-COLLAB.md §12）：数据在 <userData>/collab-groups.json；保存 / 删除后通知在线成员
+  ipcMain.handle('collab:list', async () => getGroups())
+  ipcMain.handle('collab:save', (_e, input: unknown) => {
+    const r = saveGroup(input)
+    if (r.ok) collabNotifySoon()
+    return r
+  })
+  ipcMain.handle('collab:delete', (_e, id: string) => {
+    const r = deleteGroup(id)
+    collabNotifySoon()
+    return r
   })
 
   // P3 定时任务：列任务 + 运行历史

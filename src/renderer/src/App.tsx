@@ -27,6 +27,7 @@ import { FileTree } from './FileTree'
 import { SettingsFilesPanel, SettingsFilePicker } from './SettingsFiles'
 import { UpdatePanel, type UpdateState } from './UpdatePanel'
 import { SchedulerPanel } from './SchedulerPanel'
+import { CollabPanel } from './CollabPanel'
 import { mergeMessages } from './merge'
 import { confirm } from './confirm'
 
@@ -312,6 +313,29 @@ export default function App(): JSX.Element {
   // 新会话回填 id 时只采纳从没见过的来源，防止把后台会话的事件认成新会话的（串台）。
   const foreignIdsRef = useRef(new Set<string>())
   const prevSelIdRef = useRef('')
+  // 非选中会话收到的 cc2desk 侧入站气泡（协作组通知 / 中继）：事件被选中守卫丢弃，但切过去时
+  // 重读的历史可能还没这一行（CLI 写 jsonl 有延迟：通知推进去 100ms 内就切过去，文件里还没落）。
+  // 先攒着，openSession 读完历史后按（来源 + 正文）去重补到列表尾。
+  const peerBacklogRef = useRef(new Map<string, ChatMessage[]>())
+  const withPeerBacklog = useCallback((sessionId: string, list: ChatMessage[]): ChatMessage[] => {
+    const backlog = peerBacklogRef.current.get(sessionId)
+    if (!backlog || backlog.length === 0) return list
+    peerBacklogRef.current.delete(sessionId)
+    const keyOf = (m: ChatMessage): string => `${m.peerFrom ?? ''}\u0000${(m.text ?? '').slice(0, 80)}`
+    const have = new Set(list.filter((m) => m.kind === 'user' && m.peerFrom).map(keyOf))
+    const add: ChatMessage[] = []
+    for (const m of backlog) {
+      const k = keyOf(m)
+      if (have.has(k)) continue
+      have.add(k)
+      add.push(m)
+    }
+    return add.length ? [...list, ...add] : list
+  }, [])
+  // 进程活着的会话（收过 status running/idle/…，stopped 之前都算）：点开"当前已选中的活会话"时
+  // 不重读历史 —— live 视图已经是最新的，重读反而会用 jsonl 快照盖掉刚到的事件
+  //（协作组通知气泡 E2E 实测：注入 0.8s 后点了一下会话，气泡消失、模型的回应却还在）。
+  const aliveRef = useRef(new Set<string>())
   // ---- 消息排队（渲染层，按会话分桶；Windows / WSL / SSH 同一套逻辑，不改 daemon 协议）----
   // 生成中（busy）Enter → 进队列而不是被忽略；本轮"正常"结束（status idle 且没被停止/出错）
   // → 自动发队首一条；用户点"停止"、本轮出错、远端掉线重连 → hold（队列保留但不自动发，
@@ -587,6 +611,9 @@ export default function App(): JSX.Element {
   const [showSettings, setShowSettings] = useState(false)
   // P3 定时任务面板（全局功能，非会话级）
   const [showScheduler, setShowScheduler] = useState(false)
+  // 协作组管理面板（全局，顶栏「↔ 协作组」）
+  const [showCollab, setShowCollab] = useState(false)
+  const [collabRev, setCollabRev] = useState(0)
   const [wslUsers, setWslUsers] = useState<string[]>([])
   const [newWslUser, setNewWslUser] = useState('')
   const [refreshMsInput, setRefreshMsInput] = useState('5000')
@@ -933,8 +960,11 @@ export default function App(): JSX.Element {
           void trackIdle(p, false, () => selectionRef.current?.sessionId === sel.sessionId).catch(() => {})
         }
       }
+      // 点的就是当前已选中、进程还活着的会话：live 列表已是最新，不重读（见 aliveRef）。
+      // 被杀过的会话点开 = 重启进程，仍走重读（jsonl 里有上一条命的"已停止"等尾巴）。
+      if (!!sel.sessionId && selectionRef.current?.sessionId === sel.sessionId && aliveRef.current.has(sel.sessionId)) return
       const hist = await api.readHistory(sel.wsDir, sel.sessionId, host, sel.wslUser, HISTORY_RENDER_CAP, sel.sshHost)
-      setMessages(hist)
+      setMessages(withPeerBacklog(sel.sessionId, hist))
     },
     []
   )
@@ -1039,6 +1069,8 @@ export default function App(): JSX.Element {
         setHold(ev.sessionId, true)
       }
       if (ev.type === 'status') {
+        if (ev.status === 'stopped') aliveRef.current.delete(ev.sessionId)
+        else aliveRef.current.add(ev.sessionId)
         if (ev.status === 'idle') {
           erroredRef.current.delete(ev.sessionId)
           fireQueue(ev.sessionId)
@@ -1148,6 +1180,13 @@ export default function App(): JSX.Element {
       if (ev.sessionId !== curId) {
         // 非选中会话的事件：记下它的 id（它属于"别人"，以后不能被新会话采纳）
         if (ev.sessionId) foreignIdsRef.current.add(ev.sessionId)
+        // cc2desk 侧入站气泡（协作组通知 / 中继）：这个会话没选中，事件只能丢；但切过去时
+        // 重读的历史可能还没这一行（CLI 写 jsonl 有延迟）→ 先攒着，openSession 读完历史再补（见 peerBacklogRef）
+        if (ev.sessionId && ev.type === 'event' && ev.event.kind === 'user' && ev.event.peerFrom) {
+          const b = peerBacklogRef.current.get(ev.sessionId) ?? []
+          if (b.length < 50) b.push(ev.event)
+          peerBacklogRef.current.set(ev.sessionId, b)
+        }
         return
       }
       // P2B①：主循环流式增量 → 流式气泡。必须在选中守卫之后：partial 是按会话发的，
@@ -1166,6 +1205,9 @@ export default function App(): JSX.Element {
         if (ev.event.kind === 'assistant') setStream(null)
       } else if (ev.type === 'status') {
         setStatus(ev.status)
+        // 不是本视图发起的回合（peer 中继 / 协作组通知把空闲会话叫起来了、或刚点开就有人在跑）：
+        // main 报 running 时视图还是 idle → 立刻亮"停止"，否则这一轮在没有停止按钮的"空闲"下跑完
+        if (ev.status === 'running' || ev.status === 'waiting-permission') setBusy(true)
         if (ev.status === 'stopped') {
           // 会话被杀（侧栏杀进程等）：不会再有 idle 了，busy 在这里复位
           setBusy(false)
@@ -1899,6 +1941,9 @@ export default function App(): JSX.Element {
         <button className="btn" onClick={() => setShowScheduler(true)} title="定时任务">
           ⏰ 定时
         </button>
+        <button className="btn" onClick={() => setShowCollab(true)} title="管理会话协作组" data-testid="collab-entry">
+          ↔ 协作组
+        </button>
         {/* 有可用/已就绪的更新：顶栏给个入口（点开设置） */}
         {update?.enabled && (update.phase === 'available' || update.phase === 'ready' || update.phase === 'manual') && (
           <button className="btn upd-badge" onClick={() => setShowSettings(true)} title="有可用的应用更新，点击查看">
@@ -1972,6 +2017,8 @@ export default function App(): JSX.Element {
                 !!settingsMap[selection.sessionId]
               }
               onOpenSideChat={openSideChat}
+              onOpenCollab={() => setShowCollab(true)}
+              collabRev={collabRev}
             />
           </div>
           {/* P2 Side Chat 抽屉：右侧滑入，同时只一个；关闭 = 杀旁聊进程 */}
@@ -2508,6 +2555,15 @@ export default function App(): JSX.Element {
         </div>
       )}
       {showScheduler && <SchedulerPanel onClose={() => setShowScheduler(false)} />}
+      {showCollab && (
+        <CollabPanel
+          workspaces={workspaces}
+          onClose={() => {
+            setShowCollab(false)
+            setCollabRev((r) => r + 1)
+          }}
+        />
+      )}
     </div>
   )
 }

@@ -2852,6 +2852,244 @@ body {
   color: var(--c2d-accent);
   border-color: var(--c2d-accent);
 }
+/* 多会话协作面板：按 host 分组的花名册 */
+.peers .ag-body {
+  max-height: 320px;
+  overflow-y: auto;
+}
+.peer-host + .peer-host {
+  margin-top: 6px;
+}
+.peer-host-name {
+  font-size: 11px;
+  font-family: var(--c2d-font-mono);
+  color: var(--c2d-text-faint);
+  padding: 2px 10px;
+}
+.peer-list {
+  display: flex;
+  flex-direction: column;
+}
+.peer-item {
+  cursor: copy;
+}
+.peer-item.busy {
+  opacity: 0.85;
+}
+.peer-dot {
+  width: 7px;
+  height: 7px;
+  border-radius: 50%;
+  flex-shrink: 0;
+  background: var(--c2d-border);
+}
+.peer-dot.on {
+  background: var(--c2d-accent);
+}
+.peer-cwd {
+  flex: 1;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  font-size: 11px;
+  color: var(--c2d-text-faint);
+  font-family: var(--c2d-font-mono);
+}
+/* 协作组抽屉（ChatView）：成员一行 = 状态点 + 组内名 + 状态标签 + 侧 + 目录；职责另起一行 */
+.peer-item {
+  flex-wrap: wrap;
+}
+.peer-item .ag-item-name {
+  flex: 0 1 auto;
+}
+.peer-item .peer-cwd {
+  flex: 1 1 160px;
+}
+.peer-item .peer-host-name {
+  flex-shrink: 0;
+  padding: 0;
+}
+.peer-item.offline {
+  opacity: 0.6;
+}
+.peer-dot.offline {
+  background: var(--c2d-border);
+}
+.peer-role {
+  flex: 0 0 100%;
+  padding-left: 13px;
+  font-size: 11px;
+  color: var(--c2d-text-dim);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.collab-self {
+  padding: 6px 10px 2px;
+  font-size: 12px;
+  color: var(--c2d-text-dim);
+}
+.collab-self b {
+  color: var(--c2d-text);
+}
+.collab-self-role {
+  color: var(--c2d-text);
+}
+.collab-brief-view {
+  margin: 4px 10px 6px;
+  padding: 6px 8px;
+  font-size: 11px;
+  line-height: 1.45;
+  color: var(--c2d-text-dim);
+  background: var(--c2d-bg-elev);
+  border-radius: var(--c2d-radius-xs);
+  white-space: pre-wrap;
+  max-height: 72px;
+  overflow: hidden;
+  font-family: var(--c2d-font-mono);
+}
+.peers .form-hint {
+  padding: 4px 10px 8px;
+}
+/* 协作组管理面板（顶栏「↔ 协作组」） */
+.collab-modal {
+  width: 680px;
+}
+.collab-head-btns {
+  display: flex;
+  gap: 6px;
+}
+.collab-item {
+  border: 1px solid var(--c2d-border);
+  border-radius: var(--c2d-radius-sm);
+  padding: 10px 12px;
+  margin-bottom: 8px;
+  background: var(--c2d-bg-elev);
+}
+.collab-item-head {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+}
+.collab-item-name {
+  font-weight: 600;
+  font-size: 13px;
+}
+.collab-item-count {
+  font-size: 11px;
+  color: var(--c2d-text-dim);
+}
+.collab-item-brief {
+  margin-top: 4px;
+  font-size: 12px;
+  color: var(--c2d-text-dim);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.collab-item-members {
+  margin-top: 6px;
+  display: flex;
+  flex-wrap: wrap;
+  gap: 4px;
+}
+.collab-chip {
+  font-size: 11px;
+  padding: 2px 7px;
+  border-radius: 10px;
+  border: 1px solid var(--c2d-border);
+  color: var(--c2d-text-dim);
+  max-width: 100%;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.collab-chip b {
+  color: var(--c2d-accent);
+  margin-right: 4px;
+}
+.collab-form textarea,
+.collab-form input {
+  font-family: var(--c2d-font-mono);
+}
+.collab-brief,
+.collab-role {
+  width: 100%;
+  background: var(--c2d-bg-elev);
+  border: 1px solid var(--c2d-border);
+  border-radius: var(--c2d-radius-xs);
+  padding: 8px 10px;
+  color: var(--c2d-text);
+  font-size: 12px;
+  line-height: 1.45;
+  outline: none;
+  resize: vertical;
+}
+.collab-brief {
+  min-height: 76px;
+}
+.collab-brief:focus,
+.collab-role:focus,
+.collab-alias:focus,
+.collab-filter:focus {
+  border-color: var(--c2d-accent);
+}
+.collab-member {
+  border: 1px solid var(--c2d-border);
+  border-radius: var(--c2d-radius-sm);
+  padding: 8px;
+  margin-bottom: 6px;
+  background: var(--c2d-bg-elev);
+}
+.collab-member-row {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+}
+.collab-alias {
+  width: 150px !important;
+  flex-shrink: 0;
+}
+.collab-member-sess {
+  flex: 1;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  font-size: 12px;
+  color: var(--c2d-text-dim);
+}
+.collab-role {
+  margin-top: 6px;
+  min-height: 44px;
+}
+.collab-add {
+  display: flex;
+  gap: 6px;
+  align-items: center;
+}
+.collab-add select {
+  flex: 1;
+  min-width: 0;
+}
+.collab-filter {
+  width: 160px !important;
+}
+/* 别的 Claude 会话发来的消息气泡："来自 X · host"，不是"你" */
+.msg.peer-inbound .avatar {
+  background: var(--c2d-accent-soft);
+  color: var(--c2d-accent);
+}
+.msg.peer-inbound .content {
+  background: transparent;
+  border: 1px dashed var(--c2d-border);
+  border-radius: var(--c2d-radius-sm);
+  padding: 8px 12px;
+}
+.msg.peer-inbound .peer-who {
+  color: var(--c2d-accent);
+}
 .ag-detail {
   flex: 1;
   min-width: 0;

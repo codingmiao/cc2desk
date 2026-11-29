@@ -3,6 +3,8 @@
 // 共享同一份源码，保证 live 与历史回放、本地与远端的归一化行为永不漂移。
 // 见 DESIGN-REMOTE.md §3.3。
 import type { ChatMessage, TurnMetrics } from '../../shared/types'
+import { isPeerInboundText, parsePeerInbound, peerBubble } from '../../shared/peers'
+import { collabNoticeBody } from '../../shared/collab'
 
 export function computeTurnMetrics(ev: any, retries: number, prevApiMs?: number): TurnMetrics | undefined {
   const u = ev.usage
@@ -67,14 +69,25 @@ export function isCompactSummary(ev: any): boolean {
 // <command-name> 包装、<task-notification>（带 origin.kind = task-notification）、[Request interrupted…]。
 const INJECTED_USER_TEXT = /^\s*<(system-reminder|task-notification|teammate-message|local-command-)/
 
+// user 文本块里包着的跨会话消息（<cross-session-message> 或整条官方包装）→ 解析；
+// 不是 → null。多块时逐块看（包装文本通常独占一块）。
+export function peerFromContent(c: unknown): { p: ReturnType<typeof parsePeerInbound>; text: string } | null {
+  const texts: unknown[] = typeof c === 'string' ? [c] : Array.isArray(c) ? c.filter((b) => b?.type === 'text').map((b) => b.text) : []
+  for (const t of texts) {
+    if (typeof t !== 'string') continue
+    if (isPeerInboundText(t)) return { p: parsePeerInbound(t), text: t }
+  }
+  return null
+}
+
 // 从一条 user 事件取"用户亲手敲的输入"，用于 ↑ 历史。不是人敲的 → undefined：
-//   - isMeta / isCompactSummary / origin.kind ≠ human
+//   - isMeta / isCompactSummary / origin.kind ≠ human / 跨会话消息（turnOrigin peer 或官方包装）
 //   - 文本以程序注入的标记开头（多块时取第一块人写的，其余通常是附带的 <system-reminder>）
 //   - 中断标记
 //   - 内置斜杠命令被展开成 <command-name>…</command-name> 包装 → 还原成他敲的那一行（"/model opus"）
 export function typedUserInput(ev: any): string | undefined {
   if (!ev || ev.type !== 'user') return undefined
-  if (ev.isMeta || isCompactSummary(ev)) return undefined
+  if (ev.isMeta || isCompactSummary(ev) || ev.turnOrigin === 'peer') return undefined
   if (ev.origin && ev.origin.kind !== 'human') return undefined
   const c = ev.message?.content
   let text: string | undefined
@@ -89,6 +102,8 @@ export function typedUserInput(ev: any): string | undefined {
     }
   }
   if (text === undefined || isInterruptMarker(text)) return undefined
+  if (isPeerInboundText(text)) return undefined
+  if (collabNoticeBody(text)) return undefined
   const cmd = text.match(/^\s*<command-name>([\s\S]*?)<\/command-name>/)
   if (cmd) {
     const args = text.match(/<command-args>([\s\S]*?)<\/command-args>/)
@@ -112,6 +127,15 @@ export function parseEvent(ev: any): ChatMessage[] {
       if (isLocalCommandWrapper(c)) return []
       const compact = isCompactSummary(ev) ? true : undefined
       const notice = (t: unknown) => (typeof t === 'string' && /^\s*<task-notification>/.test(t) ? true : undefined)
+      // 别的会话发来的跨会话消息（原生入站 turnOrigin:peer / cc2desk 中继）：画成"来自 X"气泡，
+      // 只显示内层正文。hostLabel 在历史里不可知 → 空（渲染层显示"本机"）。
+      // 中继消息 turnOrigin 是 "sdk"（CLI 忽略 isMeta），靠官方包装前缀识别。
+      const peer = peerFromContent(c)
+      if (peer && peer.p) return [peerBubble(peer.p, '', `peer:${uid}`, ts)]
+      // cc2desk 自己发的协作组配置通知（纯文本、带前缀；见 shared/collab.ts）：画成"来自 cc2desk"气泡
+      const noticeText = typeof c === 'string' ? c : Array.isArray(c) ? String((c.find((b: any) => b?.type === 'text') || {}).text ?? '') : ''
+      const noticeBody = collabNoticeBody(noticeText)
+      if (noticeBody) return [peerBubble({ from: 'cc2desk', fromName: 'cc2desk', body: noticeBody }, '', `notice:${uid}`, ts)]
       if (typeof c === 'string') {
         return [{ id: uid, kind: 'user', text: c, timestamp: ts, interrupted: isInterruptMarker(c) ? true : undefined, compactSummary: compact, taskNotice: notice(c) }]
       }

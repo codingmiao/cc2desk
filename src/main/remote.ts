@@ -24,7 +24,7 @@ import fs from 'fs'
 import path from 'path'
 import crypto from 'crypto'
 import type { Client, ClientChannel } from 'ssh2'
-import { NdjsonReader, REMOTE_PROTOCOL_VERSION, MAX_FRAME_BYTES, type RemoteFrame } from '../shared/remote-protocol'
+import { NdjsonReader, REMOTE_PROTOCOL_VERSION, MAX_FRAME_BYTES, type RemoteFrame, type RemoteResponse } from '../shared/remote-protocol'
 import { wslDistro, wslHome, wslExecAsUser, shQuote } from './wsl'
 import { sshConnect, sshExec, sshShell, resolveHost } from './ssh'
 import { applyRemoteState } from './hooks'
@@ -125,7 +125,9 @@ const RPC_TIMEOUTS: Record<string, number> = {
   startIdle: 180000,
   writeFile: 180000,
   writeText: 120000,
-  getContextUsage: 60000
+  getContextUsage: 60000,
+  listPeers: 8000, // 花名册聚合：只问活着的连接，慢了就当该侧没有
+  relaySend: 15000
 }
 const RPC_TIMEOUT_DEFAULT = 30000
 
@@ -218,6 +220,19 @@ class RemoteConn {
       this.emitFor(ev.sessionId)?.(ev)
       return
     }
+    // 反向请求（daemon → 主进程，见 shared/remote-protocol.ts REVERSE_ID_BASE）：WSL/SSH 会话里的
+    // peer_send 要查全局花名册 / 找 Windows 侧的目标 → 交给 peers.ts 注册的处理器，结果写回。
+    if ('op' in f && typeof f.op === 'string' && typeof f.id === 'number') {
+      const h = reverseHandler
+      const id = f.id
+      if (!h) {
+        this.sendLine({ id, ok: false, error: '反向请求没有处理器' })
+        return
+      }
+      h(f.op, (f.args as Record<string, unknown> | undefined) ?? {}, this.key)
+        .then((result) => this.sendLine({ id, ok: true, result }), (e: unknown) => this.sendLine({ id, ok: false, error: errMsg(e) }))
+      return
+    }
     if ('ok' in f && this.pending.has(f.id)) {
       const p = this.pending.get(f.id)!
       this.pending.delete(f.id)
@@ -225,6 +240,21 @@ class RemoteConn {
       if (f.ok) p.resolve(f.result)
       else p.reject(new Error(f.error ?? 'daemon 错误'))
     }
+  }
+
+  // 写一帧（反向响应用；wire 已拆则丢弃）
+  private sendLine(f: RemoteResponse): void {
+    if (this.dead || !this.wire) return
+    try {
+      this.wire.write(JSON.stringify(f) + '\n')
+    } catch {
+      /* 连接已断：对端的反向请求会超时 */
+    }
+  }
+
+  // 已握手、可收发（花名册聚合只问活着的连接，不去触发重连/安装）
+  peerReady(): boolean {
+    return this.alive && !this.dead && !!this.wire
   }
 
   // 一次 RPC：带超时（见 RPC_TIMEOUTS），超时/断线时 pending 必清（否则 Map 只增不减）。
@@ -947,6 +977,47 @@ export async function remoteListMcp(sshHost: string | undefined, cwd: string): P
 export async function remoteListAgents(sshHost: string | undefined, cwd: string): Promise<AgentInfo[]> {
   const conn = await getConn(sshOpts(sshHost))
   return conn.rpc<AgentInfo[]>('listAgents', { cwd })
+}
+
+// ---- 多会话协作（docs/DESIGN-COLLAB.md L2）：跨侧花名册 / 中继 / 反向请求 ----
+
+// 一条活着的远端连接（花名册聚合用）。hostLabel 与 shared/peers.ts 的 PeerSession.hostLabel 同一套，
+// 恒等于连接键 key（'wsl:<user>' / 'ssh:<name>'，默认 WSL 用户是 'wsl:'）。
+export interface RemotePeerConn {
+  key: string
+  kind: 'wsl' | 'ssh'
+  hostLabel: string
+  rpc: <T>(op: string, args?: Record<string, unknown>) => Promise<T>
+}
+
+export function remotePeerConns(): RemotePeerConn[] {
+  const out: RemotePeerConn[] = []
+  for (const c of conns.values()) {
+    if (!c.peerReady()) continue
+    out.push({
+      key: c.key,
+      kind: c.kind,
+      // hostLabel = 连接键（'wsl:' 默认用户 / 'wsl:<user>' / 'ssh:<name>'），hub 按它找回这条连接
+      hostLabel: c.key,
+      rpc: (op, args) => c.rpc(op, args)
+    })
+  }
+  return out
+}
+
+// 按连接键（wsl:<user> / ssh:<name>）对某条活着的远端连接发一次 RPC；没连 → 拒绝。
+export function remotePeerCall<T = unknown>(key: string, op: string, args?: Record<string, unknown>): Promise<T> {
+  const c = conns.get(key)
+  if (!c || !c.peerReady()) return Promise.reject(new Error('远端连接已断开'))
+  return c.rpc<T>(op, args)
+}
+
+// hostLabel = 这条连接的 key（wsl:<user> / ssh:<name>）：daemon 不知道自己的标签，由主进程补上
+type ReverseHandler = (op: string, args: Record<string, unknown>, hostLabel: string) => Promise<unknown>
+let reverseHandler: ReverseHandler | null = null
+// daemon → 主进程的反向请求处理器（peers.ts 注册：listPeers / peerSend）。null = 卸载。
+export function setReverseHandler(h: ReverseHandler | null): void {
+  reverseHandler = h
 }
 
 // ---- 安装器（一次性，自动；bundleHash 未变则秒过）----

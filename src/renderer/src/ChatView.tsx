@@ -18,6 +18,8 @@ import type {
   Trajectory,
   TurnMetrics
 } from '../../shared/types'
+import { peerHostDisplay, peerHostLabel, type PeerSession } from '../../shared/peers'
+import { collabHostDisplay, memberHostLabel, type CollabGroup, type CollabMember } from '../../shared/collab'
 import { Markdown } from './Markdown'
 import { ToolCard } from './ToolCard'
 import { aggregateRoundChanges, aggregateSessionSummary } from './diff'
@@ -134,6 +136,10 @@ interface Props {
   // P2 Side Chat 入口：仅 Windows 内置 live 会话可用（WSL/TUI/历史 → enabled=false 不渲染按钮）
   sideChatEnabled?: boolean
   onOpenSideChat?: (mode: 'clean' | 'fork') => void
+  // 协作组：打开顶栏的协作组管理面板（抽屉里的「管理」按钮）
+  onOpenCollab?: () => void
+  // 协作组面板每关一次 +1：让标题栏按钮 / 抽屉里的组信息重读
+  collabRev?: number
   // P2B①：流式气泡（主循环流式增量累积；完整消息到达清空）。null = 无流式。
   stream?: { text: string; thinking: string } | null
   // P2B③：子代理运行日志（toolUseId → 累积文本 tail）。子代理卡展开时显示。
@@ -760,6 +766,87 @@ export function AgentsPanel({
           )}
         </div>
       )}
+    </div>
+  )
+}
+
+// 协作组抽屉：当前会话所在协作组的成员（组内名 / 职责 / 在线状态）。
+// 点一项 → 把 "@组内名 " 插进输入框（让当前会话的模型去找它）。只读：管理在顶栏「协作组」面板里。
+// 当前会话不在任何协作组 → 说明它干净（没有协作提示词，协作工具闲置）+ 管理入口。
+export function CollabDrawer({
+  group,
+  self,
+  peers,
+  loading,
+  onRefresh,
+  onPick,
+  onManage
+}: {
+  group: CollabGroup | null
+  self: CollabMember | null
+  peers: PeerSession[]
+  loading: boolean
+  onRefresh: () => void
+  onPick: (m: CollabMember) => void
+  onManage: () => void
+}): JSX.Element {
+  const others = (group?.members ?? []).filter((m) => m !== self)
+  const liveOf = (m: CollabMember): PeerSession | undefined =>
+    peers.find((p) => p.id === m.sessionId && p.hostLabel === memberHostLabel(m))
+  const online = others.filter((m) => !!liveOf(m)).length
+  return (
+    <div className="agents peers" data-testid="peers-panel">
+      <div className="ag-head" style={{ cursor: 'default' }}>
+        <span className="ag-icon">↔</span>
+        <span className="ag-title">{group ? `协作组「${group.name}」` : '协作组'}</span>
+        <span className="ag-count">{loading ? '读取中…' : group ? `${online}/${others.length} 在线` : '未加入'}</span>
+        <button className="chat-head-btn" onClick={onRefresh} title="重新读取在线状态" style={{ marginLeft: 'auto' }}>
+          ↻
+        </button>
+        <button className="chat-head-btn" onClick={onManage} title="打开协作组管理" data-testid="collab-manage">
+          管理
+        </button>
+      </div>
+      <div className="ag-body">
+        {!group || !self ? (
+          <div className="ag-empty" data-testid="collab-none">
+            本会话没有加入协作组：系统提示里没有协作内容，协作工具（peers_list / peer_send）闲置，看不到也联系不到别的会话。要协作就在顶栏「协作组」里把它加进一个组。
+          </div>
+        ) : (
+          <>
+            <div className="collab-self">
+              你在组内的名字：<b>{self.alias}</b>
+              {self.role.trim() ? <span className="collab-self-role"> · {self.role.trim().split('\n')[0]}</span> : null}
+            </div>
+            {group.brief.trim() && (
+              <pre className="collab-brief-view" title={group.brief}>
+                {group.brief.trim()}
+              </pre>
+            )}
+            {others.length === 0 ? (
+              <div className="ag-empty">协作组里暂时只有你一个成员。</div>
+            ) : (
+              others.map((m) => {
+                const live = liveOf(m)
+                const st = !live ? 'offline' : live.ours ? (live.busy ? 'busy' : 'idle') : 'non-builtin'
+                return (
+                  <div key={m.sessionId} className={`ag-item peer-item${st}`} onClick={() => onPick(m)} title={m.cwd} data-testid="peer-item" data-alias={m.alias} data-state={st}>
+                    <span className={`peer-dot${st === 'busy' ? ' on' : ''}`} />
+                    <span className="ag-item-name">{m.alias}</span>
+                    <span className={`ag-src ${st === 'offline' ? '' : 'ag-src-project'}`}>
+                      {st === 'offline' ? '离线' : st === 'busy' ? '忙碌' : st === 'non-builtin' ? '非内置' : '在线'}
+                    </span>
+                    <span className="peer-host-name">{collabHostDisplay(m)}</span>
+                    <span className="peer-cwd">{m.cwd}</span>
+                    {m.role.trim() && <div className="peer-role">{m.role.trim().split('\n')[0]}</div>}
+                  </div>
+                )
+              })
+            )}
+            <div className="form-hint">发送由本会话的模型调 peer_send 完成（点成员把 @组内名 插进输入框）。离线的成员收不到消息。</div>
+          </>
+        )}
+      </div>
     </div>
   )
 }
@@ -1611,6 +1698,30 @@ export const Message = memo(function Message({
       </details>
     )
   }
+  // 别的 Claude 会话发来的消息（原生 SendMessage 入站 / cc2desk 跨侧中继）：不是"你"打的，
+  // 画成"来自 X"气泡，正文 markdown。peerHost 空 = 同侧原生（历史里不可知是哪侧）。
+  if (m.kind === 'user' && m.peerFrom) {
+    // cc2desk 自己发的协作组配置通知：气泡标成"协作组配置通知"，不带侧名
+    const isNotice = m.peerFrom === 'cc2desk'
+    const host = isNotice ? 'cc2desk' : peerHostDisplay(m.peerHost || '')
+    return (
+      <div
+        className="msg peer-inbound"
+        title={`${m.peerRaw ? `${m.peerRaw} · ` : ''}${m.timestamp ? new Date(m.timestamp).toLocaleString() : ''}`}
+        data-testid="peer-inbound"
+        data-peer-host={host}
+        data-notice={isNotice ? '1' : undefined}
+      >
+        <div className="avatar">↔</div>
+        <div className="content">
+          <div className="who peer-who">{isNotice ? 'cc2desk · 协作组配置通知' : `来自 ${m.peerFrom} · ${host}`}</div>
+          <div className="md">
+            <Markdown text={m.text ?? ''} onOpenFile={onOpenFile} />
+          </div>
+        </div>
+      </div>
+    )
+  }
   const isUser = m.kind === 'user'
   return (
     <div
@@ -1739,6 +1850,8 @@ export function ChatView({
   onSetEffort,
   sideChatEnabled,
   onOpenSideChat,
+  onOpenCollab,
+  collabRev = 0,
   stream,
   subagentLog,
   bgTasks,
@@ -1905,6 +2018,71 @@ export function ChatView({
       cancelled = true
     }
   }, [cwd, host, sshHost, wslUser])
+  // 协作组抽屉：当前会话所在协作组 + 成员在线状态，展开时读一次（不轮询）；点"↻"或再点按钮重读。
+  const [collabGroup, setCollabGroup] = useState<CollabGroup | null>(null)
+  const [collabSelf, setCollabSelf] = useState<CollabMember | null>(null)
+  const [peers, setPeers] = useState<PeerSession[]>([])
+  const [peersOpen, setPeersOpen] = useState(false)
+  const [peersLoading, setPeersLoading] = useState(false)
+  // 只读协作组（一次 IPC）：切会话 / 面板关掉后刷新标题栏按钮上的组名
+  const applyGroups = useCallback(
+    (groups: CollabGroup[]) => {
+      const hostLabel = peerHostLabel(host, wslUser, sshHost)
+      const hit = (m: CollabMember) => m.sessionId === sessionId && memberHostLabel(m) === hostLabel
+      const g = groups.find((x) => x.members.some(hit)) ?? null
+      setCollabGroup(g)
+      setCollabSelf(g?.members.find(hit) ?? null)
+    },
+    [sessionId, host, wslUser, sshHost]
+  )
+  const loadCollab = useCallback(() => {
+    const api = (window as any).cc2desk
+    if (!api?.collabList) return
+    api
+      .collabList()
+      .then((g: CollabGroup[]) => applyGroups(Array.isArray(g) ? g : []))
+      .catch(() => applyGroups([]))
+  }, [applyGroups])
+  useEffect(() => {
+    loadCollab()
+  }, [loadCollab, collabRev])
+  const loadPeers = useCallback(() => {
+    const api = (window as any).cc2desk
+    if (!api?.listPeers) return
+    setPeersLoading(true)
+    Promise.all([api.listPeers(), api.collabList ? api.collabList() : Promise.resolve([])])
+      .then(([list, groups]: [PeerSession[], CollabGroup[]]) => {
+        setPeers(Array.isArray(list) ? list : [])
+        applyGroups(Array.isArray(groups) ? groups : [])
+      })
+      .catch(() => {
+        setPeers([])
+        applyGroups([])
+      })
+      .finally(() => setPeersLoading(false))
+  }, [applyGroups])
+  useEffect(() => {
+    setPeersOpen(false)
+  }, [sessionId])
+  // 点协作组里的一项：把 "@组内名 " 插到输入框光标处并聚焦（让当前会话的模型去找它）
+  const pickMember = useCallback(
+    (m: CollabMember) => {
+      const ta = taRef.current
+      const s = ta?.selectionStart ?? input.length
+      const e = ta?.selectionEnd ?? input.length
+      const t = `@${m.alias} `
+      setInput(input.slice(0, s) + t + input.slice(e))
+      const pos = s + t.length
+      requestAnimationFrame(() => {
+        const el = taRef.current
+        if (el) {
+          el.focus()
+          el.setSelectionRange(pos, pos)
+        }
+      })
+    },
+    [input]
+  )
   // P2C：行评论回传 —— 审阅清单（点 diff 行号加入；回传组装成一条 user 消息走现有发送通道）。
   // 切会话清空（按 sessionId：同工作区多会话 cwd 相同，按 cwd 清空会失效，清单会串会话）。
   const [reviewItems, setReviewItems] = useState<ReviewItem[]>([])
@@ -2385,6 +2563,18 @@ export function ChatView({
         >
           🤖 子代理{agents.length > 0 ? ` ${agents.length}` : ''}
         </button>
+        {/* 协作组：当前会话所在协作组的成员与在线状态，点它展开/收起 */}
+        <button
+          className={`chat-head-btn agents-entry peers-entry${peersOpen ? ' open' : ''}`}
+          onClick={() => {
+            if (!peersOpen) loadPeers()
+            setPeersOpen((o) => !o)
+          }}
+          title={collabGroup ? `协作组「${collabGroup.name}」` : '当前会话未加入协作组（点开可管理）'}
+          data-testid="peers-entry"
+        >
+          ↔ 协作{collabGroup ? ` · ${collabGroup.name}` : ''}
+        </button>
         {/* P2B④：plan 模式 → 计划入口（面板在下方，按钮仅作状态提示/锚点） */}
         {settings?.permissionMode === 'plan' && (
           <button className="chat-head-btn plan-entry" title="当前处于计划模式">
@@ -2452,6 +2642,18 @@ export function ChatView({
       {/* P3 子代理浏览器（顶部抽屉，受控展开；点"子代理"按钮展开，空也显示提示） */}
       {agentsOpen && (
         <AgentsPanel agents={agents} open={agentsOpen} onToggle={() => setAgentsOpen((o) => !o)} />
+      )}
+      {/* 多会话协作面板（顶部抽屉；点"协作"按钮展开） */}
+      {peersOpen && (
+        <CollabDrawer
+          group={collabGroup}
+          self={collabSelf}
+          peers={peers}
+          loading={peersLoading}
+          onRefresh={loadPeers}
+          onPick={pickMember}
+          onManage={() => onOpenCollab?.()}
+        />
       )}
       {/* P2B④：Plan 面板（plan 模式 / 刚批准执行中 / 已完成 时显示） */}
       {settings && <PlanPanel messages={messages} planMode={settings.permissionMode === 'plan'} planText={planText} />}

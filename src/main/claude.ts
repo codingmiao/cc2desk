@@ -11,8 +11,11 @@
 //   killSession / isLive / liveSessionIds / stopAllSessions
 // 新增：pendingResolver（permRespond 用）、isRunning（退出警告用）。
 import { parseEvent, computeTurnMetrics } from './storage'
-import { InputPump, StreamAssembler } from './pure/stream'
+import { InputPump, StreamAssembler, holdIfQueued as holdIfQueuedPure, isToolResultOnly, noteQueued, onPromptStarted, releaseQueuedHold } from './pure/stream'
 import { extractSettingsArg, applyStreamEvent, runningSessionIds } from './hooks'
+import { peerNameFor, surfaceNativeInbound, injectRelay, buildPeerMcp, peerJsonl, type PeerEngineDeps } from './pure/peers'
+import { peerBubble, type PeerInbound } from '../shared/peers'
+import { peerSend as hubPeerSend, peerContext, collabAppendForOpts, registerPeerSink } from './peers'
 import {
   remoteStartSession,
   remoteStartSessionIdle,
@@ -77,10 +80,28 @@ interface LiveSession {
   // 让状态栏三切换器/用量环打开即显示。priming 轮的输出在 runMessageLoop 里整体吞掉。
   priming?: boolean
   primingTimer?: ReturnType<typeof setTimeout>
+  // 回合进行中推进泵、去向还没定的消息正文；回合结束时还有 → 保持 running（见 pure/stream.ts）
+  queued: string[]
+  queuedTimer?: ReturnType<typeof setTimeout>
   // P2B①：流组装器（stream_event → 节流 partial / subagent-delta）
   stream?: StreamAssembler
   // P2B③：进行中的子代理（Agent/Task）toolUseId 集合；其 tool_result 到达 → emit subagent-end
   agentToolUseIds?: Set<string>
+  // 多会话协作（pure/peers.ts PeerCapable）：cwd 定位本会话 jsonl（原生入站补读）；
+  // seenPeers 去重已补读的入站；bypass 决定中继配对；peerName = 注册表里的会话名
+  cwd: string
+  seenPeers: Set<string>
+  bypass: boolean
+  peerName: string
+  peerPollAt?: number
+  lastResultAt?: number
+}
+
+// pure/peers.ts 的引擎回调：气泡 / 状态 / 状态机（与 claude.ts 同一套出口）
+const peerDeps: PeerEngineDeps<LiveSession> = {
+  emitPeer: (s, p: PeerInbound, key: string, ts: number) => s.emit({ type: 'event', sessionId: s.id, event: peerBubble(p, 'windows', key, ts) }),
+  setStatus: (s, status) => setStatus(s, status),
+  applyStreamEvent: (sessionId, event) => applyStreamEvent(sessionId, event)
 }
 
 const sessions = new Map<string, LiveSession>()
@@ -108,6 +129,19 @@ export function isRunning(sessionId: string): boolean {
 function setStatus(s: LiveSession, status: SessionStatus): void {
   s.status = status
   s.emit({ type: 'status', sessionId: s.id, status })
+}
+
+// 回合结束但流里还排着消息（peer 中继 / 协作组通知落在收尾瞬间）→ 保持 running（pure/stream.ts）
+function holdIfQueued(s: LiveSession): boolean {
+  return holdIfQueuedPure(
+    s,
+    peerJsonl(s.cwd, s.id),
+    () => sessions.get(s.id) === s,
+    () => {
+      applyStreamEvent(s.id, 'Stop')
+      setStatus(s, 'idle')
+    }
+  )
 }
 
 // permRespond 用：取出并删除某条权限请求的 resolver（取出即删 → 双击/重复提交幂等）。
@@ -213,6 +247,7 @@ export async function setSessionPermissionMode(sessionId: string, mode: string):
   if (!s.q || !s.settings) throw new Error('会话不在线')
   await s.q.setPermissionMode(mode as Parameters<Query['setPermissionMode']>[0])
   s.settings.permissionMode = mode
+  s.bypass = mode === 'bypassPermissions'
   emitSettings(s)
 }
 
@@ -324,7 +359,12 @@ export async function getContextUsage(sessionId: string): Promise<ContextUsage |
 //   fullPermissions → permissionMode:'bypassPermissions' + allowDangerouslySkipPermissions
 //   （此时 canUseTool 不会被调）；固定 includePartialMessages:true + canUseTool。
 // 注意：prompt 不在 Options 里，是 query() 的顶层参数（见 startSession）。
-function buildSdkOptions(opts: StartSessionOpts, canUseTool: CanUseTool): Options {
+function buildSdkOptions(
+  opts: StartSessionOpts,
+  canUseTool: CanUseTool,
+  sdkMod: typeof import('@anthropic-ai/claude-agent-sdk'),
+  s: LiveSession
+): Options {
   const { rest: extraArgs, settingsPath: settingsFromArgs } = extractSettingsArg(opts.extraArgs)
   const extra: Record<string, string | null> = {}
   for (let i = 0; i < extraArgs.length; i++) {
@@ -339,13 +379,28 @@ function buildSdkOptions(opts: StartSessionOpts, canUseTool: CanUseTool): Option
   // settings 路径：字段优先（与旧版一致），额外参数里那份已被 extractSettingsArg 抽走。
   const settingsPath = opts.settingsPath || settingsFromArgs
   if (settingsPath) extra['settings'] = settingsPath
+  // 多会话协作：按项目目录起名（注册表 nameSource "user"），别的会话 ListAgents 时按名字找到本项目；
+  // 用户自己传了 --name 就用他的。同目录开多个会话会重名 → CLI 自动加后缀（name-word-word）。
+  s.peerName = typeof extra['name'] === 'string' && extra['name'] ? extra['name'] : peerNameFor(opts.cwd)
+  if (extra['name'] === undefined) extra['name'] = s.peerName
 
+  // 协作组：是成员 → 系统提示追加"协作组"一节；不是 → 不追加（提示词干净）。见 peers.ts collabAppendForOpts。
+  const collabAppend = collabAppendForOpts(opts)
   const o: Options = {
     cwd: opts.cwd,
     includePartialMessages: true,
     canUseTool,
-    extraArgs: extra
+    extraArgs: extra,
+    systemPrompt: collabAppend ? { type: 'preset', preset: 'claude_code', append: collabAppend } : { type: 'preset', preset: 'claude_code' },
+    // 进程内 MCP server：peers_list / peer_send（常驻，组外会话里闲置，见 pure/peers.ts）
+    mcpServers: {
+      cc2desk: buildPeerMcp(sdkMod, {
+        context: () => peerContext(s.id, 'windows'),
+        send: (to, message, summary) => hubPeerSend({ sessionId: s.id, hostLabel: 'windows', bypass: s.bypass }, to, message, summary)
+      })
+    }
   }
+  s.bypass = !!opts.fullPermissions
   if (opts.resumeId) o.resume = opts.resumeId
   // Side Chat 带上下文分叉：resume = forkFrom 且 forkSession → 新 sessionId，原会话不动
   if (opts.forkFrom) {
@@ -393,12 +448,16 @@ async function runMessageLoop(
     for await (const msg of q) {
       if (msg.type === 'system' && msg.subtype === 'init') {
         const sid = (msg as { session_id?: string }).session_id
+        // 第二个 init（且不在 priming）= CLI 刚收下一条别的会话发来的跨会话消息：
+        // 消息本体不在 SDK 流上，只在 jsonl → 补读出来画气泡（pure/peers.ts surfaceNativeInbound）
+        const secondInit = settled && !s.priming
         if (sid && !s.id) {
           // 新会话：init 带回真实 session_id，回填 + 注册
           s.id = sid
           sessions.set(s.id, s)
           pendingSessions.delete(s)
         }
+        if (secondInit) surfaceNativeInbound(s, peerDeps)
         if (!settled) {
           settled = true
           if (timeout) clearTimeout(timeout)
@@ -412,11 +471,14 @@ async function runMessageLoop(
           permissionMode: typeof im.permissionMode === 'string' ? im.permissionMode : 'default',
           effort: typeof im.effort === 'string' ? im.effort : null
         }
+        s.bypass = s.settings.permissionMode === 'bypassPermissions'
         emitSettings(s)
         void fetchSupportedModels(s)
         void fetchSupportedCommands(s)
         continue
       }
+      // CLI 拿排队的消息开了新回合（回放一条 user 提示，不是 tool_result）→ 销账（pure/stream.ts）
+      if (msg.type === 'user' && !isToolResultOnly(msg)) onPromptStarted(s, msg)
       // P2.4 priming 轮（/model 本地命令）：init 已在上面处理过，其余消息整体吞掉 ——
       // 不 emit（/model 的本地回复不进聊天流）、不驱动状态机、不算指标。
       // 收到 priming 的 result 即结束吞消息；后续真实消息走正常路径。
@@ -436,6 +498,7 @@ async function runMessageLoop(
         const pm = (msg as { permissionMode?: unknown }).permissionMode
         if (typeof pm === 'string' && s.settings && s.settings.permissionMode !== pm) {
           s.settings.permissionMode = pm
+          s.bypass = pm === 'bypassPermissions'
           emitSettings(s)
         }
       }
@@ -507,6 +570,7 @@ async function runMessageLoop(
       }
       // P2：result → 每轮指标（usage 单轮直用，duration_api_ms 累计做差）；api_retry 计数
       if (msg.type === 'result') {
+        s.lastResultAt = Date.now()
         // 用户点"停止"之后的第一条 result = 被中止的那一轮：标成"已停止"（SDK 照常给
         // result + usage，不标的话 UI 显示"✓ 完成 · ↑0 ↓0"，像正常跑完）。
         const interrupted = !!s.interruptedAt && Date.now() - s.interruptedAt < 60000
@@ -536,8 +600,10 @@ async function runMessageLoop(
           applyStreamEvent(s.id, 'PreToolUse')
         }
       } else if (msg.type === 'result') {
-        applyStreamEvent(s.id, 'Stop')
-        setStatus(s, 'idle')
+        if (!holdIfQueued(s)) {
+          applyStreamEvent(s.id, 'Stop')
+          setStatus(s, 'idle')
+        }
       }
     }
   } catch (e) {
@@ -559,6 +625,7 @@ async function runMessageLoop(
     }
     // priming 兜底计时器清理 + 未注册会话出队
     if (s.primingTimer) clearTimeout(s.primingTimer)
+    releaseQueuedHold(s)
     pendingSessions.delete(s)
     // 循环退出 = 进程结束。若该句柄仍是当前会话（没被 kill 换掉）→ 移除 + 通知。
     if (sessions.get(s.id) === s) {
@@ -574,6 +641,8 @@ async function runMessageLoop(
 // 始终显式返回 allow / deny（绝不返回 null）——我们要弹卡片，不交给 SDK 默认。
 function makeCanUseTool(s: LiveSession): CanUseTool {
   return async (toolName, input, o) => {
+    // cc2desk 自己的协作工具（peers_list / peer_send）：只读花名册 / 投递消息，不弹权限卡
+    if (toolName.startsWith('mcp__cc2desk__')) return { behavior: 'allow', updatedInput: input }
     s.status = 'waiting-permission'
     applyStreamEvent(s.id, 'Notification', 'permission_prompt')
     s.emit({ type: 'status', sessionId: s.id, status: 'waiting-permission' })
@@ -637,13 +706,18 @@ export function startSession(
     const s: LiveSession = {
       id: '',
       status: 'running',
+      queued: [],
       emit,
       pump,
       pendingPerms: new Map(),
-      retriesSinceResult: 0
+      retriesSinceResult: 0,
+      cwd: opts.cwd,
+      seenPeers: new Set(),
+      bypass: !!opts.fullPermissions,
+      peerName: ''
     }
     const canUseTool = makeCanUseTool(s)
-    const options = buildSdkOptions(opts, canUseTool)
+    const options = buildSdkOptions(opts, canUseTool, sdkMod, s)
     // 首条消息先入泵，query() 起进程后 SDK 会读到它 → 触发 init
     pump.push({ type: 'user', message: { role: 'user', content: firstMessage }, parent_tool_use_id: null })
     pendingSessions.add(s) // id 未回填前不在 sessions 里，退出时由 stopAllSessions 兜底杀
@@ -689,18 +763,23 @@ export function startSessionIdle(opts: StartSessionOpts, emit: (e: LiveEvent) =>
       const s: LiveSession = {
         id: opts.resumeId ?? '',
         status: 'idle',
+        queued: [],
         emit,
         pump,
         pendingPerms: new Map(),
         retriesSinceResult: 0,
-        priming: true
+        priming: true,
+        cwd: opts.cwd,
+        seenPeers: new Set(),
+        bypass: !!opts.fullPermissions,
+        peerName: ''
       }
       // 兜底：priming result 10s 内没来（CLI 异常）就解除吞消息状态，后续消息照常下发
       s.primingTimer = setTimeout(() => {
         s.priming = false
       }, 10000)
       const canUseTool = makeCanUseTool(s)
-      const options = buildSdkOptions(opts, canUseTool)
+      const options = buildSdkOptions(opts, canUseTool, sdkMod, s)
       if (opts.resumeId) sessions.set(s.id, s)
       else pendingSessions.add(s) // 未注册（id 空），退出时由 stopAllSessions 兜底杀
       try {
@@ -732,6 +811,7 @@ export function sendUserMessage(sessionId: string, text: string): void {
     remoteSend(sessionId, text) // 远端会话（状态机由 daemon 的 state push 驱动）
     return
   }
+  noteQueued(s, text) // 先记再置 running：本回合还在跑 → 这条在 CLI 那边排队
   if (s.status === 'idle' || s.status === 'running') setStatus(s, 'running')
   s.interruptedAt = 0 // 新回合开始：上一轮没等到 result 的"停止"不再算数
   s.pump.push({ type: 'user', message: { role: 'user', content: text }, parent_tool_use_id: null })
@@ -822,3 +902,23 @@ export function stopAllSessions(): void {
   }
   remoteStopAll() // 远端 daemon 连接全拆（daemon 自杀清理会话）
 }
+
+// ---- 多会话协作：把本模块的会话表借给 peers.ts（hub）----
+// peers.ts 被 buildSdkOptions 里的 MCP 工具调用；它要回头读本模块的 sessions 并往里注入 →
+// 用注册回调而不是互相 import（避免循环依赖）。
+registerPeerSink({
+  localSessions: () =>
+    [...sessions.values()].filter((s) => s.id).map((s) => ({
+      sessionId: s.id,
+      name: s.peerName || peerNameFor(s.cwd),
+      cwd: s.cwd,
+      busy: s.status === 'running' || s.status === 'waiting-permission',
+      bypass: s.bypass,
+      entrypoint: 'sdk-ts'
+    })),
+  injectLocal: (sessionId, payload) => {
+    const s = sessions.get(sessionId)
+    if (!s) return '未送达：目标会话已关闭'
+    return injectRelay(s, payload, peerDeps)
+  }
+})

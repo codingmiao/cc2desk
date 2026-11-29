@@ -52,6 +52,13 @@ export type RemoteOp =
   | 'listSkills'
   | 'listMcpServers'
   | 'listAgents'
+  // 多会话协作（docs/DESIGN-COLLAB.md L2）：花名册 + 跨侧中继。
+  // 老 daemon 不认这两个 op → 回"未知 op"，主进程降级成"该侧无花名册"。
+  | 'listPeers'
+  | 'relaySend'
+  // 'peerSend' / 'peerContext' 只在反向请求（daemon → 主进程）里出现，见 REVERSE_ID_BASE
+  | 'peerSend'
+  | 'peerContext'
   | 'shutdown'
 
 // ---- 帧 ----
@@ -70,6 +77,9 @@ export interface RemotePush {
   push: true
   ev: LiveEvent
 }
+// 反向请求（daemon → 主进程）：WSL/SSH 会话里的 peer_send 要找 Windows 侧的目标时用。
+// id 与正向共用一个命名空间，daemon 侧从 REVERSE_ID_BASE 起编号避免撞车。
+export const REVERSE_ID_BASE = 1_000_000
 export type RemoteFrame = RemoteRequest | RemoteResponse | RemotePush
 
 // ---- 帧编解码（NDJSON：一行一帧）----
