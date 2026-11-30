@@ -189,12 +189,14 @@ const EFFORT_LABELS: Record<string, string> = {
 }
 
 const CTX_LABELS: Record<string, string> = {
+  // 延迟加载的工具（kind === 'deferred'）：上下文里只列了名字，完整定义用到时才载入。
+  // 行尾统一标「（按需加载）」，不计入上下文窗口（不画进环）。
   system_prompt: '系统提示词',
   system_tools: '系统工具',
   mcp_tools: 'MCP 工具',
   mcp_instructions: 'MCP 说明',
-  mcp_tools_deferred: 'MCP 工具（窗口外）',
-  system_tools_deferred: '系统工具（窗口外）',
+  mcp_tools_deferred: 'MCP 工具',
+  system_tools_deferred: '系统工具',
   custom_agents: '子代理',
   memory_files: '记忆文件',
   skills: '技能',
@@ -203,6 +205,8 @@ const CTX_LABELS: Record<string, string> = {
   compact_buffer: '压缩预留',
   free_space: '剩余空间'
 }
+
+const DEFERRED_HINT = '按需加载的工具：上下文里只列了工具名，完整定义用到时才载入。这里的 token 数不计入上下文窗口。'
 
 // 分类环配色：CLI 的 color 是语义 token 名（promptBorder / inactive…）不是 hex，
 // 浏览器画不出 → 按 id 自配色板。未知 id 用 name 哈希取稳定色。
@@ -1456,7 +1460,7 @@ function ContextUsagePopup({ usage, onClose }: { usage: ContextUsage | null; onC
             const drill = c.id ? drillRowsFor(usage, c.id) : []
             const deferred = c.kind === 'deferred'
             return (
-              <div key={key} className={`ctx-row${deferred ? ' deferred' : ''}`}>
+              <div key={key} className={`ctx-row${deferred ? ' deferred' : ''}`} title={deferred ? DEFERRED_HINT : undefined}>
                 <div
                   className={`ctx-row-main${drill.length ? ' clickable' : ''}`}
                   onClick={() => drill.length && toggle(key)}
@@ -1464,7 +1468,7 @@ function ContextUsagePopup({ usage, onClose }: { usage: ContextUsage | null; onC
                   <span className="ctx-dot" style={{ background: ctxColor(c) }} />
                   <span className="ctx-name">
                     {label}
-                    {deferred && '（窗口外）'}
+                    {deferred && '（按需加载）'}
                   </span>
                   <span className="ctx-tokens">{fmtTokens(c.tokens)}</span>
                   <span className="ctx-pct">

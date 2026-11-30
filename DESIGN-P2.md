@@ -218,7 +218,7 @@ getContextUsage(id): Promise<ContextUsage | null>       // full 失败 → 降�
   1. **大环**（按 categories 分段着色，`stroke-dasharray` 拼环，`color` 直接用 SDK 给的）+ 图例（中文名 + tokens + 占比；id→中文映射：系统提示词/系统工具/MCP 工具/MCP 说明/子代理/记忆文件/技能/消息/自动压缩预留/剩余空间，未知 id 显示原 name）。
   2. **分类下钻**：图例行可展开 —— 系统提示词 → `systemPromptSections` 逐段；系统工具 → `systemTools` 逐工具；MCP 工具 → `mcpTools` 逐工具（带 server 名）；MCP 说明 → `mcpInstructions` 逐 server；记忆文件/技能/子代理 → 各自逐项。明细行只列 Top（按 tokens 降序，默认前 8 行 + "共 N 项"）。
   3. **消息构成**（固定节）：工具调用 / 工具结果 / 附件 / assistant / user 五段占比条 + `toolCallsByType` 按工具名聚合 Top 列表（调用 tokens / 结果 tokens 两列）——调优时直接看哪个工具最烧上下文。
-- `deferred` 类别的行单独灰显并标注"窗口外"（不占窗口，仅提示）。
+- `deferred` 类别的行单独灰显并标注"（按需加载）"（不占上下文窗口，仅提示；鼠标悬停有说明）。
 - 刷新时机（App.tsx 驱动）：会话打开/切换到该会话时、收到该会话 status→idle 时（即每轮结束）、`/clear` 后的下一条 result。调 `api.getContextUsage(sessionId)` 存 state 传给 ChatView；null（不支持/失败）→ 环显示 `—`。
 
 **每轮指标角标**（替换现有 result-line 的 `$cost`）：
