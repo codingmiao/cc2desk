@@ -617,16 +617,16 @@ export default function App(): JSX.Element {
   const [wslUsers, setWslUsers] = useState<string[]>([])
   const [newWslUser, setNewWslUser] = useState('')
   const [refreshMsInput, setRefreshMsInput] = useState('5000')
-  // 默认显示模式（打开会话时该会话没设 mode 就按它来）。'tui' | 'visual'，缺省 'tui'。
-  const [defaultMode, setDefaultMode] = useState<'tui' | 'visual'>('tui')
-  const [defaultModeInput, setDefaultModeInput] = useState<'tui' | 'visual'>('tui')
+  // 默认显示模式（打开会话时该会话没设 mode 就按它来）。'tui' | 'visual'，缺省 'visual'（内置）。
+  const [defaultMode, setDefaultMode] = useState<'tui' | 'visual'>('visual')
+  const [defaultModeInput, setDefaultModeInput] = useState<'tui' | 'visual'>('visual')
   // ClawdMochi 桌面状态灯：生效中的配置（来自应用设置）+ 设置弹窗里的输入/测试结果。
   const [mochi, setMochi] = useState<MochiCfg>({ enabled: false, url: '' })
   const [mochiOnInput, setMochiOnInput] = useState(false)
   const [mochiUrlInput, setMochiUrlInput] = useState('')
   // 测试连接的结果：ok=true 绿（含"连接中…"）/ false 红
   const [mochiTest, setMochiTest] = useState<{ ok: boolean; msg: string } | null>(null)
-  const defaultModeRef = useRef<'tui' | 'visual'>('tui')
+  const defaultModeRef = useRef<'tui' | 'visual'>('visual')
   useEffect(() => {
     defaultModeRef.current = defaultMode
   }, [defaultMode])
@@ -763,7 +763,7 @@ export default function App(): JSX.Element {
       setRefreshMs(s.refreshMs)
       setRefreshMsInput(String(s.refreshMs))
       setWslUsers(s.wslUsers)
-      const dm = s.defaultMode === 'visual' ? 'visual' : 'tui'
+      const dm = s.defaultMode === 'tui' ? 'tui' : 'visual'
       setDefaultMode(dm)
       setDefaultModeInput(dm)
       const mo = s.mochi ?? { enabled: false, url: '' }
@@ -837,7 +837,11 @@ export default function App(): JSX.Element {
     if (ph === 'ready') toast(`新版本 ${s.version} 已下载，退出应用时自动安装（设置 → 应用更新 可立即重启）`, 8000)
     else if (ph === 'done') toast(`已更新到 ${s.currentVersion}`, 6000)
     else if (ph === 'rolledback') toast(`更新失败：${s.error ?? '新版本启动失败，已回滚'}`, 10000)
-    else if (ph === 'manual') toast(`发现新版本 ${s.version}，需要手动下载安装包（设置 → 应用更新）`, 8000)
+    else if (ph === 'manual')
+      toast(
+        s.tooOld ? `当前版本过低，不能在线更新到 ${s.version}，请下载安装包手动安装（设置 → 应用更新）` : `发现新版本 ${s.version}，需要手动下载安装包（设置 → 应用更新）`,
+        8000
+      )
     else if (ph === 'available') toast(`发现新版本 ${s.version}${s.error ? ` · ${s.error}` : '（自动下载已关闭，可到 设置 → 应用更新 下载）'}`, 8000)
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [update])
@@ -2537,7 +2541,7 @@ export default function App(): JSX.Element {
                     .settingsSet({ refreshMs: ms, wslUsers, defaultMode: defaultModeInput, mochi: mo })
                     .then((s: { refreshMs: number; defaultMode?: 'tui' | 'visual'; mochi?: MochiCfg }) => {
                       setRefreshMs(s.refreshMs)
-                      const dm = s.defaultMode === 'visual' ? 'visual' : 'tui'
+                      const dm = s.defaultMode === 'tui' ? 'tui' : 'visual'
                       setDefaultMode(dm)
                       setDefaultModeInput(dm)
                       // 地址不合法会被 main 清空 → 回显清空后的

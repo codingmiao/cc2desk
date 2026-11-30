@@ -33,6 +33,7 @@ export interface UpdateState {
   autoDownload: boolean
   othersRunning: boolean
   zipUrl: string | null
+  tooOld: boolean
 }
 
 interface AppUpdateSettings {
@@ -105,7 +106,9 @@ export function UpdatePanel({ state, onInstall }: { state: UpdateState | null; o
         line = `正在应用 ${st.version}…`
         break
       case 'manual':
-        line = `发现新版本 ${st.version}，但需要手动下载安装包`
+        line = st.tooOld
+          ? `当前版本 ${st.currentVersion} 过低，不能在线更新到 ${st.version}，请下载安装包手动安装`
+          : `发现新版本 ${st.version}，但需要手动下载安装包`
         break
       default:
         line = `当前版本 ${st.currentVersion} · 上次检查 ${fmtTime(st.checkedAt)}`
@@ -193,7 +196,9 @@ export function UpdatePanel({ state, onInstall }: { state: UpdateState | null; o
         )}
       </div>
       <div className="form-hint">
-        更新是增量的（只下载变化的文件）；安装前旧文件全部备份，新版本启动失败会自动回滚。
+        {st?.phase === 'manual'
+          ? '下载后解压、覆盖到安装目录即可（先退出 cc2desk；data 目录里的会话和设置会保留）。'
+          : '更新是增量的（只下载变化的文件）；安装前旧文件全部备份，新版本启动失败会自动回滚。'}
       </div>
     </div>
   )

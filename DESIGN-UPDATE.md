@@ -71,6 +71,13 @@ channel 文件：
   所以换镜像/换域名不用重签。
 - 防降级：清单版本 ≤ 当前版本 → 不更新（`uptodate`）。
 - `minUpdater`：清单需要的最低 updater 协议版本；客户端低于它 → `manual`（提示手动下载 zip）。
+  协议版本：`1` = 0.2.1–0.2.4（不认 `minVersion`），`2` = 0.2.5 起。
+- `minVersion`（可选）：还能在线更新到这一版的最低当前版本；客户端当前版本低于它 → `manual`，
+  状态里 `tooOld=true`，文案是「当前版本 X 过低，不能在线更新到 Y，请下载安装包手动安装」。
+  和服务器上还留没留旧版本无关：增量是按客户端**本地文件清单**算的，中间版本从来不需要
+  （0.2.1 能一步到最新）。这个字段是"跨太多版本不想让它在线升"时的人为门槛。
+  协议 1 的客户端不认这个字段，所以 `release.mts --min-version` 一旦指定，`minUpdater` 自动
+  提到 2（它们一律走手动下载）。没装更新器的版本（< 0.2.1）无从提示。
 
 ## 3. 增量策略
 
@@ -105,7 +112,8 @@ rolledback / manual`。
 
 流程：
 
-1. **检查**：拉 channel → 验签 → 比版本/平台/minUpdater → 算 diff → `available`。
+1. **检查**：拉 channel → 验签 → 比版本/平台 → `minUpdater` 高于本客户端或当前版本低于
+   `minVersion` → `manual`（只记目标清单，不算 diff）→ 否则算 diff → `available`。
 2. **下载**：并发拉取变化的文件到 staging（流式 sha256 校验，失败重试）→ `ready`。
    `dl.lock` 保证多实例时只有一个在下，其余从 state.json 读进度。
 3. **触发**（三处，最终都是 detached 起应用器）：
@@ -226,6 +234,7 @@ npx tsx scripts/release.mts [--version X] [--channel stable] [--notes "..."]
                             [--skip-build] [--from-stage] [--stage-only]
                             [--no-zip] [--upload] [--force]
                             [--no-remote] [--remote-platforms linux-x64,…]
+                            [--min-version X.Y.Z] [--min-updater 1|2]
 
 npx tsx scripts/release-remote.mts [--platforms …] [--upload]     只补远端包，不重发版本
 npx tsx scripts/verify-site.mts <baseUrl> [--full] [--remote-full]  只读校验线上站点
@@ -250,6 +259,13 @@ npx tsx scripts/verify-site.mts <baseUrl> [--full] [--remote-full]  只读校验
    - 只打本次发布的版本目录成 tar 上传到 `/tmp`，远端在 `.incoming-<version>` 解包后
      **原子改名**到位（`rm -rf 旧版本目录 && mv`）；channel 文件**最后**单独传，保证指针
      永远晚于内容。传完通过 HTTP 重新拉 channel 验签核对版本。
+
+**在线更新门槛**（`deploy.mts release` 原样转传同样两个参数）：
+
+- 默认不设门槛：发布过的任何版本都能在线更新到这一版（`minUpdater: 1`，不带 `minVersion`）。
+- `--min-version X.Y.Z`：当前版本 < X 的客户端提示「版本过低」+ 全量包地址。
+  不能高于要发布的版本。
+- `--min-updater N`（1..当前协议版本）：一般不用单独给；给了 `--min-version` 就是 2。
 
 **远端包**（默认随发布一起做，`--no-remote` 跳过；`--remote-platforms` 默认只有 `linux-x64`，
 其它平台显式指定）：

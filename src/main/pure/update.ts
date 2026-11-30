@@ -6,7 +6,9 @@ import fs from 'fs'
 
 export const UPDATE_FORMAT = 1
 // updater 协议版本：清单的 minUpdater 高于它 → 本客户端看不懂，只能提示手动装 zip。
-export const UPDATER_VERSION = 1
+//   1 = 0.2.1–0.2.4（只认 minUpdater，不认 minVersion）
+//   2 = 0.2.5 起（认 minVersion：当前版本低于它 → 版本过低，提示手动装 zip）
+export const UPDATER_VERSION = 2
 export const UPDATE_PLATFORM = 'win32-x64'
 
 export interface ManifestFile {
@@ -22,6 +24,10 @@ export interface UpdateManifest {
   version: string
   platform: string
   minUpdater: number
+  // 可选：还能在线更新到这一版的最低当前版本。当前版本更低 → manual（版本过低，
+  // 提示下载全量 zip）。不认这个字段的老客户端（协议 1）会忽略它——要把它们也拦下，
+  // 得同时把 minUpdater 提到 2。
+  minVersion?: string
   publishedAt: string
   notes: string
   files: ManifestFile[]
@@ -188,6 +194,9 @@ export function validateManifest(m: unknown): asserts m is UpdateManifest {
   }
   if (typeof o.platform !== 'string' || !o.platform) throw new UpdateVerifyError('清单缺 platform')
   if (typeof o.minUpdater !== 'number' || !Array.isArray(o.files)) throw new UpdateVerifyError('清单缺 minUpdater / files')
+  if (o.minVersion !== undefined && (typeof o.minVersion !== 'string' || !/^\d+\.\d+\.\d+([-+][0-9A-Za-z.-]+)?$/.test(o.minVersion))) {
+    throw new UpdateVerifyError('清单 minVersion 非法')
+  }
   const seen = new Set<string>()
   for (const f of o.files as unknown[]) {
     const e = f as Record<string, unknown>
@@ -230,6 +239,11 @@ export function cmpVersion(a: string, b: string): number {
     }
   }
   return 0
+}
+
+// 当前版本 cur 低于清单声明的 minVersion → 版本过低，不让在线更新（跨太多版本）。
+export function versionTooLow(m: Pick<UpdateManifest, 'minVersion'>, cur: string): boolean {
+  return !!m.minVersion && cmpVersion(cur, m.minVersion) < 0
 }
 
 function splitVer(v: string): { num: number[]; pre: string[] } {

@@ -4,9 +4,16 @@
 //                              [--skip-build] [--from-stage] [--stage-only]
 //                              [--no-zip] [--upload] [--force]
 //                              [--no-remote] [--remote-platforms linux-x64]
+//                              [--min-version 0.2.5] [--min-updater 2]
 //
 // 步骤：构建 → 干净组包 dist/release/pkg/<v>/ → 写 update-server.json + 本地清单 →
 //       站点树 dist/release/site/（gzip 文件 + 签名 channel + zip + 远端包 remote/）→ 可选上传。
+//
+// 版本门槛（写进签名清单）：
+//   --min-version X   当前版本低于 X 的客户端不在线更新，提示"版本过低"并给全量包地址。
+//                     协议 1 的客户端（0.2.1–0.2.4）不认这个字段 → 一旦指定，minUpdater 自动提到 2，
+//                     它们也走手动下载（只认 minUpdater）。不指定 = 一直能在线更新到最新（默认）。
+//   --min-updater N   覆盖 minUpdater（默认 1 = 已发布过的客户端都能在线更新；范围 1..UPDATER_VERSION）。
 //
 // 远端包（E 组，见 remote-bundle.mts）：SDK 的 linux 依赖闭包，按 SDK 版本 + 平台命名，
 // 本地已有不重打、服务器已有不重传；--no-remote 跳过。只想补远端包用 release-remote.mts。
@@ -71,6 +78,15 @@ const REMOTE_PLATFORM_LIST = (opt('--remote-platforms') || DEFAULT_REMOTE_PLATFO
   .map((s) => s.trim())
   .filter(Boolean) as RemotePlatform[]
 
+// ---- 版本门槛 ----
+const MIN_VERSION = (opt('--min-version') || '').trim()
+if (MIN_VERSION && !/^\d+\.\d+\.\d+$/.test(MIN_VERSION)) die(`--min-version 非法（要 x.y.z）：${MIN_VERSION}`)
+if (MIN_VERSION && cmpVersion(MIN_VERSION, VERSION) > 0) die(`--min-version ${MIN_VERSION} 高于要发布的版本 ${VERSION}`)
+// 不认 minVersion 的老客户端（协议 1）得靠 minUpdater 拦：指定了门槛就至少要协议 2。
+const MIN_UPDATER = Number(opt('--min-updater') || (MIN_VERSION ? 2 : 1))
+if (!Number.isInteger(MIN_UPDATER) || MIN_UPDATER < 1 || MIN_UPDATER > UPDATER_VERSION) die(`--min-updater 非法（1..${UPDATER_VERSION}）：${opt('--min-updater')}`)
+if (MIN_VERSION && MIN_UPDATER < 2) die('指定了 --min-version 就不能把 --min-updater 降到 1（协议 1 的客户端不认 minVersion）')
+
 if (!/^\d+\.\d+\.\d+([-+][0-9A-Za-z.-]+)?$/.test(VERSION)) die(`版本号非法：${VERSION}`)
 for (const p of REMOTE_PLATFORM_LIST) if (!(REMOTE_PLATFORMS as readonly string[]).includes(p)) die(`不支持的远端平台：${p}`)
 
@@ -134,7 +150,8 @@ for (const rel of all) {
 const manifest: UpdateManifest = {
   ...emptyManifest(),
   version: VERSION,
-  minUpdater: UPDATER_VERSION,
+  minUpdater: MIN_UPDATER,
+  ...(MIN_VERSION ? { minVersion: MIN_VERSION } : {}),
   publishedAt: new Date().toISOString(),
   notes: NOTES,
   files: fileEntries
@@ -145,6 +162,7 @@ fs.writeFileSync(
   JSON.stringify({ format: UPDATE_FORMAT, product: 'cc2desk', version: VERSION, platform: UPDATE_PLATFORM, files: fileEntries }, null, 1)
 )
 console.log(`  ${fileEntries.length} 个文件，共 ${(fileEntries.reduce((a, f) => a + f.size, 0) / 1048576).toFixed(1)}MB`)
+console.log(`  在线更新门槛：minUpdater ${MIN_UPDATER}${MIN_VERSION ? `，minVersion ${MIN_VERSION}` : '（不设版本门槛）'}`)
 
 // ---- 4. 站点树 ----
 step('生成站点树 dist/release/site')

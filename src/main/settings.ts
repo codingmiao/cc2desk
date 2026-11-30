@@ -2,7 +2,7 @@
 // 字段：
 //   refreshMs    会话列表轮询间隔（毫秒）。renderer 读走（setInterval），main 不关心。
 //   wslUsers     WSL 监听用户列表（空 = 只默认用户）。main 进程读走（listWorkspacesWsl 遍历）。
-//   defaultMode  打开会话的默认显示模式（'tui' | 'visual'，缺省 = 'tui'）。renderer 读走。
+//   defaultMode  打开会话的默认显示模式（'tui' | 'visual'，缺省 = 'visual'）。renderer 读走。
 //   mochi        ClawdMochi 桌面状态灯：{ enabled, url }。renderer 按会话状态归并后经 main/mochi.ts 发给设备。
 // 改 wslUsers 会 setMonitoredUsers（清 home 缓存，新增用户要重算 home）。
 // 改 refreshMs 是 renderer 侧动态生效（重设 interval）；wslUsers 也是动态生效（下次轮询就按新用户读）。
@@ -69,7 +69,7 @@ export interface AppSettings {
 const DEFAULTS: AppSettings = {
   refreshMs: 5000,
   wslUsers: [],
-  defaultMode: 'tui',
+  defaultMode: 'visual',
   remoteHosts: [],
   updateServer: '',
   updateChannel: 'stable',

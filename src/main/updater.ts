@@ -32,6 +32,7 @@ import {
   planFiles,
   protectedPath,
   safeRelPath,
+  versionTooLow,
   type LocalManifest,
   type ManifestFile,
   type UpdateManifest,
@@ -50,7 +51,7 @@ export type UpdatePhase =
   | 'applying'
   | 'done'
   | 'rolledback'
-  | 'manual' // 清单要求的 updater 版本更高 → 只能手动装 zip
+  | 'manual' // 不能在线更新（清单要求的 updater 版本更高 / 当前版本过低）→ 提示手动装 zip
 
 export interface UpdateState {
   enabled: boolean
@@ -72,6 +73,7 @@ export interface UpdateState {
   autoDownload: boolean
   othersRunning: boolean // 本目录还有别的实例在跑（它们退出后才会真正应用）
   zipUrl: string | null // phase=manual 时的全量包地址
+  tooOld: boolean // phase=manual 且原因是"当前版本低于清单的 minVersion"
 }
 
 interface Persisted {
@@ -251,9 +253,11 @@ function view(): UpdateState {
   const s = getSettings()
   const base = resolveBaseUrl()
   let zip: string | null = null
+  let tooOld = false
   if (persisted.phase === 'manual') {
     const t = readJson<TargetFile | null>(targetFile, null)
     if (t && base) zip = zipUrl(base, t.manifest)
+    if (t && versionTooLow(t.manifest, app.getVersion())) tooOld = true
   }
   return {
     enabled,
@@ -274,7 +278,8 @@ function view(): UpdateState {
     autoCheck: s.updateAutoCheck !== false,
     autoDownload: s.updateAutoDownload !== false,
     othersRunning: others > 0,
-    zipUrl: zip
+    zipUrl: zip,
+    tooOld
   }
 }
 
@@ -525,7 +530,8 @@ export async function check(): Promise<UpdateState> {
       set({ phase: 'uptodate', version: cur, notes: null, checkedAt })
       return view()
     }
-    if (m.minUpdater > UPDATER_VERSION) {
+    // 在线更新的两个前提：清单的 updater 版本不高于本客户端；当前版本不低于清单的 minVersion
+    if (m.minUpdater > UPDATER_VERSION || versionTooLow(m, cur)) {
       writeJson(targetFile, { manifest: m, replace: [], remove: [] } satisfies TargetFile)
       set({ phase: 'manual', version: m.version, notes: m.notes, checkedAt, error: null })
       return view()

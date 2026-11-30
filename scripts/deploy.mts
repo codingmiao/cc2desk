@@ -11,11 +11,12 @@
 //            有 cc2desk.exe 正从该目录运行 → 拒绝，先退出它。
 //
 //   发布     npx tsx scripts/deploy.mts release [--bump] [--notes-file <f>] [--channel stable]
-//                                     [--allow-dirty] [--force]
+//                                     [--allow-dirty] [--force] [--min-version <v>] [--min-updater <n>]
 //            发到静态服务器（地址在 _pw/release-server.json，公钥登录，都不进 git）。步骤：
 //            工作区必须干净 → 和服务器上的版本比一下（不比它高就用 --bump 自动升一个补丁号并提交
 //            "chore: vX.Y.Z"）→ release.mts --upload → 只读校验线上 → 顺手用同一个包刷新
 //            dist/cc2desk-win2.zip。发布说明：--notes-file，否则 _pw/release-notes.md，否则按提交记录生成。
+//            --min-version / --min-updater 原样转给 release.mts（在线更新的版本门槛，见那边的头注释）。
 import { execFileSync } from 'child_process'
 import crypto from 'crypto'
 import fs from 'fs'
@@ -370,6 +371,10 @@ async function cmdRelease(): Promise<void> {
   step('release.mts --upload')
   const args = [TSX, 'scripts/release.mts', '--channel', channel, '--notes', notes, '--upload']
   if (flag('--force')) args.push('--force')
+  const minVersion = opt('--min-version')
+  if (minVersion) args.push('--min-version', minVersion)
+  const minUpdater = opt('--min-updater')
+  if (minUpdater) args.push('--min-updater', minUpdater)
   run(process.execPath, args)
 
   // 到这里线上已经是新版本了，后面的步骤失败都不算发布失败，单独报出来
@@ -407,7 +412,7 @@ try {
   else if (CMD === 'deploy') cmdDeploy(path.resolve(opt('--to') || TARGET))
   else if (CMD === 'release') await cmdRelease()
   else {
-    console.log('用法：npx tsx scripts/deploy.mts pack | deploy [--to <dir>] | release [--bump] [--notes-file <f>] [--channel <c>] [--allow-dirty] [--force]')
+    console.log('用法：npx tsx scripts/deploy.mts pack | deploy [--to <dir>] | release [--bump] [--notes-file <f>] [--channel <c>] [--allow-dirty] [--force] [--min-version <v>] [--min-updater <n>]')
     process.exit(CMD ? 1 : 0)
   }
 } catch (e) {

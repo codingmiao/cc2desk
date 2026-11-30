@@ -11,6 +11,7 @@ import {
   cmpVersion,
   safeRelPath,
   protectedPath,
+  versionTooLow,
   planFiles,
   hashBuffer,
   emptyRemoteIndex,
@@ -155,6 +156,27 @@ t('路径安全', () => {
   }
   if (!protectedPath('data/settings.json') || !protectedPath('.CC2DESK-UPDATE/state.json')) throw new Error('protected')
   if (protectedPath('resources/app/data.js')) throw new Error('not protected')
+})
+
+t('minVersion：可选，校验 + 保留', () => {
+  const plain = parseChannel(sign(sample()), pub)
+  eq(plain.minVersion, undefined)
+  if (versionTooLow(plain, '0.0.1')) throw new Error('no minVersion must never be too low')
+  const m = sample('0.2.9')
+  ;(m as unknown as Record<string, unknown>).minVersion = '0.2.5'
+  const p = parseChannel(sign(m), pub)
+  eq(p.minVersion, '0.2.5')
+  if (!versionTooLow(p, '0.2.1') || !versionTooLow(p, '0.2.4') || versionTooLow(p, '0.2.5') || versionTooLow(p, '0.2.9')) {
+    throw new Error('threshold is wrong')
+  }
+  if (!versionTooLow(p, '0.2.5-rc.1')) throw new Error('prerelease below the threshold')
+})
+t('minVersion 非法 → 拒绝', () => {
+  for (const bad of ['abc', '0.2', '0.2.x', 'v0.2.5', 5, null]) {
+    const m = sample('0.2.9') as unknown as Record<string, unknown>
+    m.minVersion = bad
+    throws(() => parseChannel(sign(m), pub), /minVersion/)
+  }
 })
 
 function mf(p: string, sha: string, size = 1): ManifestFile {
