@@ -7,6 +7,7 @@ import type {
   LiveEvent,
   PermissionRequest,
   RemoteProgress,
+  SessionMeta,
   SessionSettings,
   SessionStatus,
   TaskState,
@@ -28,6 +29,8 @@ import { SettingsFilesPanel, SettingsFilePicker } from './SettingsFiles'
 import { UpdatePanel, type UpdateState } from './UpdatePanel'
 import { SchedulerPanel } from './SchedulerPanel'
 import { CollabPanel } from './CollabPanel'
+import { findMemberSession } from './collabView'
+import type { CollabGroup, CollabMember } from '../../shared/collab'
 import { mergeMessages } from './merge'
 import { confirm } from './confirm'
 
@@ -336,6 +339,11 @@ export default function App(): JSX.Element {
   // 不重读历史 —— live 视图已经是最新的，重读反而会用 jsonl 快照盖掉刚到的事件
   //（协作组通知气泡 E2E 实测：注入 0.8s 后点了一下会话，气泡消失、模型的回应却还在）。
   const aliveRef = useRef(new Set<string>())
+  // 协作组「全部打开」的后台启动结果（按 sessionId）：init 到达（settings 事件）= 成功；error 事件 = 失败。
+  // Windows 上 startSessionIdle(resumeId) 立刻 resolve，起不起得来要看后面的事件。
+  const collabOpenOkRef = useRef(new Set<string>())
+  const collabOpenFailRef = useRef(new Map<string, string>())
+  const collabTrackedRef = useRef(new Set<string>()) // 「全部打开」正在等结果的会话 id
   // ---- 消息排队（渲染层，按会话分桶；Windows / WSL / SSH 同一套逻辑，不改 daemon 协议）----
   // 生成中（busy）Enter → 进队列而不是被忽略；本轮"正常"结束（status idle 且没被停止/出错）
   // → 自动发队首一条；用户点"停止"、本轮出错、远端掉线重连 → hold（队列保留但不自动发，
@@ -614,6 +622,10 @@ export default function App(): JSX.Element {
   // 协作组管理面板（全局，顶栏「↔ 协作组」）
   const [showCollab, setShowCollab] = useState(false)
   const [collabRev, setCollabRev] = useState(0)
+  // 协作组列表（侧栏「协作组」选项卡 + 管理面板共用）。保存 / 删除后由面板回调 reload。
+  const [collabGroups, setCollabGroups] = useState<CollabGroup[]>([])
+  const [collabOpening, setCollabOpening] = useState<Set<string>>(() => new Set()) // 正在「全部打开」的组 id
+  const collabOpeningRef = useRef(new Set<string>())
   const [wslUsers, setWslUsers] = useState<string[]>([])
   const [newWslUser, setNewWslUser] = useState('')
   const [refreshMsInput, setRefreshMsInput] = useState('5000')
@@ -913,8 +925,13 @@ export default function App(): JSX.Element {
       // 多会话并发：切走不停上一个会话的进程。不同会话各写各的 jsonl，互不冲突。
       const host = sel.host
       // WSL 内置已解禁（远端 daemon，DESIGN-REMOTE batch C）；SSH 内置同路（batch D，终端不支持）。
-      const effectiveMode: 'tui' | 'visual' =
-        host === 'ssh' ? 'visual' : (sel.mode ?? defaultModeRef.current)
+      // 协作组「全部打开」会在后台把成员按内置模式起起来（只有内置进程收得到协作消息）。
+      // 终端模式的会话被它起了之后再点开：跟着活着的内置进程走（显示内置视图），
+      // 不去挂终端 —— 同一会话 内置/终端 互斥，挂终端就得先杀掉它。保存的显示模式不改，
+      // 进程关掉后再点开照旧回终端。
+      const wantTui = host !== 'ssh' && (sel.mode ?? defaultModeRef.current) === 'tui'
+      const followSdk = wantTui && !!sel.sessionId && aliveRef.current.has(sel.sessionId)
+      const effectiveMode: 'tui' | 'visual' = host === 'ssh' || followSdk ? 'visual' : wantTui ? 'tui' : 'visual'
       // mode 落到 selection 上 → 驱动 currentIsTerminal（显示模式）。
       setSelection({ ...sel, host, mode: effectiveMode })
       // busy 是视图级全局态，切会话必须按目标会话重 derive：上个会话生成中的 busy
@@ -1071,10 +1088,13 @@ export default function App(): JSX.Element {
       if (ev.type === 'error') {
         erroredRef.current.add(ev.sessionId)
         setHold(ev.sessionId, true)
+        if (collabTrackedRef.current.has(ev.sessionId)) collabOpenFailRef.current.set(ev.sessionId, ev.message)
       }
       if (ev.type === 'status') {
-        if (ev.status === 'stopped') aliveRef.current.delete(ev.sessionId)
-        else aliveRef.current.add(ev.sessionId)
+        if (ev.status === 'stopped') {
+          aliveRef.current.delete(ev.sessionId)
+          collabOpenOkRef.current.delete(ev.sessionId)
+        } else aliveRef.current.add(ev.sessionId)
         if (ev.status === 'idle') {
           erroredRef.current.delete(ev.sessionId)
           fireQueue(ev.sessionId)
@@ -1094,6 +1114,8 @@ export default function App(): JSX.Element {
       // P2 settings 事件（模型/权限/思考强度变化）：按会话分桶，后台会话也同步。
       if (ev.type === 'settings') {
         setSettingsMap((prev) => ({ ...prev, [ev.sessionId]: ev.settings }))
+        aliveRef.current.add(ev.sessionId)
+        collabOpenOkRef.current.add(ev.sessionId)
         // 用量环补拉：settings 事件 = 会话已 live（init 到达、s.q 就绪）。
         // 打开会话时 useEffect 那次 getContextUsage 早于 startSessionIdle 完成 → null；
         // 这里补拉一次（仅当前选中会话，ctxUsage 只存当前会话）。
@@ -1607,6 +1629,145 @@ export default function App(): JSX.Element {
     [refreshFull]
   )
 
+  // ---- 协作组：一键打开 / 关闭全组（docs/DESIGN-COLLAB.md §12）----
+  // 协作组列表：挂载时读一次；保存 / 删除后由面板回调重读。
+  const reloadCollab = useCallback(async () => {
+    try {
+      const g = await api.collabList()
+      setCollabGroups(Array.isArray(g) ? g : [])
+    } catch {
+      /* 读不到按空处理 */
+    }
+  }, [])
+  useEffect(() => {
+    void reloadCollab()
+  }, [reloadCollab])
+
+  // 全部打开：把组里没开着的成员在后台按内置模式起起来（只有内置进程收得到协作消息）；
+  // 已经开着的不动，也不切换当前选中的会话。并发上限 3（每个成员一个 claude 进程，别一次全拉起来）。
+  // 结果等 init（settings 事件）或 error：Windows 上 startSessionIdle(resumeId) 立刻 resolve，
+  // 起不起得来要看后面的事件。最后弹一条汇总 toast。
+  const collabToast = useCallback((msg: string) => {
+    setToast(msg)
+    setTimeout(() => setToast(''), 9000)
+  }, [])
+  const openCollabGroup = useCallback(
+    async (g: CollabGroup) => {
+      if (collabOpeningRef.current.has(g.id)) return
+      collabOpeningRef.current.add(g.id)
+      setCollabOpening(new Set(collabOpeningRef.current))
+      try {
+        await refreshFull() // 先拿最新列表：成员的会话可能刚被删
+        const wss = workspacesRef.current
+        // 分类：找不到会话 / 内置进程开着 / 终端里开着 / 没开
+        type Item = { m: CollabMember; kind: 'missing' } | { m: CollabMember; kind: 'terminal' | 'open'; hit: { ws: Workspace; s: SessionMeta } } | { m: CollabMember; kind: 'closed'; hit: { ws: Workspace; s: SessionMeta } }
+        const items: Item[] = await Promise.all(
+          g.members.map(async (m): Promise<Item> => {
+            const hit = findMemberSession(wss, m)
+            if (!hit) return { m, kind: 'missing' }
+            if (Object.values(openTerminalRef.current).some((v) => v.sessionId === m.sessionId)) return { m, kind: 'terminal', hit }
+            if (await api.isLive(m.sessionId).catch(() => false)) return { m, kind: 'open', hit }
+            return { m, kind: 'closed', hit }
+          })
+        )
+        const closed = items.filter((x): x is Extract<Item, { kind: 'closed' }> => x.kind === 'closed')
+        const failed = new Map<CollabMember, string>()
+        const started: Extract<Item, { kind: 'closed' }>[] = []
+        let next = 0
+        const worker = async () => {
+          while (next < closed.length) {
+            const it = closed[next++]
+            const { ws, s } = it.hit
+            collabOpenOkRef.current.delete(s.sessionId)
+            collabOpenFailRef.current.delete(s.sessionId)
+            collabTrackedRef.current.add(s.sessionId)
+            try {
+              await api.startSessionIdle({
+                host: s.host,
+                cwd: ws.cwd,
+                resumeId: s.sessionId,
+                extraArgs: s.extraArgs,
+                settingsPath: s.settingsPath,
+                wslUser: s.wslUser,
+                sshHost: s.sshHost,
+                fullPermissions: s.fullPermissions,
+                maxBudgetUsd: s.maxBudgetUsd
+              })
+              started.push(it)
+            } catch (e) {
+              failed.set(it.m, collabOpenFailRef.current.get(s.sessionId) ?? errText(e))
+              collabTrackedRef.current.delete(s.sessionId)
+            }
+          }
+        }
+        await Promise.all([worker(), worker(), worker()])
+        // 等每个起过的会话 init 到达或出错；超时的看进程还在不在
+        const deadline = Date.now() + 30000
+        for (;;) {
+          const pending = started.filter((x) => !collabOpenOkRef.current.has(x.hit.s.sessionId) && !collabOpenFailRef.current.has(x.hit.s.sessionId))
+          if (pending.length === 0 || Date.now() > deadline) break
+          await new Promise((r) => setTimeout(r, 300))
+        }
+        for (const x of started) {
+          const id = x.hit.s.sessionId
+          collabTrackedRef.current.delete(id)
+          const err = collabOpenFailRef.current.get(id)
+          if (err) failed.set(x.m, err)
+          else if (!collabOpenOkRef.current.has(id) && !(await api.isLive(id).catch(() => false))) failed.set(x.m, '启动后没有响应')
+          collabOpenOkRef.current.delete(id)
+          collabOpenFailRef.current.delete(id)
+        }
+        refreshFull()
+        const opened = items.filter((x) => (x.kind === 'open' ? true : x.kind === 'closed' && !failed.has(x.m))).length
+        const parts: string[] = []
+        if (opened > 0) parts.push(`已打开 ${opened}/${g.members.length} 个`)
+        if (failed.size > 0) parts.push(`失败：${[...failed].map(([m, e]) => `${m.alias}（${e.slice(0, 60)}）`).join('、')}`)
+        const term = items.filter((x) => x.kind === 'terminal').map((x) => x.m.alias)
+        if (term.length > 0) parts.push(`${term.join('、')} 在终端里开着，收不到协作消息`)
+        const missing = items.filter((x) => x.kind === 'missing').length
+        if (missing > 0) parts.push(`${missing} 个成员的会话已不在列表里`)
+        if (parts.length === 0) parts.push('成员都已打开')
+        collabToast(`协作组「${g.name}」：${parts.join('；')}`)
+      } finally {
+        collabOpeningRef.current.delete(g.id)
+        setCollabOpening(new Set(collabOpeningRef.current))
+      }
+    },
+    [refreshFull, collabToast]
+  )
+
+  // 全部关闭：停掉组里开着的成员（内置进程 + 终端 pty）；当前看的就是组里的会话 → 取消选中。
+  // 有成员正在跑 / 等确认才弹确认框，全都空闲就直接关。
+  const closeCollabGroup = useCallback(
+    async (g: CollabGroup) => {
+      await refreshFull()
+      const live: SessionSel[] = []
+      for (const m of g.members) {
+        const hit = findMemberSession(workspacesRef.current, m)
+        if (!hit) continue
+        if (!hit.s.live && !(await api.isLive(m.sessionId).catch(() => false))) continue
+        live.push({
+          wsDir: hit.ws.dir,
+          cwd: hit.ws.cwd,
+          sessionId: hit.s.sessionId,
+          title: hit.s.title,
+          live: true,
+          host: hit.s.host,
+          wslUser: hit.s.wslUser,
+          sshHost: hit.s.sshHost
+        })
+      }
+      if (live.length === 0) return
+      const running = live.filter((s) => {
+        const st = sessStateRef.current[s.sessionId]
+        return st === 'running' || st === 'needs-confirm'
+      }).length
+      if (running > 0 && !(await confirm(`协作组「${g.name}」里有 ${running} 个会话正在运行，关闭会中断它们。继续关闭？`, { okText: '全部关闭' }))) return
+      onBatchClose(live)
+    },
+    [refreshFull, onBatchClose]
+  )
+
   // 批量删除：先停 live 的，再删 jsonl + sidecar（确认在 Sidebar 里做，取消不丢选择）
   const onBatchDelete = useCallback(
     (sels: SessionSel[]) => {
@@ -1972,6 +2133,11 @@ export default function App(): JSX.Element {
           onBatchDelete={onBatchDelete}
           sessionState={sessionState}
           wslIssue={wslIssue}
+          collabGroups={collabGroups}
+          collabOpening={collabOpening}
+          onCollabOpenAll={openCollabGroup}
+          onCollabCloseAll={closeCollabGroup}
+          onOpenCollabPanel={() => setShowCollab(true)}
         />
         <div className="main-area">
           {/* 内置视图：当前会话在终端时隐藏（不卸载，保留输入/滚动状态） */}
@@ -2562,6 +2728,11 @@ export default function App(): JSX.Element {
       {showCollab && (
         <CollabPanel
           workspaces={workspaces}
+          groups={collabGroups}
+          opening={collabOpening}
+          onChanged={reloadCollab}
+          onOpenAll={openCollabGroup}
+          onCloseAll={closeCollabGroup}
           onClose={() => {
             setShowCollab(false)
             setCollabRev((r) => r + 1)

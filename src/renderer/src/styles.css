@@ -3009,6 +3009,126 @@ body {
   color: var(--c2d-accent);
   margin-right: 4px;
 }
+/* 成员徽标前的开 / 关圆点：开=绿、没开=灰、会话找不到了=划掉的灰 */
+.collab-chip-dot {
+  display: inline-block;
+  width: 6px;
+  height: 6px;
+  border-radius: 50%;
+  margin-right: 5px;
+  vertical-align: 1px;
+  background: var(--c2d-border);
+}
+.collab-chip-dot.on {
+  background: var(--c2d-ok);
+}
+.collab-chip-dot.missing {
+  background: transparent;
+  box-shadow: 0 0 0 1px var(--c2d-border);
+}
+.collab-toggle {
+  flex-shrink: 0;
+}
+.collab-toggle:disabled {
+  opacity: 0.55;
+  cursor: default;
+}
+
+/* ---- 侧栏「协作组」选项卡：协作组节点（形状同目录节点）+ 成员行 ---- */
+.ws.collab-node .ws-head .caret {
+  color: var(--c2d-accent);
+}
+.collab-count {
+  flex-shrink: 0;
+  font-size: 10.5px;
+  font-weight: 500;
+  color: var(--c2d-text-faint);
+  font-family: var(--c2d-font-mono);
+}
+.collab-node-btn {
+  flex-shrink: 0;
+  font-size: 10.5px;
+  padding: 1px 7px;
+  border-radius: 9px;
+  border: 1px solid var(--c2d-border);
+  background: transparent;
+  color: var(--c2d-text-dim);
+  cursor: pointer;
+  opacity: 0;
+  transition:
+    opacity var(--c2d-dur-fast) var(--c2d-ease),
+    color var(--c2d-dur-fast) var(--c2d-ease),
+    border-color var(--c2d-dur-fast) var(--c2d-ease);
+}
+/* 悬停组头 / 键盘聚焦 / 正在打开时才露出来（平时不跟组名抢眼） */
+.ws-head:hover .collab-node-btn,
+.collab-node-btn:focus-visible,
+.collab-node-btn:disabled {
+  opacity: 1;
+}
+.collab-node-btn:hover:not(:disabled) {
+  color: var(--c2d-accent);
+  border-color: var(--c2d-accent);
+}
+.collab-node-btn:disabled {
+  cursor: default;
+}
+.ws .ws-cwd.collab-brief {
+  font-family: var(--c2d-font);
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+.ws .sess .sess-alias {
+  flex-shrink: 1;
+  min-width: 0;
+  max-width: 42%;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  font-weight: 600;
+  color: var(--c2d-text);
+}
+.ws .sess .title + .collab-host {
+  margin-left: 0;
+}
+.ws.collab-node .sess {
+  gap: 6px;
+}
+/* 协作组里的行：标题是次要信息（组内名才是它们互相称呼用的），淡一点 */
+.ws.collab-node .sess .title {
+  color: var(--c2d-text-faint);
+}
+.ws.collab-node .sess.active .title {
+  color: var(--c2d-text);
+}
+.collab-host {
+  max-width: 74px;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+/* 会话已不在列表里的成员：灰掉、不可点 */
+.sess.collab-missing {
+  cursor: default;
+  opacity: 0.55;
+}
+.sess.collab-missing:hover {
+  background: transparent;
+}
+.sess.collab-missing .sess-alias {
+  text-decoration: line-through;
+}
+.collab-empty {
+  padding: 16px;
+  color: var(--c2d-text-faint);
+  font-size: 13px;
+  display: flex;
+  flex-direction: column;
+  align-items: flex-start;
+  gap: 10px;
+  line-height: 1.5;
+}
 .collab-form textarea,
 .collab-form input {
   font-family: var(--c2d-font-mono);

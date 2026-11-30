@@ -2,7 +2,7 @@
 //   协作组 = 名字 + 协作说明（全组共享）+ 成员（{会话, 组内名, 职责}）；一个会话最多属一个组。
 //   只有成员会话的系统提示里会带"协作组"一节、peers_list / peer_send 才有内容；组外会话完全不受影响。
 // 保存后主进程把变更通知在线成员（注入一条配置通知），不用重启会话。见 docs/DESIGN-COLLAB.md §12。
-import { useEffect, useMemo, useState } from 'react'
+import { useMemo, useState } from 'react'
 import type { SessionMeta, Workspace } from '../../shared/types'
 import {
   GROUP_NAME_MAX,
@@ -14,6 +14,7 @@ import {
   type CollabGroup,
   type CollabMember
 } from '../../shared/collab'
+import { collabGroupViews, type CollabGroupView } from './collabView'
 import { confirm } from './confirm'
 
 const api = (window as any).cc2desk
@@ -67,8 +68,24 @@ function guessAlias(title: string, n: number): string {
   return t || `m${n}`
 }
 
-export function CollabPanel({ workspaces, onClose }: { workspaces: Workspace[]; onClose: () => void }): JSX.Element {
-  const [groups, setGroups] = useState<CollabGroup[]>([])
+interface PanelProps {
+  workspaces: Workspace[]
+  groups: CollabGroup[] // 协作组列表（App 持有；侧栏「协作组」选项卡用的是同一份）
+  opening: Set<string> // 正在「全部打开」的组 id
+  onChanged: () => void // 保存 / 删除后让 App 重读列表
+  onOpenAll: (g: CollabGroup) => void
+  onCloseAll: (g: CollabGroup) => void
+  onClose: () => void
+}
+
+// 组行的那个按钮：没全开 →「全部打开（已开 n/m）」；全开了 →「全部关闭」；正在打开 → 禁用
+export function collabToggleLabel(v: CollabGroupView, busy: boolean): string {
+  if (busy) return '打开中…'
+  if (v.allOpen) return '全部关闭'
+  return `全部打开（已开 ${v.live}/${v.total}）`
+}
+
+export function CollabPanel({ workspaces, groups, opening, onChanged, onOpenAll, onCloseAll, onClose }: PanelProps): JSX.Element {
   const [draft, setDraft] = useState<Draft | null>(null)
   const [error, setError] = useState('')
   const [listError, setListError] = useState('') // 列表页的错误（删除失败）
@@ -76,13 +93,8 @@ export function CollabPanel({ workspaces, onClose }: { workspaces: Workspace[]; 
   const [pick, setPick] = useState('') // 添加会话：选中的 sessionId（按 hostLabel|sessionId 键）
   const [filter, setFilter] = useState('')
 
-  const load = () => {
-    api
-      .collabList()
-      .then((g: CollabGroup[]) => setGroups(Array.isArray(g) ? g : []))
-      .catch(() => setGroups([]))
-  }
-  useEffect(load, [])
+  const load = onChanged
+  const views = useMemo(() => collabGroupViews(groups, workspaces), [groups, workspaces])
 
   const sessions = useMemo(() => allSessions(workspaces), [workspaces])
   // 某会话（hostLabel|sessionId）现在属于哪个组
@@ -210,30 +222,56 @@ export function CollabPanel({ workspaces, onClose }: { workspaces: Workspace[]; 
                 还没有协作组。新建一个，把要一起干活的会话加进去、写上各自的职责和协作说明；只有组里的会话会收到协作提示词和协作工具。
               </div>
             )}
-            {groups.map((g) => (
-              <div key={g.id} className="collab-item" data-testid="collab-item" data-group={g.name}>
-                <div className="collab-item-head">
-                  <span className="collab-item-name">{g.name}</span>
-                  <span className="collab-item-count">{g.members.length} 个成员</span>
-                  <span className="spacer" />
-                  <button className="btn small" onClick={() => startEdit(g)} data-testid="collab-edit">
-                    编辑
-                  </button>
-                  <button className="btn small" onClick={() => remove(g)} data-testid="collab-delete">
-                    删除
-                  </button>
-                </div>
-                {g.brief.trim() && <div className="collab-item-brief">{g.brief.trim().split('\n')[0]}</div>}
-                <div className="collab-item-members">
-                  {g.members.map((m) => (
-                    <span key={m.sessionId} className="collab-chip" title={`${m.title} · ${collabHostDisplay(m)} · ${m.cwd}`}>
-                      <b>{m.alias}</b>
-                      {m.role.trim() ? ` ${m.role.trim().split('\n')[0]}` : ''}
+            {views.map((v) => {
+              const g = v.g
+              const busy = opening.has(g.id)
+              return (
+                <div key={g.id} className="collab-item" data-testid="collab-item" data-group={g.name}>
+                  <div className="collab-item-head">
+                    <span className="collab-item-name">{g.name}</span>
+                    <span className="collab-item-count" title="开着的成员数 / 成员总数">
+                      {v.live}/{v.total} 已开
                     </span>
-                  ))}
+                    <span className="spacer" />
+                    <button
+                      className="btn small collab-toggle"
+                      onClick={() => (v.allOpen ? onCloseAll(g) : onOpenAll(g))}
+                      disabled={busy || v.present === 0}
+                      title={
+                        v.allOpen
+                          ? '关闭组里所有开着的会话'
+                          : '在后台把组里没开着的会话按内置模式打开（已经开着的不动；只有内置模式收得到协作消息）'
+                      }
+                      data-testid="collab-toggle"
+                      data-mode={v.allOpen ? 'close' : 'open'}
+                    >
+                      {collabToggleLabel(v, busy)}
+                    </button>
+                    <button className="btn small" onClick={() => startEdit(g)} data-testid="collab-edit">
+                      编辑
+                    </button>
+                    <button className="btn small" onClick={() => remove(g)} data-testid="collab-delete">
+                      删除
+                    </button>
+                  </div>
+                  {g.brief.trim() && <div className="collab-item-brief">{g.brief.trim().split('\n')[0]}</div>}
+                  <div className="collab-item-members">
+                    {v.members.map((x) => {
+                      const m = x.m
+                      // 成员圆点：开着=绿、没开=灰、会话找不到了=划线
+                      const dot = !x.s ? 'off missing' : x.s.live ? 'on' : 'off'
+                      return (
+                        <span key={`${m.sessionId}|${m.host}|${m.wslUser ?? ''}|${m.sshHost ?? ''}`} className="collab-chip" title={`${m.title} · ${collabHostDisplay(m)} · ${m.cwd}`}>
+                          <i className={`collab-chip-dot ${dot}`} />
+                          <b>{m.alias}</b>
+                          {m.role.trim() ? ` ${m.role.trim().split('\n')[0]}` : ''}
+                        </span>
+                      )
+                    })}
+                  </div>
                 </div>
-              </div>
-            ))}
+              )
+            })}
             {listError && (
               <div className="form-err" data-testid="collab-list-error">
                 {listError}
@@ -322,7 +360,7 @@ export function CollabPanel({ workspaces, onClose }: { workspaces: Workspace[]; 
                 添加
               </button>
             </div>
-            <div className="form-hint">一个会话只能属一个协作组；被别的组占用的会话不能选。会话不会自动打开——没开着的成员收不到消息，发送方会得到"离线"回执。</div>
+            <div className="form-hint">一个会话只能属一个协作组；被别的组占用的会话不能选。成员不会跟着协作组自动打开——要一起干活时用组上的「全部打开」一键起起来；没开着的成员收不到消息，发送方会得到"离线"回执。</div>
 
             {error && <div className="form-err" data-testid="collab-error">{error}</div>}
             <div className="actions">

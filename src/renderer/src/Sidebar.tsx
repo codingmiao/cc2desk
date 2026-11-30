@@ -1,5 +1,8 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import type { HostKind, SessionMeta, TaskState, Workspace } from '../../shared/types'
+import type { CollabGroup, CollabMember } from '../../shared/collab'
+import { collabHostDisplay } from '../../shared/collab'
+import { collabGroupViews, type CollabGroupView } from './collabView'
 import { confirm } from './confirm'
 
 // 右键菜单要传给 App 的会话上下文
@@ -52,10 +55,34 @@ interface Props {
   sessionState: Record<string, TaskState>
   // WSL 目录读不到时的降级提示（null = 不显示）。见 main/storage.ts getWslIssue。
   wslIssue?: string | null
+  // 协作组：「协作组」选项卡按组列会话（成员对回侧栏会话）；组头上的「全部打开 / 全部关闭」。
+  collabGroups: CollabGroup[]
+  collabOpening: Set<string> // 正在「全部打开」的组 id
+  onCollabOpenAll: (g: CollabGroup) => void
+  onCollabCloseAll: (g: CollabGroup) => void
+  onOpenCollabPanel: () => void // 「协作组」选项卡空状态里的「新建协作组」
 }
 
-// 三个选项卡：所有会话 / 打开的会话（有活进程）/ 最近使用（按 mtime 取前 N）
-type Tab = 'all' | 'open' | 'recent'
+// 四个选项卡：所有会话 / 打开的会话（有活进程）/ 最近使用（按 mtime 取前 N）/ 协作组（按协作组分组）
+type Tab = 'all' | 'open' | 'recent' | 'collab'
+
+// 会话树的一个节点：前三个选项卡是「目录」，协作组选项卡是「协作组」。
+// 两层的形状一样（折叠、定位、多选、右键菜单都按节点 + 行处理），只是行的来源不同。
+interface Row {
+  s: SessionMeta
+  ws: Workspace // 行所在的目录（打开 / 右键菜单要用它的 dir / cwd）
+  alias: string // 协作组成员的组内名；普通目录的行是 ''
+}
+interface TreeNode {
+  id: string // 目录 = host:dir；协作组 = collab:<组 id>（共用同一份折叠状态，不会撞）
+  label: string
+  cwd: string
+  host: HostKind
+  ws?: Workspace
+  group?: CollabGroupView
+  missing?: CollabMember[] // 会话已不在列表里的成员（只显示，不能点）
+  rows: Row[]
+}
 const RECENT_N = 15
 // 当前会话定位后的"跟随意"窗口：列表异步到达期间（其它目录的会话陆续进来）保持它在可视区
 const LOCATE_FOLLOW_MS = 15000
@@ -128,6 +155,7 @@ function sortStable(workspaces: Workspace[]): Workspace[] {
 }
 
 function viewWorkspaces(workspaces: Workspace[], tab: Tab, query: string): Workspace[] {
+  if (tab === 'collab') return workspaces
   if (tab === 'all') return sortStable(filterAll(workspaces, query))
   if (tab === 'open') {
     return sortStable(
@@ -178,7 +206,8 @@ function fmtTime(ms: number): string {
 const TABS: { key: Tab; label: string }[] = [
   { key: 'all', label: '所有会话' },
   { key: 'open', label: '打开的会话' },
-  { key: 'recent', label: '最近使用' }
+  { key: 'recent', label: '最近使用' },
+  { key: 'collab', label: '协作组' }
 ]
 
 export function Sidebar({
@@ -193,7 +222,12 @@ export function Sidebar({
   onBatchClose,
   onBatchDelete,
   sessionState,
-  wslIssue = null
+  wslIssue = null,
+  collabGroups,
+  collabOpening,
+  onCollabOpenAll,
+  onCollabCloseAll,
+  onOpenCollabPanel
 }: Props): JSX.Element {
   // 降级横幅可关；记"关掉的是哪条"，提示内容变了（比如从"已降级"变成"彻底失败"）会重新出现。
   const [dismissedIssue, setDismissedIssue] = useState<string | null>(null)
@@ -222,10 +256,31 @@ export function Sidebar({
   const [multiSel, setMultiSel] = useState<Map<string, SessionSel>>(() => new Map())
   const lastClickedRef = useRef<string | null>(null)
 
-  const shown = useMemo(
-    () => filterByStatus(viewWorkspaces(workspaces, tab, query), statusFilter, sessionState),
-    [workspaces, tab, query, statusFilter, sessionState]
-  )
+  const collabViews = useMemo(() => collabGroupViews(collabGroups, workspaces), [collabGroups, workspaces])
+  const shown = useMemo<TreeNode[]>(() => {
+    // 协作组选项卡：一组一个节点，成员按保存顺序列（成员对不上会话的留在 missing 里灰显）。
+    // 状态过滤照常生效：组里没有该状态的成员 → 整组不显示。
+    if (tab === 'collab') {
+      const f = statusFilter
+      return collabViews
+        .map((v): TreeNode => {
+          const hit = v.members.filter((x) => !!x.s)
+          return {
+            id: `collab:${v.g.id}`,
+            label: v.g.name,
+            cwd: '',
+            host: 'windows',
+            group: v,
+            missing: v.members.filter((x) => !x.s).map((x) => x.m),
+            rows: hit.filter((x) => f === 'all' || sessionState[x.s!.sessionId] === f).map((x) => ({ s: x.s!, ws: x.ws!, alias: x.m.alias }))
+          }
+        })
+        .filter((n) => f === 'all' || n.rows.length > 0)
+    }
+    return filterByStatus(viewWorkspaces(workspaces, tab, query), statusFilter, sessionState).map(
+      (ws): TreeNode => ({ id: ws.id, label: ws.label, cwd: ws.cwd, host: ws.host, ws, rows: ws.sessions.map((s) => ({ s, ws, alias: '' })) })
+    )
+  }, [workspaces, tab, query, statusFilter, sessionState, collabViews])
   // "打开的会话" 数量（决定「关闭全部」是否可用）
   const openCount = useMemo(
     () => workspaces.reduce((n, ws) => n + ws.sessions.filter((s) => s.live).length, 0),
@@ -251,7 +306,7 @@ export function Sidebar({
   // 当前视图里所有可见会话（按显示顺序，跨目录展平）——Shift 范围选要用。
   const flatSessions = useMemo(() => {
     const out: { ws: Workspace; s: SessionMeta }[] = []
-    for (const ws of shown) for (const s of ws.sessions) out.push({ ws, s })
+    for (const n of shown) for (const r of n.rows) out.push({ ws: r.ws, s: r.s })
     return out
   }, [shown])
 
@@ -268,7 +323,7 @@ export function Sidebar({
   const selId = selection?.sessionId ?? ''
   useEffect(() => {
     if (!selId) return
-    const hit = shown.find((ws) => ws.sessions.some((s) => s.sessionId === selId))
+    const hit = shown.find((n) => n.rows.some((r) => r.s.sessionId === selId))
     if (!hit) return
     if (locatedRef.current === selId) {
       // 已定位过：只在跟随意窗口内补滚
@@ -423,7 +478,7 @@ export function Sidebar({
     <div className="sidebar">
       <div className="head">
         <h2>会话</h2>
-        <span style={{ fontSize: 11, color: 'var(--text-faint)' }}>{workspaces.length} 个目录</span>
+        <span style={{ fontSize: 11, color: 'var(--text-faint)' }}>{tab === 'collab' ? `${collabViews.length} 个协作组` : `${workspaces.length} 个目录`}</span>
         <button className="refresh-btn" onClick={onRefresh} title="刷新会话列表（仅重读列表，不影响运行中的会话）">
           ⟳ 刷新
         </button>
@@ -505,7 +560,23 @@ export function Sidebar({
         </div>
       )}
       <div className="tree" ref={treeRef} onWheel={onUserTreeAction} onPointerDown={onUserTreeAction}>
-        {shown.length === 0 && (
+        {shown.length === 0 && tab === 'collab' && (
+          <div className="collab-empty" data-testid="collab-empty">
+            {collabViews.length === 0 ? (
+              <>
+                <div>还没有协作组。把要一起干活的会话编成一组，就能一键全开 / 全关。</div>
+                <button className="btn small" onClick={onOpenCollabPanel} data-testid="collab-open-panel">
+                  新建协作组
+                </button>
+              </>
+            ) : statusFilter !== 'all' ? (
+              `没有「${STATUS_FILTERS.find((f) => f.key === statusFilter)?.label}」的会话。`
+            ) : (
+              '协作组里还没有能打开的会话。'
+            )}
+          </div>
+        )}
+        {shown.length === 0 && tab !== 'collab' && (
           <div style={{ padding: 16, color: 'var(--text-faint)', fontSize: 13 }}>
             {statusFilter !== 'all'
               ? `没有「${STATUS_FILTERS.find((f) => f.key === statusFilter)?.label}」的会话。`
@@ -516,33 +587,66 @@ export function Sidebar({
                   : '还没有会话。点"+ 新建会话"开始。'}
           </div>
         )}
-        {shown.map((ws) => {
-          const isOpen = !collapsed.has(ws.id)
+        {shown.map((n) => {
+          const isOpen = !collapsed.has(n.id)
+          const ws = n.ws
+          const v = n.group
+          const busy = !!v && collabOpening.has(v.g.id)
           return (
-            <div key={ws.id} className={`ws ${isOpen ? 'open' : ''}`}>
+            <div key={n.id} className={`ws ${isOpen ? 'open' : ''} ${v ? 'collab-node' : ''}`} data-group={v?.g.name}>
               <div
                 className="ws-head"
-                onClick={() => toggle(ws.id)}
-                onContextMenu={(e) => {
-                  e.preventDefault()
-                  setDirMenu({ x: e.clientX, y: e.clientY, ws })
-                }}
+                onClick={() => toggle(n.id)}
+                onContextMenu={
+                  ws
+                    ? (e) => {
+                        e.preventDefault()
+                        setDirMenu({ x: e.clientX, y: e.clientY, ws })
+                      }
+                    : undefined // 协作组节点没有目录菜单（新建会话 / 迁移目录对它没意义）
+                }
               >
                 <span className="caret">▶</span>
-                <span>📁 {ws.label}</span>
-                {hostBadge(ws.host) && <span className="remote-badge">{hostBadge(ws.host)}</span>}
+                <span className="ws-name">{v ? '↔' : '📁'} {n.label}</span>
+                {hostBadge(n.host) && <span className="remote-badge">{hostBadge(n.host)}</span>}
+                {v && (
+                  <>
+                    <span className="collab-count" title="开着的成员数 / 成员总数">
+                      {v.live}/{v.total} 已开
+                    </span>
+                    <button
+                      className="collab-node-btn"
+                      disabled={busy || v.present === 0}
+                      onClick={(e) => {
+                        e.stopPropagation() // 别顺手把组折叠了
+                        if (v.allOpen) onCollabCloseAll(v.g)
+                        else onCollabOpenAll(v.g)
+                      }}
+                      title={v.allOpen ? '关闭组里所有开着的会话' : '在后台把组里没开着的会话按内置模式打开（已经开着的不动）'}
+                      data-testid="collab-node-toggle"
+                      data-mode={v.allOpen ? 'close' : 'open'}
+                    >
+                      {busy ? '打开中…' : v.allOpen ? '全部关闭' : '全部打开'}
+                    </button>
+                  </>
+                )}
               </div>
-              <div className="ws-cwd">{ws.cwd}</div>
+              {v ? (
+                v.g.brief.trim() !== '' && <div className="ws-cwd collab-brief">{v.g.brief.trim().split('\n')[0]}</div>
+              ) : (
+                <div className="ws-cwd">{n.cwd}</div>
+              )}
               {isOpen && (
                 <div className="sessions">
-                  {ws.sessions.map((s) => {
+                  {n.rows.map((r) => {
+                    const s = r.s
+                    const cwd = r.ws.cwd
                     // "选中"= 当前打开的会话（高亮）；"live"= 有活进程（绿点），两者独立
-                    const open =
-                      !!selection && selection.sessionId === s.sessionId && selection.cwd === ws.cwd
+                    const open = !!selection && selection.sessionId === s.sessionId && selection.cwd === cwd
                     const multi = multiSel.has(s.sessionId)
                     const sel: SessionSel = {
-                      wsDir: ws.dir,
-                      cwd: ws.cwd,
+                      wsDir: r.ws.dir,
+                      cwd,
                       sessionId: s.sessionId,
                       title: s.title,
                       live: s.live,
@@ -559,19 +663,42 @@ export function Sidebar({
                         key={s.sessionId}
                         data-sid={s.sessionId}
                         className={`sess ${open ? 'active' : ''} ${s.live ? 'live' : ''} ${multi ? 'multi' : ''}`}
-                        onClick={(e) => onSessionClick(e, ws, s)}
+                        onClick={(e) => onSessionClick(e, r.ws, s)}
                         onContextMenu={(e) => {
                           e.preventDefault()
                           setMenu({ x: e.clientX, y: e.clientY, sel, multi: multiSel.size > 0 })
                         }}
                       >
                         <span className={dotClass(s.live, sessionState[s.sessionId])} />
-                        <span className="title">{s.title}</span>
-                        {s.wslUser && <span className="user-tag" title={`WSL 用户：${s.wslUser}`}>{s.wslUser}</span>}
+                        {v ? (
+                          // 协作组成员行：组内名（粗）+ 会话标题（淡）+ 主机徽标（本机 / WSL / SSH 都标，组里常混着）
+                          <>
+                            <span className="sess-alias" title={`组内名：${r.alias}　职责：${v.g.members.find((m) => m.alias === r.alias)?.role || '—'}`}>
+                              {r.alias}
+                            </span>
+                            <span className="title">{s.title}</span>
+                            <span className="remote-badge collab-host" title={collabHostDisplay({ host: s.host, wslUser: s.wslUser, sshHost: s.sshHost })}>
+                              {collabHostDisplay({ host: s.host, wslUser: s.wslUser, sshHost: s.sshHost })}
+                            </span>
+                          </>
+                        ) : (
+                          <>
+                            <span className="title">{s.title}</span>
+                            {s.wslUser && <span className="user-tag" title={`WSL 用户：${s.wslUser}`}>{s.wslUser}</span>}
+                          </>
+                        )}
                         <span className="time">{fmtTime(s.mtime)}</span>
                       </div>
                     )
                   })}
+                  {v &&
+                    n.missing!.map((m) => (
+                      <div key={`missing:${m.sessionId}`} className="sess collab-missing" title={`会话 ${m.sessionId.slice(-8)} 已不在列表里（被删了？）。编辑协作组可以把它移出。`}>
+                        <span className="dot" />
+                        <span className="sess-alias">{m.alias}</span>
+                        <span className="title">找不到会话</span>
+                      </div>
+                    ))}
                 </div>
               )}
             </div>
