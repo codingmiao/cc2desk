@@ -4,6 +4,7 @@ import type { CollabGroup, CollabMember } from '../../shared/collab'
 import { collabHostDisplay } from '../../shared/collab'
 import { collabGroupViews, type CollabGroupView } from './collabView'
 import { confirm } from './confirm'
+import { Icon } from './icons'
 
 // 右键菜单要传给 App 的会话上下文
 export interface SessionSel {
@@ -100,6 +101,25 @@ const STATUS_FILTER_KEY = 'cc2desk.sidebar.statusFilter'
 // 侧栏目录折叠状态：记"折叠了哪些目录"（目录 id = 项目目录名）。只增不减地持久化，
 // 目录被删掉后残留的 id 不碍事（查不到就当没折叠）。
 const COLLAPSED_KEY = 'cc2desk.sidebar.collapsed'
+// 侧栏宽度：右缘可拖（拖完记到 localStorage），双击手柄恢复默认
+const WIDTH_KEY = 'cc2desk.sidebar.width'
+const SB_DEFAULT = 280
+const SB_MIN = 260
+const SB_MAX = 480
+// 夹到 [最小, 最大]，并且至少给右边留 400px（窗口很窄时不让侧栏把对话区挤没）
+function clampWidth(w: number): number {
+  const max = Math.max(SB_MIN, Math.min(SB_MAX, window.innerWidth - 400))
+  return Math.round(Math.min(max, Math.max(SB_MIN, w)))
+}
+function readWidth(): number {
+  try {
+    const v = Number(localStorage.getItem(WIDTH_KEY))
+    if (Number.isFinite(v) && v > 0) return clampWidth(v)
+  } catch {
+    /* localStorage 不可用 → 默认宽度 */
+  }
+  return SB_DEFAULT
+}
 function readCollapsed(): Set<string> {
   try {
     const a: unknown = JSON.parse(localStorage.getItem(COLLAPSED_KEY) || '[]')
@@ -248,6 +268,50 @@ export function Sidebar({
   // WSL 目录后到，后到的永远不在集合里 —— 重启后 WSL 目录组总是折叠着，刚建的会话
   // 在侧栏里像是丢了。现在新目录默认展开，用户手动折叠过的跨重启保留。
   const [collapsed, setCollapsed] = useState<Set<string>>(readCollapsed)
+  // 侧栏宽度：拖右缘手柄改，松手时才落盘（拖动过程中不写 localStorage）
+  const [width, setWidth] = useState(readWidth)
+  const [resizing, setResizing] = useState(false)
+  const rootRef = useRef<HTMLDivElement>(null)
+  const onResizeDown = (e: React.PointerEvent<HTMLDivElement>) => {
+    e.preventDefault()
+    setResizing(true)
+    e.currentTarget.setPointerCapture(e.pointerId)
+  }
+  const onResizeMove = (e: React.PointerEvent<HTMLDivElement>) => {
+    if (!resizing || !rootRef.current) return
+    setWidth(clampWidth(e.clientX - rootRef.current.getBoundingClientRect().left))
+  }
+  const onResizeUp = (e: React.PointerEvent<HTMLDivElement>) => {
+    if (!resizing) return
+    setResizing(false)
+    if (e.currentTarget.hasPointerCapture(e.pointerId)) e.currentTarget.releasePointerCapture(e.pointerId)
+    try {
+      localStorage.setItem(WIDTH_KEY, String(width))
+    } catch {
+      /* localStorage 不可用 → 仅本次会话生效 */
+    }
+  }
+  const onResizeDoubleClick = () => {
+    setWidth(SB_DEFAULT)
+    try {
+      localStorage.setItem(WIDTH_KEY, String(SB_DEFAULT))
+    } catch {
+      /* localStorage 不可用 → 仅本次会话生效 */
+    }
+  }
+  useEffect(() => {
+    // 拖动中：整个窗口统一 col-resize 光标、禁止选中文字（见 styles.css .sb-resizing）
+    document.body.classList.toggle('sb-resizing', resizing)
+    if (!resizing) return
+    const done = () => setResizing(false)
+    window.addEventListener('pointerup', done)
+    window.addEventListener('pointercancel', done)
+    return () => {
+      window.removeEventListener('pointerup', done)
+      window.removeEventListener('pointercancel', done)
+      document.body.classList.remove('sb-resizing')
+    }
+  }, [resizing])
   // 右键菜单：multi = 打开菜单时是否处于多选态（决定菜单操作"这一个"还是"选中的 N 个"）
   const [menu, setMenu] = useState<{ x: number; y: number; sel: SessionSel; multi: boolean } | null>(null)
   const [dirMenu, setDirMenu] = useState<{ x: number; y: number; ws: Workspace } | null>(null)
@@ -286,6 +350,20 @@ export function Sidebar({
     () => workspaces.reduce((n, ws) => n + ws.sessions.filter((s) => s.live).length, 0),
     [workspaces]
   )
+
+  // 底部状态条的计数：开着且在跑 / 等确认的会话数（按会话 id 去重）
+  const liveCounts = useMemo(() => {
+    const run = new Set<string>()
+    const confirm_ = new Set<string>()
+    for (const ws of workspaces)
+      for (const s of ws.sessions) {
+        if (!s.live) continue
+        const st = sessionState[s.sessionId]
+        if (st === 'running') run.add(s.sessionId)
+        else if (st === 'needs-confirm') confirm_.add(s.sessionId)
+      }
+    return { running: run.size, confirm: confirm_.size }
+  }, [workspaces, sessionState])
 
   const toggle = (id: string) => {
     setCollapsed((prev) => {
@@ -475,41 +553,40 @@ export function Sidebar({
   const menuOpen = !!menu && menu.sel.live
 
   return (
-    <div className="sidebar">
-      <div className="head">
-        <h2>会话</h2>
-        <span style={{ fontSize: 11, color: 'var(--text-faint)' }}>{tab === 'collab' ? `${collabViews.length} 个协作组` : `${workspaces.length} 个目录`}</span>
-        <button className="refresh-btn" onClick={onRefresh} title="刷新会话列表（仅重读列表，不影响运行中的会话）">
-          ⟳ 刷新
-        </button>
-      </div>
-      <div className="tabs">
-        {TABS.map((t) => (
-          <button key={t.key} className={`tab ${tab === t.key ? 'active' : ''}`} onClick={() => setTab(t.key)}>
-            {t.label}
-          </button>
-        ))}
-      </div>
-      {wslIssue && wslIssue !== dismissedIssue && (
-        <div className="wsl-issue" role="alert">
-          <span className="wsl-issue-text">⚠ {wslIssue}</span>
-          <button className="wsl-issue-close" title="不再提示（WSL 状态变化后会重新出现）" onClick={() => setDismissedIssue(wslIssue)}>
-            ×
+    <div className="sidebar" ref={rootRef} style={{ width }}>
+      {/* 顶部工具区：页签 + 状态筛选 + 搜索 / 关闭全部 + 批量条。目录数挪到底部状态条 */}
+      <div className="sb-top">
+        <div className="tabs">
+          {TABS.map((t) => (
+            <button key={t.key} className={`tab ${tab === t.key ? 'active' : ''}`} onClick={() => setTab(t.key)}>
+              {t.label}
+            </button>
+          ))}
+        </div>
+        {wslIssue && wslIssue !== dismissedIssue && (
+          <div className="wsl-issue" role="alert">
+            <Icon name="info" style={{ flex: 'none', marginTop: 2 }} />
+            <span className="wsl-issue-text">{wslIssue}</span>
+            <button className="wsl-issue-close" title="不再提示（WSL 状态变化后会重新出现）" onClick={() => setDismissedIssue(wslIssue)}>
+              ×
+            </button>
+          </div>
+        )}
+        {/* P2B⑤：状态过滤条（全部 / 进行中 / 需确认 / 已完成），行尾带刷新 */}
+        <div className="status-filter">
+          {STATUS_FILTERS.map((f) => (
+            <button
+              key={f.key}
+              className={`sf-btn ${statusFilter === f.key ? 'active' : ''}`}
+              onClick={() => setFilter(f.key)}
+            >
+              {f.label}
+            </button>
+          ))}
+          <button className="refresh-btn" onClick={onRefresh} title="刷新会话列表（仅重读列表，不影响运行中的会话）">
+            <Icon name="refresh" />
           </button>
         </div>
-      )}
-      {/* P2B⑤：状态过滤条（全部 / 进行中 / 需确认 / 已完成） */}
-      <div className="status-filter">
-        {STATUS_FILTERS.map((f) => (
-          <button
-            key={f.key}
-            className={`sf-btn ${statusFilter === f.key ? 'active' : ''}`}
-            onClick={() => setFilter(f.key)}
-          >
-            {f.label}
-          </button>
-        ))}
-      </div>
       {tab === 'all' && (
         <div className="search-row">
           <input
@@ -559,6 +636,7 @@ export function Sidebar({
           </button>
         </div>
       )}
+      </div>
       <div className="tree" ref={treeRef} onWheel={onUserTreeAction} onPointerDown={onUserTreeAction}>
         {shown.length === 0 && tab === 'collab' && (
           <div className="collab-empty" data-testid="collab-empty">
@@ -584,7 +662,7 @@ export function Sidebar({
                 ? '没有打开的会话。'
                 : tab === 'recent'
                   ? '还没有会话。'
-                  : '还没有会话。点"+ 新建会话"开始。'}
+                  : '还没有会话。点“新建会话”开始。'}
           </div>
         )}
         {shown.map((n) => {
@@ -596,6 +674,9 @@ export function Sidebar({
             <div key={n.id} className={`ws ${isOpen ? 'open' : ''} ${v ? 'collab-node' : ''}`} data-group={v?.g.name}>
               <div
                 className="ws-head"
+                // 悬停标题：协作组看协作说明；目录看完整路径（路径不单独占一行）
+                title={v ? (v.g.brief.trim() || undefined) : n.cwd}
+                data-cwd={v ? undefined : n.cwd}
                 onClick={() => toggle(n.id)}
                 onContextMenu={
                   ws
@@ -606,8 +687,13 @@ export function Sidebar({
                     : undefined // 协作组节点没有目录菜单（新建会话 / 迁移目录对它没意义）
                 }
               >
-                <span className="caret">▶</span>
-                <span className="ws-name">{v ? '↔' : '📁'} {n.label}</span>
+                <span className="caret">
+                  <Icon name={v ? 'swap' : 'chev-r'} size={14} />
+                </span>
+                <span className="ws-name">
+                  <Icon name="folder" />
+                  <span className="ws-label">{n.label}</span>
+                </span>
                 {hostBadge(n.host) && <span className="remote-badge">{hostBadge(n.host)}</span>}
                 {v && (
                   <>
@@ -631,11 +717,6 @@ export function Sidebar({
                   </>
                 )}
               </div>
-              {v ? (
-                v.g.brief.trim() !== '' && <div className="ws-cwd collab-brief">{v.g.brief.trim().split('\n')[0]}</div>
-              ) : (
-                <div className="ws-cwd">{n.cwd}</div>
-              )}
               {isOpen && (
                 <div className="sessions">
                   {n.rows.map((r) => {
@@ -790,6 +871,31 @@ export function Sidebar({
           </div>
         </>
       )}
+
+      {/* 底部状态条：目录 / 协作组数量，右侧是全部目录里进行中、等确认的会话数（都是 0 就不占位） */}
+      <div className="sb-foot">
+        <span className="sb-count">{tab === 'collab' ? `${collabViews.length} 个协作组` : `${workspaces.length} 个目录`}</span>
+        {tab !== 'collab' && liveCounts.running > 0 && (
+          <span className="sb-live run">
+            <i />
+            {liveCounts.running} 进行中
+          </span>
+        )}
+        {tab !== 'collab' && liveCounts.confirm > 0 && (
+          <span className="sb-live confirm">
+            <i />
+            {liveCounts.confirm} 需确认
+          </span>
+        )}
+      </div>
+      <div
+        className="sb-resize"
+        title="拖动调整侧栏宽度，双击恢复默认"
+        onPointerDown={onResizeDown}
+        onPointerMove={onResizeMove}
+        onPointerUp={onResizeUp}
+        onDoubleClick={onResizeDoubleClick}
+      />
     </div>
   )
 }

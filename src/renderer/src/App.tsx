@@ -33,6 +33,7 @@ import { findMemberSession } from './collabView'
 import type { CollabGroup, CollabMember } from '../../shared/collab'
 import { mergeMessages } from './merge'
 import { confirm } from './confirm'
+import { Icon } from './icons'
 
 // preload 暴露的 API（见 preload/index.ts）
 const api = (window as any).cc2desk
@@ -2079,7 +2080,10 @@ export default function App(): JSX.Element {
   return (
     <div className="app">
       <div className="titlebar">
-        <span className="logo">◆ cc2desk</span>
+        <span className="logo">
+          <Icon name="box" />
+          cc2desk
+        </span>
         <span className="cwd">{selection ? selection.cwd : '未选择会话'}</span>
         <span className="spacer" />
         {selection && (
@@ -2101,22 +2105,26 @@ export default function App(): JSX.Element {
           </div>
         )}
         <button className="btn" onClick={() => setShowNew(true)}>
-          + 新建会话
+          <Icon name="plus" />
+          新建会话
         </button>
         <button className="btn" onClick={() => setShowScheduler(true)} title="定时任务">
-          ⏰ 定时
+          <Icon name="clock" />
+          定时
         </button>
         <button className="btn" onClick={() => setShowCollab(true)} title="管理会话协作组" data-testid="collab-entry">
-          ↔ 协作组
+          <Icon name="swap" />
+          协作组
         </button>
         {/* 有可用/已就绪的更新：顶栏给个入口（点开设置） */}
         {update?.enabled && (update.phase === 'available' || update.phase === 'ready' || update.phase === 'manual') && (
           <button className="btn upd-badge" onClick={() => setShowSettings(true)} title="有可用的应用更新，点击查看">
-            ⬆ {update.version}
+            <Icon name="arrow-up" />
+            {update.version}
           </button>
         )}
         <button className="btn gear-btn" onClick={() => setShowSettings(true)} title="设置">
-          ⚙
+          <Icon name="gear" />
         </button>
       </div>
       <div className="body">

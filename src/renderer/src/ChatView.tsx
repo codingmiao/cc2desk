@@ -30,6 +30,7 @@ import { FileMenu } from './FileMenu'
 import { detectTrigger } from './trigger'
 import { ContextMenu } from './ContextMenu'
 import { copyText, pasteText } from './clipboard'
+import { Icon } from './icons'
 
 // AskUserQuestion 工具入参里的单个问题（渲染层投影，只取用到的字段）。
 interface AskQuestion {
@@ -2520,7 +2521,8 @@ export function ChatView({
             onClick={() => setSummaryOpen((o) => !o)}
             title="本会话的文件操作摘要（产出 + 引用）"
           >
-            📁 摘要
+            <Icon name="list" />
+            摘要
           </button>
         )}
         {/* P3 轨迹视图：有对话（user 消息）时显示入口，点它展开/收起时间线抽屉 */}
@@ -2530,7 +2532,8 @@ export function ChatView({
             onClick={() => setTrajOpen((o) => !o)}
             title="本会话的时间线（每轮的工具调用 + 结果）"
           >
-            🧭 轨迹
+            <Icon name="route" />
+            轨迹
           </button>
         )}
         {/* P3 后台任务面板：有后台任务时显示入口，点它展开/收起任务抽屉 */}
@@ -2540,7 +2543,8 @@ export function ChatView({
             onClick={() => setBgOpen((o) => !o)}
             title="本会话正在后台跑的任务"
           >
-            ⏳ 后台 {bgTasks!.length}
+            <Icon name="dots" />
+            后台 {bgTasks!.length}
           </button>
         )}
         {/* P3 技能浏览器：当前 cwd 可用的技能（项目级 + 用户级），点它展开/收起抽屉 */}
@@ -2549,7 +2553,8 @@ export function ChatView({
           onClick={() => setSkillsOpen((o) => !o)}
           title="当前目录可用的技能（项目级 + 用户级）"
         >
-          🧠 技能{skills.length > 0 ? ` ${skills.length}` : ''}
+          <Icon name="sparkles" />
+          技能{skills.length > 0 ? ` ${skills.length}` : ''}
         </button>
         {/* P3 MCP 面板：当前 cwd 能用的 MCP server（三处合并，只读），点它展开/收起抽屉 */}
         <button
@@ -2557,7 +2562,8 @@ export function ChatView({
           onClick={() => setMcpOpen((o) => !o)}
           title="当前会话能用的 MCP server（项目级 + 用户级，只读）"
         >
-          🔌 MCP{mcpServers.length > 0 ? ` ${mcpServers.length}` : ''}
+          <Icon name="plug" />
+          MCP{mcpServers.length > 0 ? ` ${mcpServers.length}` : ''}
         </button>
         {/* P3 子代理浏览器：当前 cwd 能用的自定义子代理（项目级 + 用户级），点它展开/收起抽屉 */}
         <button
@@ -2565,7 +2571,8 @@ export function ChatView({
           onClick={() => setAgentsOpen((o) => !o)}
           title="当前目录可用的自定义子代理（项目级 + 用户级）"
         >
-          🤖 子代理{agents.length > 0 ? ` ${agents.length}` : ''}
+          <Icon name="bot" />
+          子代理{agents.length > 0 ? ` ${agents.length}` : ''}
         </button>
         {/* 协作组：当前会话所在协作组的成员与在线状态，点它展开/收起 */}
         <button
@@ -2577,12 +2584,14 @@ export function ChatView({
           title={collabGroup ? `协作组「${collabGroup.name}」` : '当前会话未加入协作组（点开可管理）'}
           data-testid="peers-entry"
         >
-          ↔ 协作{collabGroup ? ` · ${collabGroup.name}` : ''}
+          <Icon name="swap" />
+          协作{collabGroup ? ` · ${collabGroup.name}` : ''}
         </button>
         {/* P2B④：plan 模式 → 计划入口（面板在下方，按钮仅作状态提示/锚点） */}
         {settings?.permissionMode === 'plan' && (
           <button className="chat-head-btn plan-entry" title="当前处于计划模式">
-            📋 计划
+            <Icon name="check" />
+            计划
           </button>
         )}
         {sideChatEnabled && onOpenSideChat && (
@@ -2592,10 +2601,12 @@ export function ChatView({
               onClick={() => onOpenSideChat('fork')}
               title="带主会话上下文分叉一个旁聊（主会话不动）"
             >
-              ⑂ 旁聊
+              <Icon name="branch" />
+              旁聊
             </button>
             <button className="chat-head-btn" onClick={() => onOpenSideChat('clean')} title="同目录干净上下文旁聊">
-              ＋ 干净旁聊
+              <Icon name="plus" />
+              干净旁聊
             </button>
           </>
         )}
@@ -2687,7 +2698,7 @@ export function ChatView({
         {!hasSelection && (
           <div className="empty">
             <h1>◆ cc2desk</h1>
-            <div>从左侧选一个会话，或点"+ 新建会话"开始。</div>
+            <div>从左侧选一个会话，或点“新建会话”开始。</div>
           </div>
         )}
         {messages.map((m, i) => (
@@ -2926,20 +2937,19 @@ export function ChatView({
             />
             {busy ? (
               <button className="stop" onClick={onStop} title="停止">
-                ⏹ 停止
+                <Icon name="stop" />
+                停止
               </button>
             ) : (
               <button onClick={doSend} disabled={!hasSelection || readOnly || !!preparing || !!connNotice || !input.trim()}>
+                <Icon name="arrow-up" />
                 发送
               </button>
             )}
           </div>
         </div>
-        <div className="hint">
-          {readOnly
-            ? '只读模式 · 暂仅可查看历史'
-            : 'Windows / WSL / SSH 会话 · 工具卡片 + 代码高亮 + / 命令 + @ 引用文件'}
-        </div>
+        {/* 平时输入框下面不留说明行（快捷键写在占位符里），只读模式才提示一句 */}
+        {readOnly && <div className="hint">只读模式 · 暂仅可查看历史</div>}
       </div>
     </div>
   )
