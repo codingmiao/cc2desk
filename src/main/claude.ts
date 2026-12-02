@@ -12,7 +12,7 @@
 // 新增：pendingResolver（permRespond 用）、isRunning（退出警告用）。
 import fs from 'fs'
 import { parseEvent, computeTurnMetrics } from './storage'
-import { InputPump, StreamAssembler, holdIfQueued as holdIfQueuedPure, isToolResultOnly, noteQueued, onPromptStarted, releaseQueuedHold } from './pure/stream'
+import { InputPump, StreamAssembler, holdIfQueued as holdIfQueuedPure, isToolResultOnly, noteQueued, onPromptStarted, queuedTurnStarted, releaseQueuedHold } from './pure/stream'
 import { extractSettingsArg, applyStreamEvent, runningSessionIds } from './hooks'
 import { peerNameFor, surfaceNativeInbound, injectRelay, buildPeerMcp, peerJsonl, type PeerEngineDeps } from './pure/peers'
 import { peerBubble, type PeerInbound } from '../shared/peers'
@@ -556,6 +556,7 @@ async function runMessageLoop(
             s.emit({ type: 'subagent-delta', sessionId: s.id, toolUseId: parent, ...inc })
           } else {
             wakeIfIdle(s)
+            queuedTurnStarted(s)
             s.emit({ type: 'partial', sessionId: s.id, ...inc })
           }
         }
@@ -623,6 +624,7 @@ async function runMessageLoop(
       // 状态机驱动点（§3.3）
       if (msg.type === 'assistant') {
         wakeIfIdle(s)
+        queuedTurnStarted(s)
         const c = (msg as { message?: { content?: unknown[] } }).message?.content
         if (Array.isArray(c) && c.some((b) => (b as { type?: string })?.type === 'tool_use')) {
           applyStreamEvent(s.id, 'PreToolUse')

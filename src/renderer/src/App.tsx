@@ -675,6 +675,14 @@ export default function App(): JSX.Element {
   const [mochiUrlInput, setMochiUrlInput] = useState('')
   // 测试连接的结果：ok=true 绿（含"连接中…"）/ false 红
   const [mochiTest, setMochiTest] = useState<{ ok: boolean; msg: string } | null>(null)
+  // 外部接口（main/extapi.ts）开关 + 主进程报上来的端口 / 地址（不含令牌）
+  const [extapiInput, setExtapiInput] = useState(true)
+  const [extapiInfo, setExtapiInfo] = useState<{ enabled: boolean; port: number; urls: string[]; file: string } | null>(null)
+  const loadExtapiInfo = () =>
+    api
+      .extapiInfo()
+      .then((r: { enabled: boolean; port: number; urls: string[]; file: string }) => setExtapiInfo(r))
+      .catch(() => setExtapiInfo(null))
   const defaultModeRef = useRef<'tui' | 'visual'>('visual')
   useEffect(() => {
     defaultModeRef.current = defaultMode
@@ -808,7 +816,7 @@ export default function App(): JSX.Element {
   useEffect(() => {
     api
       .settingsGet()
-      .then((s: { refreshMs: number; wslUsers: string[]; defaultMode?: 'tui' | 'visual'; mochi?: MochiCfg }) => {
+      .then((s: { refreshMs: number; wslUsers: string[]; defaultMode?: 'tui' | 'visual'; mochi?: MochiCfg; extapi?: boolean }) => {
       setRefreshMs(s.refreshMs)
       setRefreshMsInput(String(s.refreshMs))
       setWslUsers(s.wslUsers)
@@ -819,6 +827,8 @@ export default function App(): JSX.Element {
       setMochi(mo)
       setMochiOnInput(mo.enabled)
       setMochiUrlInput(mo.url)
+      setExtapiInput(s.extapi !== false)
+      loadExtapiInfo()
     })
   }, [])
 
@@ -2781,6 +2791,22 @@ export default function App(): JSX.Element {
               <div className={`form-hint mochi-test-msg ${mochiTest.ok ? 'ok' : 'err'}`}>{mochiTest.msg}</div>
             )}
             <SettingsFilesPanel />
+            <label className="mochi-on">
+              <input
+                type="checkbox"
+                checked={extapiInput}
+                onChange={(e) => setExtapiInput(e.target.checked)}
+                data-testid="settings-extapi"
+              />
+              外部接口（让本机 / WSL 里的程序通过本地 HTTP 给内置会话发消息、取回答）
+            </label>
+            <div className="form-hint" data-testid="settings-extapi-info">
+              {extapiInput
+                ? extapiInfo?.enabled
+                  ? `地址：${extapiInfo.urls.join('，')}。令牌在数据目录的 extapi.json 里，调用时带 Authorization: Bearer。`
+                  : '保存后启动；令牌在数据目录的 extapi.json 里。'
+                : '关闭：不起服务，外部程序发来的消息一律连不上。'}
+            </div>
             <UpdatePanel state={update} onInstall={() => api.updateInstall()} />
             <div className="actions">
               <button className="btn" onClick={() => setShowSettings(false)}>
@@ -2794,8 +2820,8 @@ export default function App(): JSX.Element {
                   const mo = { enabled: mochiOnInput, url: mochiUrlInput.trim() }
                   setMochiTest(null)
                   api
-                    .settingsSet({ refreshMs: ms, wslUsers, defaultMode: defaultModeInput, mochi: mo })
-                    .then((s: { refreshMs: number; defaultMode?: 'tui' | 'visual'; mochi?: MochiCfg }) => {
+                    .settingsSet({ refreshMs: ms, wslUsers, defaultMode: defaultModeInput, mochi: mo, extapi: extapiInput })
+                    .then((s: { refreshMs: number; defaultMode?: 'tui' | 'visual'; mochi?: MochiCfg; extapi?: boolean }) => {
                       setRefreshMs(s.refreshMs)
                       const dm = s.defaultMode === 'tui' ? 'tui' : 'visual'
                       setDefaultMode(dm)
@@ -2805,6 +2831,8 @@ export default function App(): JSX.Element {
                       setMochi(m)
                       setMochiUrlInput(m.url)
                     })
+                    // 服务起 / 停是异步的：稍等再读端口（界面上的地址跟着变）
+                    setTimeout(loadExtapiInfo, 800)
                   setShowSettings(false)
                 }}
               >

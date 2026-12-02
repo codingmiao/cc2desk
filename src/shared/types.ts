@@ -196,6 +196,7 @@ export interface ChatMessage {
   peerFrom?: string
   peerHost?: string
   peerRaw?: string // 发送方收件箱地址（title 里显示）
+  peerRequestId?: string // 外部接口消息（历史 / 回放才有）：接口请求号，main/extapi.ts 据此配对回答
 }
 
 // 每轮性能指标（相邻两条 result 的 usage 是累计值，做差得本轮）
@@ -302,6 +303,9 @@ export type LiveEvent =
   | { type: 'subagent-end'; sessionId: string; toolUseId: string } // P2B：子代理 tool_result 到达
   | { type: 'settings'; sessionId: string; settings: SessionSettings } // P2：状态栏数据同步（init 回填 / 切换后 / status 变更）
   | { type: 'background-tasks'; sessionId: string; tasks: BgTask[] } // P3：后台任务面板（REPLACE 语义，空 = 无后台任务）
+  // 排在回合进行中的一条消息被 CLI 当前回合吸收了（pure/stream.ts holdIfQueued 读 jsonl 得知）。
+  // 只给主进程的外部接口配对用，不转发给渲染层（index.ts sendToWin）。
+  | { type: 'queued-absorbed'; sessionId: string; text: string }
   // 远端（WSL/SSH）会话点开时的连接准备进度：首装远端包要几十秒，UI 显示"正在准备"。
   // 没有 sessionId（会话还没起来），只发给"正在等这条连接起来"的那次 start/startIdle 的发起方窗口。
   | { type: 'remote-progress'; progress: RemoteProgress } // 见下方 RemoteProgress

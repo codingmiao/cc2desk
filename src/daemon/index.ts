@@ -44,7 +44,7 @@ import {
 } from '../main/pure/peers'
 import { peerBubble, type PeerInbound, type PeerSession, type PeerToolContext, type RelayPayload } from '../shared/peers'
 import { autoAnswerDecision } from '../shared/auto-answer'
-import { InputPump, StreamAssembler, holdIfQueued as holdIfQueuedPure, isToolResultOnly, noteQueued, onPromptStarted, releaseQueuedHold } from '../main/pure/stream'
+import { InputPump, StreamAssembler, holdIfQueued as holdIfQueuedPure, isToolResultOnly, noteQueued, onPromptStarted, queuedTurnStarted, releaseQueuedHold } from '../main/pure/stream'
 import { TaskStateTracker } from '../main/pure/task-state'
 import { extractSettingsArg } from '../main/pure/settings-args'
 import { readHistory, readUserInputs, listCommands, listWorkspacesIn, projectsRoot } from '../main/pure/projects'
@@ -577,6 +577,7 @@ async function runMessageLoop(
             push({ type: 'subagent-delta', sessionId: s.id, toolUseId: parent, ...inc })
           } else {
             wakeIfIdle(s)
+            queuedTurnStarted(s)
             push({ type: 'partial', sessionId: s.id, ...inc })
           }
         }
@@ -634,6 +635,7 @@ async function runMessageLoop(
       // 状态机驱动点（与 claude.ts 相同）
       if (msg.type === 'assistant') {
         wakeIfIdle(s)
+        queuedTurnStarted(s)
         const c = (msg as { message?: { content?: unknown[] } }).message?.content
         if (Array.isArray(c) && c.some((b) => (b as { type?: string })?.type === 'tool_use')) {
           applyStreamEvent(s.id, 'PreToolUse')

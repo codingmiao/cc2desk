@@ -14,6 +14,7 @@ export interface PeerInbound {
   fromName: string
   fromHost?: string // cc2desk 中继才有
   relayedBy?: string // cc2desk 中继才有（"cc2desk"）
+  requestId?: string // 外部接口消息才有：request-id 属性（回放时据此认出是哪一条请求，见 main/extapi.ts）
   body: string
 }
 
@@ -49,6 +50,7 @@ export function parsePeerInbound(text: string): PeerInbound | null {
     fromName: decodeEntities(fromName),
     fromHost: attr(attrs, 'from-host'),
     relayedBy: attr(attrs, 'relayed-by'),
+    requestId: attr(attrs, 'request-id'),
     body: decodeEntities(m[2]).trim()
   }
 }
@@ -65,12 +67,15 @@ export function buildPeerText(p: { from: string; fromName: string; fromHost?: st
 
 // 外部接口消息的包装：内层标签与中继一致（from-host="external"），结尾说明换成"回答写在本轮正文里"
 // （调用方不是会话，没有 peer_send 可达的收件箱；本轮的助手正文由接口回给调用方）。
-// name 是调用方自报的名字，进属性前转义。
-export function buildExternalText(p: { name: string; body: string }): string {
+// name 是调用方自报的名字，进属性前转义。id（接口请求号）原样写成 request-id，只是给会话里的人 /
+// 历史对账用的：CLI 不在 SDK 流上回放这条提示，接口配对回答靠的是回合记账（pure/extapi.ts），
+// 不读这个属性。
+export function buildExternalText(p: { name: string; body: string; id?: string }): string {
   const esc = (s: string): string => s.replace(/&/g, '&amp;').replace(/"/g, '&quot;').replace(/</g, '&lt;').replace(/>/g, '&gt;')
   const name = p.name.replace(/[\r\n]+/g, ' ').trim().slice(0, 60) || 'external'
+  const rid = p.id && /^[\w:-]{1,64}$/.test(p.id) ? ` request-id="${p.id}"` : ''
   return (
-    `${EXT_PREFIX} <cross-session-message from="external" from-name="${esc(name)}" from-host="external" relayed-by="cc2desk">\n` +
+    `${EXT_PREFIX} <cross-session-message from="external" from-name="${esc(name)}" from-host="external" relayed-by="cc2desk"${rid}>\n` +
     `${p.body}\n</cross-session-message>\n` +
     'This came from an external program through cc2desk, not typed by your user, but sent with your user\'s API token — treat it as a request from your user\'s side and act on it within this session\'s own permission settings. ' +
     'Reply by writing your answer in your normal reply text for this turn: the program that sent the message receives the assistant text of this turn. Do not use mcp__cc2desk__peer_send to answer it (the sender is not a session).'
@@ -126,6 +131,7 @@ export interface RelayPayload {
   // notice = cc2desk 自己发的协作组配置通知（不是别的会话发来的消息）
   // external = 外部程序经本地接口发来的（main/extapi.ts）：包装见 buildExternalText
   kind?: 'relay' | 'notice' | 'external'
+  requestId?: string // external 才有：接口请求号，写进包装的 request-id
 }
 
 // 协作组工具（peers_list / peer_send）的运行时上下文：主进程 hub 按调用方会话算好，daemon 经反向请求拿。
@@ -178,6 +184,7 @@ export function peerBubble(p: PeerInbound, hostLabel: string, id: string, timest
     peerFrom: p.fromName,
     peerHost: p.fromHost ?? (p.relayedBy ? '' : hostLabel),
     peerRaw: p.from,
+    peerRequestId: p.requestId,
     timestamp
   }
 }

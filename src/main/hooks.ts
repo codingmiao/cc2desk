@@ -123,7 +123,7 @@ async function doInit(): Promise<void> {
 }
 
 // 探测 vEthernet (WSL) 适配器的 Windows 侧 IPv4（WSL 经它访问 Windows）。
-async function detectWinVethIP(): Promise<string> {
+export async function detectWinVethIP(): Promise<string> {
   try {
     const { stdout } = await execFileAsync('ipconfig', { encoding: 'utf8' })
     let inWsl = false

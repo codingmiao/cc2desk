@@ -23,7 +23,8 @@ import {
 import { listSkills } from './skills'
 import { listMcpServers } from './mcp'
 import { listAgents } from './agents'
-import { listPeers, collabNotifySoon } from './peers'
+import { listPeers, collabNotifySoon, deliverTo } from './peers'
+import { startExtApi, stopExtApi, extApiTap, extApiInfo } from './extapi'
 import { getGroups, saveGroup, deleteGroup } from './collab'
 import { mochiSendEvent, mochiTest, mochiForget } from './mochi'
 import { wslProjectsRoot, wslHome, uncToLinux, wslExecAsUser, shQuote } from './wsl'
@@ -89,7 +90,8 @@ import {
   setFallbackHandler,
   setSessionIndex,
   setNotifyClickHandler,
-  runningSessionIds
+  runningSessionIds,
+  detectWinVethIP
 } from './hooks'
 import type { HostKind, StartSessionOpts, PermissionRespond } from '../shared/types'
 import type { PermissionUpdate } from '@anthropic-ai/claude-agent-sdk'
@@ -173,11 +175,42 @@ let win: BrowserWindow | null = null
 // 安全推送给 renderer：窗口已销毁（退出时 will-quit 杀 pty 会冲出一批 data/exit 事件，
 // 回调里再 send 就抛 "Object has been destroyed"）时静默丢弃，不让它崩掉主进程。
 function sendToWin(channel: string, ...args: unknown[]): void {
+  // 外部接口靠同一条事件流配对回答（窗口没了也要喂给它）
+  if (channel === 'session:event') extApiTap(args[0])
+  // 这类只给外部接口用，渲染层不认识
+  if (channel === 'session:event' && (args[0] as { type?: string } | undefined)?.type === 'queued-absorbed') return
   if (!win || win.isDestroyed()) return
   try {
     win.webContents.send(channel, ...args)
   } catch {
     /* 窗口销毁竞态，忽略 */
+  }
+}
+
+// 外部接口（main/extapi.ts）：设置开着才起。验证实例 / 隐藏验证实例不起（几秒就退的临时进程，
+// 不能盖掉真正实例的 extapi.json）。
+async function applyExtApi(): Promise<void> {
+  if (verifyMode || hiddenVerify) return
+  if (getSettings().extapi) {
+    if (extApiInfo().enabled) return
+    try {
+      await startExtApi({
+        listSessions: () => listPeers(),
+        deliver: (hostLabel, sessionId, payload) => deliverTo(hostLabel, sessionId, payload),
+        readHistory: async (p) => {
+          const dirName = encodeCwd(p.cwd)
+          if (p.host === 'ssh') return remoteReadHistory(p.sshHost, dirName, p.id)
+          return readHistory(p.id, await sessionDir(dirName, p.host, p.wslUser))
+        },
+        log: (msg, data) => appLog('extapi', msg, data),
+        wslIpAddress: () => detectWinVethIP(),
+        dataDir: () => app.getPath('userData')
+      })
+    } catch (e) {
+      appLog('extapi', 'cannot start', { error: e instanceof Error ? e.message : String(e) })
+    }
+  } else if (extApiInfo().enabled) {
+    stopExtApi()
   }
 }
 
@@ -584,8 +617,11 @@ function registerIpc(): void {
     const key = (s: typeof before) => `${s.updateServer}|${s.updateChannel}`
     const prevKey = key(before)
     const prevAuto = before.updateAutoCheck
+    const prevExtApi = before.extapi
     const r = updateSettings(patch)
     if (patch.mochi) mochiForget()
+    // 外部接口开关变了 → 即时起 / 停（不阻塞这次 IPC）
+    if (r.extapi !== prevExtApi) void applyExtApi()
     // 更新服务器/通道变了 → 旧结论作废并重查；只是把自动检查打开 → 排一次延迟检查
     onSettingsChanged(key(r) !== prevKey || (r.updateAutoCheck && !prevAuto))
     return r
@@ -595,6 +631,8 @@ function registerIpc(): void {
   // 都是 1 秒超时快速失败，永不抛到渲染层。
   ipcMain.handle('mochi:event', (_e, state: string) => mochiSendEvent(state))
   ipcMain.handle('mochi:test', (_e, url: string) => mochiTest(url))
+  // 外部接口状态（设置弹窗显示端口 / 地址用；不带令牌，令牌只在数据目录的 extapi.json 里）
+  ipcMain.handle('extapi:info', () => extApiInfo())
 
   // 自更新（DESIGN-UPDATE.md §5）。
   // update:get 兼作"验证信号"：应用器拉起的验证实例里，renderer 挂载后发来这条 = 新版能跑。
@@ -823,6 +861,8 @@ app.whenReady().then(async () => {
   loadScheduler()
   // 状态监测钩子：起 HTTP 服务 + 写 settings + 起 WSL 日志兜底轮询
   initHooks((ev) => sendToWin('session:event', ev))
+  // 外部接口（设置开着时）：另一个只听本机 + WSL 网卡的本地 HTTP 服务
+  await applyExtApi()
   // 启动清扫：上次运行残留的 conhost（父进程=本进程、无对应活 pty）。
   // 此刻还没有活 pty，本进程名下的 conhost 全是孤儿，安全。
   void sweepOrphanConhosts()
@@ -885,6 +925,8 @@ app.on('will-quit', (e) => {
   stopAllSessions()
   // 定时任务：清掉所有 timer（不再触发新运行）。正在跑的 headless query 随进程退出被杀。
   stopScheduler()
+  // 外部接口：关服务、清掉令牌文件
+  stopExtApi()
   // 有就绪的更新 → detached 拉起应用器（等本进程退出后替换文件、隐藏验证、不重启）。
   // 返回 Promise = 应用器还没确认启动：先挡住退出，确认后再 app.exit（不再走 will-quit）。
   const pending = onWillQuit()

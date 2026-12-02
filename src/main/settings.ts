@@ -64,6 +64,9 @@ export interface AppSettings {
   updateAutoDownload: boolean
   // ClawdMochi 状态灯：缺省关闭、地址空（不发任何请求）。
   mochi: MochiCfg
+  // 外部接口（main/extapi.ts）：本机 / WSL 的外部程序经本地 HTTP 给内置会话发消息、取回答。
+  // 缺省开；令牌每次启动随机，写在 <userData>/extapi.json。改它主进程即时起 / 停服务。
+  extapi: boolean
 }
 
 const DEFAULTS: AppSettings = {
@@ -75,7 +78,8 @@ const DEFAULTS: AppSettings = {
   updateChannel: 'stable',
   updateAutoCheck: true,
   updateAutoDownload: true,
-  mochi: { enabled: false, url: '' }
+  mochi: { enabled: false, url: '' },
+  extapi: true
 }
 
 // 自更新相关字段：只认类型正确的值。
@@ -119,6 +123,7 @@ export function loadSettings(): void {
     readUpdate(j)
     const mo = saneMochi(j.mochi)
     if (mo) settings.mochi = mo
+    if (typeof j.extapi === 'boolean') settings.extapi = j.extapi
   } catch {
     /* 文件不存在 / 损坏 → 用默认 */
   }
@@ -138,6 +143,7 @@ export function updateSettings(patch: Partial<AppSettings>): AppSettings {
   readUpdate(patch as Record<string, unknown>)
   const mo = saneMochi((patch as Record<string, unknown>).mochi)
   if (mo) settings.mochi = mo
+  if (typeof patch.extapi === 'boolean') settings.extapi = patch.extapi
   try {
     fs.writeFileSync(settingsFile(), JSON.stringify(settings, null, 2), 'utf8')
   } catch {

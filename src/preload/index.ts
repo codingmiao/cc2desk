@@ -87,7 +87,10 @@ contextBridge.exposeInMainWorld('cc2desk', {
     updateAutoCheck?: boolean
     updateAutoDownload?: boolean
     mochi?: { enabled: boolean; url: string }
+    extapi?: boolean
   }) => ipcRenderer.invoke('settings:set', patch),
+  // 外部接口状态：{ enabled, port, urls, file }（不含令牌）。
+  extapiInfo: () => ipcRenderer.invoke('extapi:info'),
   // ClawdMochi 桌面状态灯：发事件（设备 GET /event?s=）/ 测连接（读 /state）。
   mochiEvent: (state: string) => ipcRenderer.invoke('mochi:event', state),
   mochiTest: (url: string) => ipcRenderer.invoke('mochi:test', url),

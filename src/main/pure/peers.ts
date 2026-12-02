@@ -183,6 +183,13 @@ export function truncatePeerBody(body: string): string {
   return body.length > PEER_BODY_MAX ? `${body.slice(0, PEER_BODY_MAX)}\n…[cc2desk: 消息过长，已截断，原文 ${body.length} 字符]` : body
 }
 
+// 外部接口的单条上限比中继宽（中继的 2 万是防两个模型互相刷屏；这里是用户自己的程序发的）
+export const EXT_BODY_MAX = 200000
+
+export function truncateExtBody(body: string): string {
+  return body.length > EXT_BODY_MAX ? `${body.slice(0, EXT_BODY_MAX)}\n…[cc2desk: message too long, truncated at ${EXT_BODY_MAX} chars]` : body
+}
+
 export function relayText(p: RelayPayload): string {
   return buildPeerText({ from: p.fromSessionId, fromName: p.fromName, fromHost: p.fromHost, body: truncatePeerBody(p.body) })
 }
@@ -251,7 +258,7 @@ export function injectRelay<S extends PeerCapable>(s: S, payload: RelayPayload, 
   const text = notice
     ? truncatePeerBody(payload.body)
     : external
-      ? buildExternalText({ name: payload.fromName, body: truncatePeerBody(payload.body) })
+      ? buildExternalText({ name: payload.fromName, body: truncateExtBody(payload.body), id: payload.requestId })
       : relayText(payload)
   const p: PeerInbound = notice
     ? { from: 'cc2desk', fromName: 'cc2desk', body: payload.body }

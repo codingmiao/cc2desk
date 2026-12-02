@@ -128,23 +128,25 @@ export class StreamAssembler {
 
 // ---- 回合结束但 CLI 那边还排着消息：保持 running ----
 // 一条消息在一个回合进行中被 push 进泵：SDK 立刻把它转发给 CLI，CLI 自己排队（jsonl 里的
-// queue-operation enqueue）。之后它有两种去向，泵 / SDK 流上都看不出来：
+// queue-operation enqueue）。之后它有两种去向，SDK 流上都看不出来（cc2desk E2E 实测）：
 //   a) 回合收尾前被 CLI"吸收"：下一次 API 请求里塞一句"The user sent a new message while
 //      you were working"，jsonl 记 queue-operation remove reason=absorbed_mid_turn，流上没有任何
-//      消息（cc2desk E2E 实测）；
-//   b) 一直排到本回合结束：result 之后 CLI 拿它开新回合，流上回放一条 user 提示消息
-//      （jsonl 记 dequeue + user）。
-// result 到达时泵队列早已是空的，"还有没有排着的"只能自己数（noteQueued 在 push 时记下正文；
-// 流上出现同一正文的 user 提示 = 情况 b，销掉）。b 情况下这时报 idle 是错的：视图亮不出
+//      消息；
+//   b) 一直排到本回合结束：result 之后 CLI 拿队首开新回合，流上只出现新回合的输出
+//      （CLI 不会回放注入的提示）。
+// result 到达时泵队列早已是空的，"还有没有排着的"只能自己数（noteQueued 在 push 时记下正文）。
+// b 情况下这时报 idle 是错的：视图亮不出
 // "停止"、渲染层以为空闲而下一回合在"空闲"状态下跑（beta 的回执落在 alpha 收尾的瞬间）。
-// 做法：result 时若还有记着的 → 保持 running，读一次 jsonl 尾部把 a) 的销掉；销空了立刻按
-// idle 收尾，否则等那条 user 提示（最多 10s：被中断丢掉等，别卡成永久忙）。
+// 做法：result 时若还有记着的 → 保持 running，读一次 jsonl 尾部把 a) 的销掉（经 onAbsorbed 报给
+// 调用方）；销空了立刻按 idle 收尾，否则保持到新回合的第一条输出到达（queuedTurnStarted =
+// 队首开跑了），最多等 10s（被中断丢掉等，别卡成永久忙）。
 // 本地 claude.ts 与远端 daemon 共用这一份。
 
 export interface QueuedHoldHost {
   status: string
   queued: string[] // 回合进行中 push 进泵、去向还没确定的消息正文（旧 → 新）
   queuedTimer?: ReturnType<typeof setTimeout>
+  queuedHold?: boolean // 本回合的 result 到了、还排着消息：在等 CLI 拿队首开新回合
 }
 // 回合进行中（含等权限）
 export function turnActive(s: QueuedHoldHost): boolean {
@@ -173,8 +175,8 @@ function promptText(msg: { message?: { content?: unknown } }): string {
 function samePrompt(a: string, b: string): boolean {
   return a === b || (!!a && !!b && a.length > 20 && b.length > 20 && (b.includes(a.slice(0, 80)) || a.includes(b.slice(0, 80))))
 }
-// CLI 回放了一条 user 提示消息（不是 tool_result）：正文对得上某条记着的 = 情况 b，销掉它。
-// 对不上的（空闲时 push 的那条本回合提示）不动：probe 实测它的回放会比中途推进去的消息先到。
+// SDK user 消息（不是 tool_result）的正文对得上某条记着的 = 那条开了新回合，销掉它。
+// 现在的 CLI 不在流上回放注入的提示，这里实际不会被触发；留着是防旧版 / 别的入口回放。
 export function onPromptStarted(s: QueuedHoldHost, msg: { message?: { content?: unknown } }): void {
   if (!s.queued || s.queued.length === 0) return
   const text = promptText(msg)
@@ -223,8 +225,15 @@ async function absorbedPrompts(jsonl: string, sinceMs: number): Promise<Map<stri
   return out
 }
 // result 到达时调。返回 true = 已保持 running（调用方不要再报 idle）。
-// jsonl：本会话 jsonl 路径（读 queue-operation 用；没有就只等 user 回放）。
-export function holdIfQueued(s: QueuedHoldHost, jsonl: string, isCurrent: () => boolean, finish: () => void): boolean {
+// jsonl：本会话 jsonl 路径（读 queue-operation 用；没有就只能等超时）。
+// onAbsorbed：被 CLI 吸收掉的每条消息的正文（外部接口靠它给对应的请求收尾）。
+export function holdIfQueued(
+  s: QueuedHoldHost,
+  jsonl: string,
+  isCurrent: () => boolean,
+  finish: () => void,
+  onAbsorbed?: (text: string) => void
+): boolean {
   if (!s.queued || s.queued.length === 0 || s.status !== 'running') return false
   if (s.queuedTimer) clearTimeout(s.queuedTimer)
   const settle = (): void => {
@@ -232,27 +241,43 @@ export function holdIfQueued(s: QueuedHoldHost, jsonl: string, isCurrent: () => 
       clearTimeout(s.queuedTimer)
       s.queuedTimer = undefined
     }
+    s.queuedHold = false
     if (s.status === 'running' && isCurrent()) {
       s.queued = []
       finish()
     }
   }
   const since = Date.now() - 120000
+  s.queuedHold = true
   s.queuedTimer = setTimeout(settle, 10000)
   void absorbedPrompts(jsonl, since).then((absorbed) => {
-    if (!s.queuedTimer || !s.queued) return
+    // 读 jsonl 可能比新回合开场还慢：那时 timer 已被 queuedTurnStarted 清掉，剩下的照样销，只是不再收尾
+    if (!s.queued) return
     for (const [text, n] of absorbed) {
       for (let k = 0; k < n; k++) {
         const i = s.queued.findIndex((q) => samePrompt(q, text))
         if (i < 0) break
+        onAbsorbed?.(s.queued[i])
         s.queued.splice(i, 1)
       }
     }
-    if (s.queued.length === 0) settle()
+    if (s.queued.length === 0 && s.queuedTimer) settle()
   })
   return true
 }
+// 保持 running 期间新回合的第一条输出到了 = CLI 拿队首开了新回合：解除保持，队首出队。
+// 和 wakeIfIdle 配对着调（它管"显示空闲却被叫起来"，这个管"排队的消息开跑"）。
+export function queuedTurnStarted(s: QueuedHoldHost): void {
+  if (!s.queuedHold) return
+  s.queuedHold = false
+  if (s.queuedTimer) {
+    clearTimeout(s.queuedTimer)
+    s.queuedTimer = undefined
+  }
+  if (s.queued) s.queued.shift()
+}
 export function releaseQueuedHold(s: QueuedHoldHost): void {
+  s.queuedHold = false
   if (s.queuedTimer) {
     clearTimeout(s.queuedTimer)
     s.queuedTimer = undefined
