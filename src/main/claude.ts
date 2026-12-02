@@ -144,6 +144,17 @@ function holdIfQueued(s: LiveSession): boolean {
   )
 }
 
+// 不是从输入框发起的回合：后台任务到期通知（<task-notification>，如 Monitor 超时、后台命令跑完）、
+// 定时唤醒、原生入站会把空闲会话直接叫起来，流上没有 UserPromptSubmit 可映射。回合的第一条输出
+// （流式增量或完整 assistant 消息）到达时会话还是 idle → 在这里补“新回合开始”。不补的话其后每个
+// 工具调用都被状态机的 settled 守卫当成上一轮的陈旧事件丢掉：整轮显示“空闲”、没有停止按钮、
+// 后台跑完也不通知。（daemon/index.ts 有同名同构函数）
+function wakeIfIdle(s: LiveSession): void {
+  if (s.status !== 'idle' || s.priming || !s.id) return
+  applyStreamEvent(s.id, 'UserPromptSubmit')
+  setStatus(s, 'running')
+}
+
 // permRespond 用：取出并删除某条权限请求的 resolver（取出即删 → 双击/重复提交幂等）。
 // 返回 null = 已被兜底 resolve（会话关闭）或从未存在。
 export function pendingResolver(
@@ -529,6 +540,7 @@ async function runMessageLoop(
           if (parent) {
             s.emit({ type: 'subagent-delta', sessionId: s.id, toolUseId: parent, ...inc })
           } else {
+            wakeIfIdle(s)
             s.emit({ type: 'partial', sessionId: s.id, ...inc })
           }
         }
@@ -595,6 +607,7 @@ async function runMessageLoop(
       for (const m of msgs) s.emit({ type: 'event', sessionId: s.id, event: m })
       // 状态机驱动点（§3.3）
       if (msg.type === 'assistant') {
+        wakeIfIdle(s)
         const c = (msg as { message?: { content?: unknown[] } }).message?.content
         if (Array.isArray(c) && c.some((b) => (b as { type?: string })?.type === 'tool_use')) {
           applyStreamEvent(s.id, 'PreToolUse')
