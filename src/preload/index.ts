@@ -104,6 +104,10 @@ contextBridge.exposeInMainWorld('cc2desk', {
   },
   // 用系统默认程序打开链接（手动更新时下载 zip）
   openExternal: (url: string) => ipcRenderer.invoke('shell:openExternal', url),
+  // 新建会话前的环境预检（目录 / claude 命令 / 配置 / 会话目录可写），只探测不修改
+  sessionPreflight: (input: unknown) => ipcRenderer.invoke('session:preflight', input),
+  // 用资源管理器打开数据目录下的 logs（cc2desk.log 在里面）
+  openLogs: () => ipcRenderer.invoke('app:openLogs'),
   // 托管配置文件（<data>/settings-files/*.json）：会话可直接选一个当 settings
   settingsFilesList: () => ipcRenderer.invoke('settingsFiles:list'),
   settingsFilesRead: (name: string) => ipcRenderer.invoke('settingsFiles:read', name),

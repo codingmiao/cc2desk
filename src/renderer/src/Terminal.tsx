@@ -89,7 +89,8 @@ interface Props {
   settingsPath?: string
   wslUser?: string
   fullPermissions?: boolean
-  onExit?: (code: number) => void
+  // detail：没起来时的人话原因（见 shared/start-fail classifyPtyTail），正常退出不带
+  onExit?: (code: number, detail?: string) => void
   onOpenFile?: (path: string) => void
 }
 
@@ -280,7 +281,7 @@ export function Terminal({
     const offPty = api.onPtyEvent((ev: any) => {
       if (ev.ptyId !== ptyId) return
       if (ev.type === 'pty:data') term.write(ev.data)
-      else if (ev.type === 'pty:exit') onExitRef.current?.(ev.code)
+      else if (ev.type === 'pty:exit') onExitRef.current?.(ev.code, ev.detail)
     })
 
     // 起 pty（幂等：已活着就复用）。host 决定起法：windows=cmd /c claude，wsl=wsl.exe 驱动。

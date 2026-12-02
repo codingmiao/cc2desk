@@ -9,6 +9,8 @@ import { execFile } from 'child_process'
 import { promisify } from 'util'
 import { wslDistro, toLinuxPath, shQuote } from './wsl'
 import { resolveSettingsPath, extractSettingsArg, warnSettingsConflict, markIdle } from './hooks'
+import { appLog } from './applog'
+import { classifyPtyTail } from '../shared/start-fail'
 import type { HostKind } from '../shared/types'
 
 const execFileAsync = promisify(execFile)
@@ -17,6 +19,13 @@ interface PtySession {
   id: string
   pty: IPty
   emit: (e: PtyEvent) => void
+  // 去 ANSI 后的输出尾巴（最多 TAIL_MAX 字节）：进程启动即退出时用来判断原因
+  tail: string
+  startedAt: number
+  // 新会话回填了真实 sessionId（adoptPty）：之后的退出不算"没起来"
+  adopted: boolean
+  // cc2desk 自己停掉的（切到内置 / 用户点停止 / 退出应用）：不算"没起来"
+  stopped?: boolean
   // 本 pty 对应的 conhost.exe PID（ConPTY 控制台宿主，父进程是主进程）。
   // node-pty 的 kill() 拿到的控制台进程列表里没有它 → 不显式杀会泄漏（每个 7-13MB）。
   conhostPid?: number
@@ -24,7 +33,8 @@ interface PtySession {
 
 export type PtyEvent =
   | { type: 'pty:data'; ptyId: string; data: string }
-  | { type: 'pty:exit'; ptyId: string; code: number }
+  // detail：进程没起来时的人话原因（classifyPtyTail 认出来的才有；正常退出 / 认不出不带）
+  | { type: 'pty:exit'; ptyId: string; code: number; detail?: string }
 
 const sessions = new Map<string, PtySession>()
 // 正在起、还没 spawn 完的 ptyId。StrictMode 双挂载 / 快速重开时，
@@ -41,6 +51,24 @@ export function ptySessionId(ptyId: string): string {
 
 export function adoptPty(ptyId: string, sessionId: string): void {
   ptyAdoptions.set(ptyId, sessionId)
+  const s = sessions.get(ptyId)
+  if (s) s.adopted = true
+}
+
+// ---- 启动失败诊断 ----
+// 终端输出里留着"为什么没起来"（command not found / cd 失败 / settings not found …）。
+// 留一段去 ANSI 的尾巴，退出时翻成原因随 pty:exit 带给渲染层 + 记日志。
+// 只在"没起来"时用：新会话还没回填 id，或启动 30 秒内非 0 退出。正常用完退出（/exit、
+// Ctrl+D）的输出里是对话内容，不分析、不记。
+const TAIL_MAX = 8192
+const START_FAIL_WINDOW_MS = 30000
+// CSI / OSC / 单字符转义
+const ANSI_RE = /\x1b\[[0-9;?<>=]*[ -\/]*[@-~]|\x1b\][^\x07\x1b]*(\x07|\x1b\\)|\x1b[@-Z\\-_]|[\x00-\x08\x0b-\x1f\x7f]/g
+
+function classifyExit(s: PtySession, exitCode: number): string | undefined {
+  const failed = !s.stopped && (!s.adopted || (exitCode !== 0 && Date.now() - s.startedAt < START_FAIL_WINDOW_MS))
+  if (!failed) return undefined
+  return classifyPtyTail(s.tail, exitCode)
 }
 
 // ---- conhost 回收 ----
@@ -260,8 +288,9 @@ async function startPtyInner(
   const { file, args, cwd: spawnCwd } = await buildCmd(host, cwd, resumeId, extraArgs, settingsPath, wslUser, fullPermissions)
   // WSL 无发行版：buildCmd 仍会返回 wsl.exe，但 distro 为空会起一个空会话。这里提前挡掉。
   if (host === 'wsl' && !(await wslDistro())) {
+    appLog('pty', 'start failed', { ptyId, host, wslUser, cwd, resumeId: resumeId ?? 'new', detail: 'WSL 不可用：未找到默认发行版' })
     emit({ type: 'pty:data', ptyId, data: 'WSL 不可用：未找到默认发行版。\r\n' })
-    emit({ type: 'pty:exit', ptyId, code: 1 })
+    emit({ type: 'pty:exit', ptyId, code: 1, detail: 'WSL 不可用：没有找到默认发行版' })
     return
   }
   // spawn 前快照本进程名下的 conhost，spawn 后 diff 出本 pty 的 conhost（见 captureConhost）。
@@ -273,9 +302,9 @@ async function startPtyInner(
     ...(spawnCwd ? { cwd: spawnCwd } : {}),
     env: buildEnv()
   })
-  const s: PtySession = { id: ptyId, pty, emit }
+  const s: PtySession = { id: ptyId, pty, emit, tail: '', startedAt: Date.now(), adopted: false }
   sessions.set(ptyId, s)
-  console.log(`[cc2desk:pty] startPty ${ptyId} host=${host} resume=${resumeId ?? '∅'}`)
+  console.log(`[cc2desk:pty] startPty ${ptyId} host=${host} user=${wslUser ?? 'default'} cwd=${cwd} resume=${resumeId ?? 'new'}`)
   beginConhostCapture(ptyId, conhostBefore)
   // 临时抓包（调试 xterm buffer desync 用）：CC2DESK_PTY_CAPTURE=<file> 时把 pty 原始输出
   // 追加写盘，用于分析 claude 发的擦除/重画序列 xterm 是否正确应用。默认关。
@@ -284,6 +313,7 @@ async function startPtyInner(
   pty.onData((data) => {
     if (capStream) capStream.write(`\n\x1b[36m=== ${new Date().toISOString()} ===\x1b[0m\n`)
     if (capStream) capStream.write(data)
+    s.tail = (s.tail + data.replace(ANSI_RE, '')).slice(-TAIL_MAX)
     s.emit({ type: 'pty:data', ptyId, data })
   })
   pty.onExit(({ exitCode }) => {
@@ -297,7 +327,9 @@ async function startPtyInner(
     }
     killConhost(s.conhostPid)
     sessions.delete(ptyId)
-    s.emit({ type: 'pty:exit', ptyId, code: exitCode })
+    const detail = classifyExit(s, exitCode)
+    if (detail) appLog('pty', 'start failed', { ptyId, host, wslUser, cwd, resumeId: resumeId ?? 'new', code: exitCode, detail, tail: s.tail.replace(/\s+/g, ' ').slice(-600) })
+    s.emit({ type: 'pty:exit', ptyId, code: exitCode, ...(detail ? { detail } : {}) })
   })
 }
 
@@ -337,6 +369,7 @@ export function stopPty(ptyId: string): void {
   const s = sessions.get(ptyId)
   if (!s) return
   console.log(`[cc2desk:pty] stopPty ${ptyId} conhostPid=${s.conhostPid ?? '∅'}`)
+  s.stopped = true
   try {
     s.pty.kill()
   } catch {

@@ -18,6 +18,7 @@ import { mochiEventOf, MOCHI_DONE_LINGER_MS, type MochiCfg } from '../../shared/
 import { Sidebar, type SessionAction, type SessionSel } from './Sidebar'
 import { ChatView, type Preparing } from './ChatView'
 import { AUTO_ANSWER } from '../../shared/auto-answer'
+import { startFailText, ptyExitText } from '../../shared/start-fail'
 import type { AskQuestion } from './ChatView'
 import { SideChat, type SideChatMode } from './SideChat'
 import { NewSessionModal } from './NewSessionModal'
@@ -220,6 +221,17 @@ export default function App(): JSX.Element {
   }, [newTok])
   // 新会话「信任目录」瞬时提示（新目录首次起 claude 会问是否信任，提示用户在终端确认）
   const [trustHint, setTrustHint] = useState(false)
+  // 新建终端会话时预检给出的提醒（没检测到登录配置等）：用户选了照常启动，提示带到终端上方。
+  // 按 ptyId 存：只显示在那个终端上，别的会话不受影响。
+  const [startNotes, setStartNotes] = useState<{ ptyId: string; notes: string[] } | null>(null)
+  // 启动失败的横幅文案：原因 + 办法（shared/start-fail 统一翻译），带上当前会话的上下文
+  const startFailMsg = useCallback(
+    (e: unknown) => {
+      const s = selectionRef.current
+      return startFailText(errText(e), { host: s?.host, cwd: s?.cwd, wslUser: s?.wslUser })
+    },
+    []
+  )
   // 会话「设置」弹窗：名称 + 额外参数 + settings 文件路径 + 完全权限 + 预算上限（合并写 sidecar，下次开启带上）。
   // oldSettingsPath / oldExtra / oldFullPermissions / oldMaxBudgetUsd 记打开时的旧值，保存时据此判断"settings 是否变了"——
   // 变了且会话在跑才需要提示重启（settings / 权限 / 预算只在 spawn 时读，活进程不会自动换）。
@@ -330,7 +342,8 @@ export default function App(): JSX.Element {
         if (newIdleRef.current === p) newIdleRef.current = null
         if (!isCurrent()) return // 用户已切走：别把错误挂到别的会话上
         setPreparing(null)
-        setErrMsg(errText(e))
+        // 翻成"原因 + 办法"（以前是引擎的原始报错，WSL 没装 Node 之类用户看不懂）
+        setErrMsg(startFailMsg(e))
         if (fatal) setStatus('error')
       }
     )
@@ -1277,7 +1290,9 @@ export default function App(): JSX.Element {
         setStatus('error')
         setBusy(false)
         setStream(null)
-        setErrMsg(ev.message)
+        // 会话没建起来（还没有 id）的报错：翻成"原因 + 办法"。引擎的原话可能是
+        // SDK 的 "native binary … failed to launch" 这类会把人带偏的说法。
+        setErrMsg(!ev.sessionId || ev.sessionId === 'pending' ? startFailMsg(ev.message) : ev.message)
       }
     })
     return off
@@ -1385,9 +1400,10 @@ export default function App(): JSX.Element {
   //   内置：不起 pty，等首条消息才起进程（send → startSession 回填 id）。
   //   WSL 内置已解禁（远端 daemon）：与 Windows 同路径，仅 idle 启动多一步远端连接。
   const onNewSession = useCallback(
-    (cwd: string, host: HostKind, extraArgs?: string[], settingsPath?: string, wslUser?: string, fullPermissions?: boolean, maxBudgetUsd?: number, sshHost?: string) => {
+    (cwd: string, host: HostKind, extraArgs?: string[], settingsPath?: string, wslUser?: string, fullPermissions?: boolean, maxBudgetUsd?: number, sshHost?: string, pfWarnings?: string[]) => {
       setShowNew(false)
       setNewInDir(null)
+      setStartNotes(null)
       // 新会话不可能在生成：清掉上个视图残留的 busy（别的会话生成中新建会话，busy
       // 不清会带着"停止"按钮和思考气泡过来，且来源会话 idle 事件被 sid 守卫丢弃后卡死）
       setBusy(false)
@@ -1485,7 +1501,14 @@ export default function App(): JSX.Element {
               newIdleRef.current = null
             })
           if (host === 'wsl') trackIdle(p, true, isNewSel(selObj))
-          else void p.catch(() => {})
+          else
+            // Windows 内置：以前失败被整个吞掉（要等到发第一条消息才报错，且是原始报错）。
+            // 现在起不来就当场红条 + 置 error。
+            void p.catch((e: unknown) => {
+              if (!isNewSel(selObj)()) return // 用户已切走：别把错误挂到别的会话上
+              setErrMsg(startFailMsg(e))
+              setStatus('error')
+            })
         }
         return
       }
@@ -1517,6 +1540,7 @@ export default function App(): JSX.Element {
       setPreparing(null)
       // 新目录首次起 claude 会问「是否信任此目录」：给一条瞬时提示（用户在终端里确认即可）
       setTrustHint(true)
+      if (pfWarnings?.length) setStartNotes({ ptyId, notes: pfWarnings })
     },
     []
   )
@@ -1904,9 +1928,9 @@ export default function App(): JSX.Element {
     } catch (e: any) {
       setStatus('error')
       setBusy(false)
-      setErrMsg(e?.message ?? String(e))
+      setErrMsg(startFailMsg(e))
     }
-  }, [input, refreshFull, setHold, rekeyQueue])
+  }, [input, refreshFull, setHold, rekeyQueue, startFailMsg])
 
   // 排队消息的手动操作（只在选中会话的输入区显示）
   // 删除：直接出队。发送：出队后走正常 send（不忙时才可点；同时解除 hold → 其余排队消息恢复自动发送）。
@@ -2273,6 +2297,14 @@ export default function App(): JSX.Element {
                     </button>
                   </div>
                 )}
+                {startNotes?.ptyId === key && isCur && (
+                  <div className="trust-hint" data-testid="start-notes">
+                    <span>{startNotes.notes.join('；')}</span>
+                    <button className="trust-hint-x" onClick={() => setStartNotes(null)}>
+                      知道了
+                    </button>
+                  </div>
+                )}
                 {isCur && pausedPty.has(key) && (
                   <div className="mode-switch-banner">已切到内置模式，切回时将重新接续</div>
                 )}
@@ -2287,7 +2319,7 @@ export default function App(): JSX.Element {
                   wslUser={sel.wslUser}
                   fullPermissions={sel.fullPermissions}
                   onOpenFile={onOpenFile}
-                  onExit={() => {
+                  onExit={(code, detail) => {
                     // 切到内置时 ptyStop 触发的退出：不卸载（保留 scrollback），只清标记。
                     if (ptyStoppedRef.current.has(key)) {
                       ptyStoppedRef.current.delete(key)
@@ -2306,7 +2338,19 @@ export default function App(): JSX.Element {
                       newSnapshotRef.current = null
                       setTrustHint(false)
                     }
-                    if (isCur) setStatus('idle')
+                    if (isCur) {
+                      setStatus('idle')
+                      // 没起来（主进程认出了原因，或新会话没拿到会话 id 就退了）：红条讲清楚。
+                      // 以前终端一闪就没了，视图回落成一个空的「新会话」，什么都不说。
+                      const neverStarted = !!sel.ptyId && !sel.sessionId
+                      if (detail || neverStarted) {
+                        setErrMsg(ptyExitText(detail, code, neverStarted))
+                        // 终端视图上面已经卸载；终端模式下内置视图是隐藏的——不回落的话中间只剩一块空白，
+                        // 红条画在隐藏的视图里，用户什么都看不到。只改这次显示（不写 saveMeta）：
+                        // 会话记住的模式仍是终端，下次打开 / 点「终端」照旧。
+                        setSelection((p) => (p && p.mode === 'tui' ? { ...p, mode: 'visual' } : p))
+                      }
+                    }
                   }}
                 />
               </div>
@@ -2407,6 +2451,7 @@ export default function App(): JSX.Element {
             setNewInDir(null)
           }}
           onCreate={onNewSession}
+          mode={defaultMode}
           initialCwd={newInDir?.cwd}
           initialHost={newInDir?.host}
         />

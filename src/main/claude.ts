@@ -10,6 +10,7 @@
 //   startSession / startSessionIdle / sendUserMessage / stopSession /
 //   killSession / isLive / liveSessionIds / stopAllSessions
 // 新增：pendingResolver（permRespond 用）、isRunning（退出警告用）。
+import fs from 'fs'
 import { parseEvent, computeTurnMetrics } from './storage'
 import { InputPump, StreamAssembler, holdIfQueued as holdIfQueuedPure, isToolResultOnly, noteQueued, onPromptStarted, releaseQueuedHold } from './pure/stream'
 import { extractSettingsArg, applyStreamEvent, runningSessionIds } from './hooks'
@@ -713,6 +714,18 @@ function makeCanUseTool(s: LiveSession): CanUseTool {
   }
 }
 
+// 起进程前先查工作目录（同 daemon 的 checkCwd）：cwd 不存在时 SDK 只报
+// "Claude Code native binary … exists but failed to launch（libc 不匹配）"，用户会以为安装包坏了，
+// 实为 spawn 起不来。预检拦不住的情况（「仍然启动」/ 直接打开历史会话）靠这里给人话。
+function checkCwd(cwd: string): void {
+  if (typeof cwd !== 'string' || !cwd.trim()) throw new Error('缺少工作目录（cwd 为空）')
+  try {
+    if (!fs.statSync(cwd).isDirectory()) throw new Error('not a directory')
+  } catch {
+    throw new Error(`工作目录不存在：${cwd}`)
+  }
+}
+
 // ---- 启动会话并发出第一条消息，等 system/init 拿到真实 session_id 后 resolve ----
 // host 路由：非 windows（wsl，ssh 由 remote.ts 判断是否可达）→ 委托远端 daemon。
 export function startSession(
@@ -730,8 +743,10 @@ export function startSession(
     let sdkMod: typeof import('@anthropic-ai/claude-agent-sdk')
     try {
       sdkMod = await loadSdk()
+      checkCwd(opts.cwd)
     } catch (e) {
-      emit({ type: 'error', sessionId: 'pending', message: `SDK 加载失败：${e instanceof Error ? e.message : String(e)}` })
+      const msg = e instanceof Error ? e.message : String(e)
+      emit({ type: 'error', sessionId: 'pending', message: msg.startsWith('工作目录') ? msg : `SDK 加载失败：${msg}` })
       reject(e instanceof Error ? e : new Error(String(e)))
       return
     }
@@ -787,8 +802,10 @@ export function startSessionIdle(opts: StartSessionOpts, emit: (e: LiveEvent) =>
       let sdkMod: typeof import('@anthropic-ai/claude-agent-sdk')
       try {
         sdkMod = await loadSdk()
+        checkCwd(opts.cwd)
       } catch (e) {
-        emit({ type: 'error', sessionId: opts.resumeId ?? 'pending', message: `SDK 加载失败：${e instanceof Error ? e.message : String(e)}` })
+        const msg = e instanceof Error ? e.message : String(e)
+        emit({ type: 'error', sessionId: opts.resumeId ?? 'pending', message: msg.startsWith('工作目录') ? msg : `SDK 加载失败：${msg}` })
         reject(e instanceof Error ? e : new Error(String(e)))
         return
       }

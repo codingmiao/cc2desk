@@ -1,4 +1,4 @@
-import { useEffect, useState } from 'react'
+import { useEffect, useRef, useState } from 'react'
 import type { HostKind } from '../../shared/types'
 import { WslDirNav } from './WslDirNav'
 import { SettingsFilePicker } from './SettingsFiles'
@@ -23,14 +23,26 @@ interface Props {
     settingsPath?: string,
     wslUser?: string,
     fullPermissions?: boolean,
-    maxBudgetUsd?: number
+    maxBudgetUsd?: number,
+    // SSH 主机（SSH 新建入口用；本弹窗只有 Windows / WSL，不传）
+    sshHost?: string,
+    // 预检给出的提醒（没有 fatal 问题、用户照常启动）：由调用方决定要不要带到会话视图里
+    pfWarnings?: string[]
   ) => void
   // 目录右键「新建会话」时预填该目录的 cwd + host
   initialCwd?: string
   initialHost?: HostKind
+  // 新会话用什么模式起（终端 / 内置）：预检据此决定"找不到 claude 命令"是不是致命问题
+  mode: 'tui' | 'visual'
 }
 
-export function NewSessionModal({ onClose, onCreate, initialCwd, initialHost }: Props): JSX.Element {
+interface PreflightIssueLite {
+  fatal: boolean
+  message: string
+  hint?: string
+}
+
+export function NewSessionModal({ onClose, onCreate, initialCwd, initialHost, mode }: Props): JSX.Element {
   const [host, setHost] = useState<HostKind>(initialHost ?? 'windows')
   const [cwd, setCwd] = useState(initialCwd ?? '')
   const [extra, setExtra] = useState('')
@@ -46,6 +58,74 @@ export function NewSessionModal({ onClose, onCreate, initialCwd, initialHost }: 
   // WSL 简单导航器（点「浏览」时打开）
   const [showNav, setShowNav] = useState(false)
   const [navErr, setNavErr] = useState('')
+  // 环境预检（主进程 preflight.ts：只探测不修改）。以前"会话建不起来"全靠启动之后自己发现
+  // （目录不可写 / 没装 claude / 没登录配置），这里在点「启动」之前就讲清楚。
+  // - checking：正在查。这期间「启动」照常可点（不等检查；点早了由启动后的失败横幅兜底）。
+  // - 致命问题：红字 + 禁用「启动」，另给「仍然启动」。
+  // - 提醒：黄字，不拦。
+  // 结果只对当时那组输入有效（pf.key）：用户又改了输入，旧结果作废。
+  const [pf, setPf] = useState<{ key: string; issues: PreflightIssueLite[] } | null>(null)
+  const [pfChecking, setPfChecking] = useState(false)
+  const pfSeq = useRef(0)
+  const pfInput = { host, cwd: cwd.trim(), wslUser: wslUser.trim(), settingsPath: settingsPath.trim(), mode }
+  const pfInputRef = useRef(pfInput)
+  pfInputRef.current = pfInput
+  const pfKey = `${host}\n${pfInput.cwd}\n${pfInput.wslUser}\n${pfInput.settingsPath}\n${mode}`
+  // 防抖：输入停下来 350ms 再查（弹窗一打开 / 预填了目录时立即查）
+  const [pfApplied, setPfApplied] = useState(() => pfKey)
+  useEffect(() => {
+    if (pfApplied === pfKey) return
+    const t = window.setTimeout(() => setPfApplied(pfKey), 350)
+    return () => window.clearTimeout(t)
+  }, [pfKey])
+  useEffect(() => {
+    const seq = ++pfSeq.current
+    const input = pfInputRef.current
+    if (!input.cwd) {
+      setPf(null)
+      setPfChecking(false)
+      return
+    }
+    let alive = true
+    const run = async () => {
+      const t0 = Date.now()
+      let res: { issues?: PreflightIssueLite[]; checked?: boolean } | undefined
+      try {
+        res = await api.sessionPreflight({
+          host: input.host,
+          cwd: input.cwd,
+          wslUser: input.wslUser || undefined,
+          settingsPath: input.settingsPath || undefined,
+          mode: input.mode
+        })
+      } catch {
+        res = undefined // 预检自己出错：当作没查，不拦启动（启动后的失败横幅兜底）
+      }
+      if (!alive || seq !== pfSeq.current) return // 用户又改了输入：这次的结果作废
+      setPfChecking(false)
+      const issues = res && res.checked !== false ? res.issues ?? [] : null
+      if (!issues) {
+        setPf(null)
+        return
+      }
+      // 瞬间回来的结果会让红 / 黄字闪一下就换：至少显示 150ms
+      const wait = Math.max(0, 150 - (Date.now() - t0))
+      window.setTimeout(() => {
+        if (!alive || seq !== pfSeq.current) return
+        setPf({ key: pfApplied, issues })
+      }, wait)
+    }
+    setPfChecking(true)
+    void run()
+    return () => {
+      alive = false
+    }
+  }, [pfApplied])
+  // 结果只在与当前输入对应时才算数（输入已改、新一轮还没查完 → 当作"正在检查"）
+  const pfIssues = pf && pf.key === pfKey ? pf.issues : null
+  const pfFatal = pfIssues?.filter((i) => i.fatal) ?? []
+  const pfWarn = pfIssues?.filter((i) => !i.fatal) ?? []
+  const pfBlock = pfFatal.length > 0
 
   useEffect(() => {
     // 没预填 cwd 时才取用户主目录当默认
@@ -82,9 +162,10 @@ export function NewSessionModal({ onClose, onCreate, initialCwd, initialHost }: 
     setShowNav(true)
   }
 
-  const submit = () => {
+  // ignoreIssues：「仍然启动」——用户看过红字仍要起（预检也可能看走眼）。起不来由会话里的红条说明。
+  const submit = (ignoreIssues = false) => {
     const c = cwd.trim()
-    if (!c) return
+    if (!c || (pfBlock && !ignoreIssues)) return
     const args = extra
       .split(/\s+/)
       .map((s) => s.trim())
@@ -97,9 +178,30 @@ export function NewSessionModal({ onClose, onCreate, initialCwd, initialHost }: 
       settingsPath.trim() || undefined,
       wslUser.trim() || undefined,
       fullPermissions || undefined,
-      Number.isFinite(b) && b > 0 ? b : undefined
+      Number.isFinite(b) && b > 0 ? b : undefined,
+      undefined,
+      pfWarn.length ? pfWarn.map((i) => i.message) : undefined
     )
   }
+
+  const pfList = (
+    <div className="pf-list" data-testid="preflight">
+      {pfFatal.map((i, n) => (
+        <div className="pf-item pf-fatal" key={`f${n}`} data-testid="pf-fatal">
+          <b>无法启动：</b>
+          {i.message}
+          {i.hint && <span className="pf-hint">{i.hint}</span>}
+        </div>
+      ))}
+      {pfWarn.map((i, n) => (
+        <div className="pf-item pf-warn" key={`w${n}`} data-testid="pf-warn">
+          <b>提醒：</b>
+          {i.message}
+          {i.hint && <span className="pf-hint">{i.hint}</span>}
+        </div>
+      ))}
+    </div>
+  )
 
   return (
     <div className="modal-backdrop" onClick={onClose}>
@@ -195,10 +297,19 @@ export function NewSessionModal({ onClose, onCreate, initialCwd, initialHost }: 
           <button className="btn" onClick={onClose}>
             取消
           </button>
-          <button className="btn primary" onClick={submit} disabled={!cwd.trim()}>
+          <button className="btn primary" onClick={() => submit()} disabled={!cwd.trim() || pfBlock}>
             启动
           </button>
+          {pfBlock && (
+            <button className="btn" onClick={() => submit(true)} title="忽略上面的问题，直接启动（起不来会有横幅说明原因）">
+              仍然启动
+            </button>
+          )}
         </div>
+        {cwd.trim() && (pfFatal.length > 0 || pfWarn.length > 0) && pfList}
+        {cwd.trim() && !pfIssues && (pfChecking || pfApplied !== pfKey) && (
+          <div className="form-hint pf-checking">正在检查环境…</div>
+        )}
       </div>
       {showNav && (
         <WslDirNav

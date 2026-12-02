@@ -26,6 +26,7 @@ import crypto from 'crypto'
 import type { Client, ClientChannel } from 'ssh2'
 import { NdjsonReader, REMOTE_PROTOCOL_VERSION, MAX_FRAME_BYTES, type RemoteFrame, type RemoteResponse } from '../shared/remote-protocol'
 import { wslDistro, wslHome, wslExecAsUser, shQuote } from './wsl'
+import { appLog } from './applog'
 import { sshConnect, sshExec, sshShell, resolveHost } from './ssh'
 import { applyRemoteState } from './hooks'
 import { fetchText, fetchVerified, updateBaseUrl } from './updater'
@@ -351,7 +352,11 @@ class RemoteConn {
     const att = await this.factory(
       (c) => this.reader.feed(c),
       () => this.onExit(),
-      (c) => process.stderr.write(`[remote:${this.key}] ${c}`),
+      (c) => {
+        // daemon 的 stderr（含它自己的未捕获异常）进应用日志；终端里照旧打
+        appLog('daemon', `[${this.key}] ${c.replace(/\s+$/, '')}`)
+        process.stderr.write(`[remote:${this.key}] ${c}`)
+      },
       throttleProgress(report)
     )
     this.attach = att

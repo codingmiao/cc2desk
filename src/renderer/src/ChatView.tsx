@@ -1083,7 +1083,7 @@ export function PermCard({
                     }
                   }}
                 />
-              </div>
+              </label>
             </div>
           )
         })}
@@ -2641,8 +2641,17 @@ export function ChatView({
         )}
       </div>
       {errMsg && (
-        <div className="error-banner" title={errMsg}>
-          ⚠ {errMsg}
+        <div className="error-banner" data-testid="error-banner">
+          <span className="error-banner-text">{errMsg}</span>
+          <button
+            className="error-banner-log"
+            title="用资源管理器打开 cc2desk.log 所在的目录"
+            onClick={() => {
+              void (window as any).cc2desk.openLogs().catch(() => {})
+            }}
+          >
+            打开日志
+          </button>
         </div>
       )}
       {preparing && <PreparingBanner {...preparing} />}

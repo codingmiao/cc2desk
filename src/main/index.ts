@@ -26,7 +26,7 @@ import { listAgents } from './agents'
 import { listPeers, collabNotifySoon } from './peers'
 import { getGroups, saveGroup, deleteGroup } from './collab'
 import { mochiSendEvent, mochiTest, mochiForget } from './mochi'
-import { wslProjectsRoot, wslHome } from './wsl'
+import { wslProjectsRoot, wslHome, uncToLinux, wslExecAsUser, shQuote } from './wsl'
 import { getSettings, loadSettings, updateSettings, type RemoteHostCfg } from './settings'
 import {
   startSession,
@@ -95,6 +95,8 @@ import type { HostKind, StartSessionOpts, PermissionRespond } from '../shared/ty
 import type { PermissionUpdate } from '@anthropic-ai/claude-agent-sdk'
 import { listSettingsFiles, readSettingsFile, writeSettingsFile, deleteSettingsFile } from './settingsFiles'
 import { persistSuggestions } from './permRules'
+import { appLog, installAppLog, logsDir } from './applog'
+import { checkSessionEnv, type PreflightInput } from './preflight'
 import {
   initUpdater,
   getState,
@@ -162,6 +164,9 @@ app.setPath('userData', portableDataDir)
 app.setPath('crashDumps', path.join(portableDataDir, 'logs'))
 // 目录先建好：hooks 脚本 / 应用设置的首次写盘不等 Chromium 建缓存目录
 fs.mkdirSync(portableDataDir, { recursive: true })
+// 应用日志（<数据目录>/logs/cc2desk.log）：越早接管越好，后面所有 console.* 都进日志。
+installAppLog()
+appLog('app', `start v${app.getVersion()} electron ${process.versions.electron} node ${process.versions.node}`, { packaged: app.isPackaged })
 
 let win: BrowserWindow | null = null
 
@@ -189,8 +194,27 @@ function focusWindow(): void {
 // wsl 按会话自己的 wslUser 定位（空 = 默认用户），不再用全局单值。
 async function sessionDir(workspaceDir: string, host: string, wslUser?: string): Promise<string> {
   const root = host === 'wsl' ? (await wslProjectsRoot(wslUser)) ?? projectsRoot() : projectsRoot()
+  // 空 / 相对逃逸的名字直接拒绝：以前 wsDir 为空时 path.join 落到 projects 根，sidecar 写成了根目录下的散文件
+  // （实测 /home/ai/.claude/projects/<sessionId>.cc2desk.json）。
+  if (!workspaceDir || workspaceDir === '.' || workspaceDir === '..' || path.isAbsolute(workspaceDir) || /[\\/]/.test(workspaceDir))
+    throw new Error(`会话目录名不合法：${workspaceDir}`)
   return path.join(root, workspaceDir)
 }
+
+// WSL：新 cwd 的会话目录必须以目标用户身份建。UNC（9P）建的目录属主固定是 root、755，claude 以普通用户
+// 跑时在里面建不了 jsonl → 这个项目永远建不了会话（只有 root 用户不受影响）。全新 cwd 的目录在首条消息
+// 之前还不存在，而新建会话时 saveMeta 先落 sidecar，所以要在写之前先按用户 mkdir -p。
+// 已存在的目录（哪怕是以前被 UNC 建成 root 属主的坏目录）mkdir -p 是空操作，不改动属主。
+async function ensureSessionDir(dir: string, host: string, wslUser?: string): Promise<void> {
+  if (host !== 'wsl') return
+  const linux = uncToLinux(dir)
+  if (!linux) return
+  // mkdir -p 之后顺带验一下该用户能不能写（已有目录属主不对时 mkdir 是空操作、不报错，
+  // 真正的问题要到 claude 建 jsonl 时才暴露）。写不了记日志。
+  const r = await wslExecAsUser(wslUser ?? '', `mkdir -p ${shQuote(linux)} 2>/dev/null && test -w ${shQuote(linux)} && test -x ${shQuote(linux)}`, undefined, 15000)
+  if (r.code !== 0) appLog('session-dir', 'session dir not writable by the session user', { dir: linux, wslUser: wslUser ?? '', code: r.code })
+}
+
 
 // 当前活着的 sessionId 集合（可视化进程 + TUI pty）。迁移前用它做 live 守卫。
 function liveIdSet(): Set<string> {
@@ -318,12 +342,12 @@ function registerIpc(): void {
     try {
       return await withRemoteProgress(opts, () =>
         startSession(opts, firstMessage, (ev) => {
-          if (ev.type === 'error') console.log('[cc2desk] event-error', ev.message)
+          if (ev.type === 'error') appLog('session-start', 'error event', { host: opts.host, cwd: opts.cwd, wslUser: opts.wslUser, sessionId: ev.sessionId }, ev.message)
           sendToWin('session:event', ev)
         })
       )
     } catch (e: any) {
-      console.log('[cc2desk] startSession REJECT', e?.message)
+      appLog('session-start', 'startSession REJECT', { host: opts.host, cwd: opts.cwd, wslUser: opts.wslUser }, e)
       throw e
     }
   })
@@ -333,10 +357,13 @@ function registerIpc(): void {
   ipcMain.handle('session:startIdle', (_e, opts: StartSessionOpts) =>
     withRemoteProgress(opts, () =>
       startSessionIdle(opts, (ev) => {
-        if (ev.type === 'error') console.log('[cc2desk] idle-error', ev.message)
+        if (ev.type === 'error') appLog('session-start', 'idle error event', { host: opts.host, cwd: opts.cwd, wslUser: opts.wslUser, sessionId: ev.sessionId }, ev.message)
         sendToWin('session:event', ev)
       })
-    )
+    ).catch((e: any) => {
+      appLog('session-start', 'startIdle REJECT', { host: opts.host, cwd: opts.cwd, wslUser: opts.wslUser }, e)
+      throw e
+    })
   )
 
   // 发送消息
@@ -447,7 +474,11 @@ function registerIpc(): void {
       // 否则会落到 Windows 的 ~/.claude/projects —— 改了个不存在的文件，UI 上名字却"改了"。
       if (host === 'ssh') return remoteRenameSession(sshHost, workspaceDir, sessionId, title)
       const dir = await sessionDir(workspaceDir, host, wslUser)
-      await renameSession(dir, sessionId, title)
+      await ensureSessionDir(dir, host, wslUser)
+      await renameSession(dir, sessionId, title).catch((e: any) => {
+        appLog('session-meta', 'rename failed', { workspaceDir, sessionId, host, wslUser }, e)
+        throw e
+      })
     }
   )
 
@@ -465,7 +496,11 @@ function registerIpc(): void {
     ) => {
       if (host === 'ssh') return remoteSaveMeta(sshHost, workspaceDir, sessionId, meta)
       const dir = await sessionDir(workspaceDir, host, wslUser)
-      await saveMeta(dir, sessionId, meta)
+      await ensureSessionDir(dir, host, wslUser)
+      await saveMeta(dir, sessionId, meta).catch((e: any) => {
+        appLog('session-meta', 'saveMeta failed', { workspaceDir, sessionId, host, wslUser }, e)
+        throw e
+      })
     }
   )
 
@@ -492,6 +527,33 @@ function registerIpc(): void {
 
   // 用户主目录（新建会话弹窗的默认 cwd）
   ipcMain.handle('app:home', () => app.getPath('home'))
+
+  // 新建会话前的环境预检（只探测不修改）。结果进日志，方便事后对得上"当时为什么起不来"。
+  ipcMain.handle('session:preflight', async (_e, input: PreflightInput) => {
+    try {
+      const r = await checkSessionEnv(input)
+      if (r.issues.length)
+        appLog('preflight', r.ok ? 'warnings' : 'blocked', {
+          host: input.host,
+          cwd: input.cwd,
+          wslUser: input.wslUser,
+          mode: input.mode,
+          issues: r.issues.map((i) => `${i.fatal ? 'FATAL ' : 'warn  '}${i.code}: ${i.message}`)
+        })
+      return r
+    } catch (e: any) {
+      // 预检自己出错不能挡住新建会话：当作"没查"
+      appLog('preflight', 'check failed', e)
+      return { ok: true, issues: [], checked: false }
+    }
+  })
+
+  // 打开日志目录（启动失败横幅上的链接）
+  ipcMain.handle('app:openLogs', async () => {
+    const dir = logsDir()
+    fs.mkdirSync(dir, { recursive: true })
+    return shell.openPath(dir)
+  })
 
   // 用系统默认程序打开 http(s) 链接（手动更新时下载 zip）。其它协议一律拒绝。
   ipcMain.handle('shell:openExternal', (_e, url: string) => {
@@ -710,7 +772,10 @@ function registerIpc(): void {
     ) => {
       await startPty(ptyId, cwd, resumeId, host as HostKind, (ev) => {
         sendToWin('pty:event', ev)
-      }, extraArgs, settingsPath, wslUser, fullPermissions)
+      }, extraArgs, settingsPath, wslUser, fullPermissions).catch((e: any) => {
+        appLog('pty', 'start failed', { ptyId, host, cwd, wslUser, resumeId }, e)
+        throw e
+      })
     }
   )
 

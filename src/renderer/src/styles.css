@@ -750,9 +750,64 @@ body {
   background: rgba(248, 81, 73, 0.12);
   border-bottom: 1px solid rgba(248, 81, 73, 0.3);
   font-family: var(--c2d-font-mono);
-  white-space: nowrap;
-  overflow: hidden;
-  text-overflow: ellipsis;
+  display: flex;
+  align-items: flex-start;
+  gap: 12px;
+  /* 启动失败的文案是"原因 + 办法"，要能换行读完（以前单行省略，办法看不全） */
+  white-space: normal;
+  line-height: 1.5;
+  user-select: text;
+}
+.chat .error-banner-text {
+  flex: 1;
+  min-width: 0;
+}
+.chat .error-banner-log {
+  flex-shrink: 0;
+  background: transparent;
+  border: 1px solid rgba(248, 81, 73, 0.5);
+  color: #ffb3b3;
+  border-radius: var(--c2d-radius-xs);
+  padding: 1px 8px;
+  font-size: 11px;
+  cursor: pointer;
+}
+.chat .error-banner-log:hover {
+  background: rgba(248, 81, 73, 0.18);
+}
+/* 新建会话弹窗：环境预检结果（致命 = 红字并禁用「启动」；提醒 = 黄字，不拦） */
+.pf-list {
+  margin-top: 6px;
+}
+.pf-item {
+  font-size: 12px;
+  line-height: 1.5;
+  padding: 6px 10px;
+  border-radius: var(--c2d-radius-xs);
+  border: 1px solid transparent;
+  user-select: text;
+}
+.pf-item + .pf-item {
+  margin-top: 6px;
+}
+.pf-fatal {
+  color: var(--c2d-err);
+  background: rgba(248, 81, 73, 0.08);
+  border-color: rgba(248, 81, 73, 0.3);
+}
+.pf-warn {
+  color: var(--c2d-warn);
+  background: rgba(210, 153, 34, 0.08);
+  border-color: rgba(210, 153, 34, 0.3);
+}
+.pf-hint {
+  display: block;
+  margin-top: 2px;
+  color: var(--c2d-text-dim);
+  font-size: 11px;
+}
+.pf-checking {
+  margin-top: 8px;
 }
 /* 远端（WSL/SSH）会话连接准备横幅：composer 上方，阶段 + 已用秒数 + 下载进度条 */
 .chat .preparing-banner {
