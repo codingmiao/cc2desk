@@ -43,6 +43,7 @@ import {
   type PeerEngineDeps
 } from '../main/pure/peers'
 import { peerBubble, type PeerInbound, type PeerSession, type PeerToolContext, type RelayPayload } from '../shared/peers'
+import { autoAnswerDecision } from '../shared/auto-answer'
 import { InputPump, StreamAssembler, holdIfQueued as holdIfQueuedPure, isToolResultOnly, noteQueued, onPromptStarted, releaseQueuedHold } from '../main/pure/stream'
 import { TaskStateTracker } from '../main/pure/task-state'
 import { extractSettingsArg } from '../main/pure/settings-args'
@@ -145,6 +146,8 @@ interface RemoteSess {
   peerName: string
   peerPollAt?: number
   lastResultAt?: number
+  // 状态栏“自动回答”：开 → AskUserQuestion 在 canUseTool 里直接答掉，不进 waiting-permission
+  autoAnswer: boolean
 }
 
 const sessions = new Map<string, RemoteSess>()
@@ -671,6 +674,11 @@ async function runMessageLoop(
 function makeCanUseTool(s: RemoteSess): CanUseTool {
   return async (toolName, input, o) => {
     if (toolName.startsWith('mcp__cc2desk__')) return { behavior: 'allow', updatedInput: input }
+    // 自动回答开着：提问不等用户，直接答固定话术（赶在置 waiting-permission 之前）
+    if (s.autoAnswer && toolName === 'AskUserQuestion') {
+      const auto = autoAnswerDecision(input)
+      if (auto) return auto
+    }
     s.status = 'waiting-permission'
     applyStreamEvent(s.id, 'Notification', 'permission_prompt')
     push({ type: 'status', sessionId: s.id, status: 'waiting-permission' })
@@ -740,7 +748,8 @@ function startSession(opts: StartSessionOpts, firstMessage: string, relayEnv?: R
       cwd: opts.cwd,
       seenPeers: new Set(),
       bypass: !!opts.fullPermissions,
-      peerName: ''
+      peerName: '',
+      autoAnswer: false
     }
     const canUseTool = makeCanUseTool(s)
     const options = buildSdkOptions(opts, canUseTool, relayEnv, sdkMod, s)
@@ -785,7 +794,8 @@ function startSessionIdle(opts: StartSessionOpts, relayEnv?: Record<string, stri
         cwd: opts.cwd,
         seenPeers: new Set(),
         bypass: !!opts.fullPermissions,
-        peerName: ''
+        peerName: '',
+        autoAnswer: false
       }
       s.primingTimer = setTimeout(() => {
         s.priming = false
@@ -993,6 +1003,13 @@ async function handleRequest(req: RemoteRequest): Promise<void> {
     case 'setEffort': {
       const v = args['value']
       await setSessionEffort(String(args['sessionId'] ?? ''), v === null || v === undefined ? null : String(v))
+      respond(id, null)
+      return
+    }
+    case 'setAutoAnswer': {
+      const sess = sessions.get(String(args['sessionId'] ?? ''))
+      if (!sess) throw new Error('会话不在线')
+      sess.autoAnswer = args['value'] === true
       respond(id, null)
       return
     }

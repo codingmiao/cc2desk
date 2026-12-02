@@ -19,6 +19,7 @@ import type {
   TurnMetrics
 } from '../../shared/types'
 import { peerHostDisplay, peerHostLabel, type PeerSession } from '../../shared/peers'
+import { AUTO_ANSWER } from '../../shared/auto-answer'
 import { collabHostDisplay, memberHostLabel, type CollabGroup, type CollabMember } from '../../shared/collab'
 import { Markdown } from './Markdown'
 import { ToolCard } from './ToolCard'
@@ -33,7 +34,7 @@ import { copyText, pasteText } from './clipboard'
 import { Icon } from './icons'
 
 // AskUserQuestion 工具入参里的单个问题（渲染层投影，只取用到的字段）。
-interface AskQuestion {
+export interface AskQuestion {
   question: string
   header?: string
   multiSelect?: boolean
@@ -134,6 +135,9 @@ interface Props {
   onSetModel?: (model: string) => void
   onSetPermissionMode?: (mode: string) => void
   onSetEffort?: (effort: string | null) => void
+  // 自动回答（状态栏开关）：开了之后该会话的 AskUserQuestion 不弹卡，直接以固定话术回答
+  autoAnswer?: boolean
+  onSetAutoAnswer?: (on: boolean) => void
   // P2 Side Chat 入口：仅 Windows 内置 live 会话可用（WSL/TUI/历史 → enabled=false 不渲染按钮）
   sideChatEnabled?: boolean
   onOpenSideChat?: (mode: 'clean' | 'fork') => void
@@ -989,7 +993,9 @@ export function PermCard({
       if (other) parts.push(other)
       return parts.join(', ')
     }
+    // 单选题：选项和"其它"互斥（点了选项就清掉自己写的，写了字就取消选项），始终只有一个有效答案。
     const toggle = (q: string, label: string, multi: boolean) => {
+      if (!multi) setAskOther((prev) => (prev[q] ? { ...prev, [q]: '' } : prev))
       setAskSel((prev) => {
         const cur = prev[q] ?? []
         if (multi) {
@@ -997,6 +1003,10 @@ export function PermCard({
         }
         return { ...prev, [q]: [label] }
       })
+    }
+    const typeOther = (q: string, multi: boolean, text: string) => {
+      if (!multi && text.trim()) setAskSel((prev) => (prev[q]?.length ? { ...prev, [q]: [] } : prev))
+      setAskOther((prev) => ({ ...prev, [q]: text }))
     }
     const submit = () => {
       if (questions.some((q) => !answerOf(q))) return
@@ -1056,13 +1066,15 @@ export function PermCard({
                   )
                 })}
               </div>
-              <div className="ask-other">
+              {/* "其它"和上面的选项同一个样子（带标记的可点行），点行内任意位置就能开始写 */}
+              <label className={`ask-other ${other.trim() ? 'on' : ''}`}>
+                <span className={`ask-opt-mark ${multi ? 'multi' : ''}`} aria-hidden />
                 <span className="ask-other-tag">其它</span>
                 <input
                   className="ask-other-input"
-                  placeholder="以上都不合适？自己写一个…"
+                  placeholder="自己写一个答案…"
                   value={other}
-                  onChange={(e) => setAskOther((prev) => ({ ...prev, [q.question]: e.target.value }))}
+                  onChange={(e) => typeOther(q.question, multi, e.target.value)}
                   onKeyDown={(e) => {
                     // "其它"框里按 Enter = 提交（还有题没答时不提交，提示会说明）
                     if (e.key === 'Enter' && !e.nativeEvent.isComposing) {
@@ -1546,13 +1558,17 @@ function StatusBar({
   ctxUsage,
   onSetModel,
   onSetPermissionMode,
-  onSetEffort
+  onSetEffort,
+  autoAnswer = false,
+  onSetAutoAnswer
 }: {
   settings: SessionSettings
   ctxUsage: ContextUsage | null
   onSetModel?: (model: string) => void
   onSetPermissionMode?: (mode: string) => void
   onSetEffort?: (effort: string | null) => void
+  autoAnswer?: boolean
+  onSetAutoAnswer?: (on: boolean) => void
 }): JSX.Element {
   const [popup, setPopup] = useState(false)
   // 模型列表没拉到 / 当前模型不在列表 → 用 init 的 model 字符串兜底显示
@@ -1609,6 +1625,17 @@ function StatusBar({
           </option>
         ))}
       </select>
+      <label
+        className={`sb-check ${autoAnswer ? 'on' : ''}`}
+        title={
+          autoAnswer
+            ? `自动回答：开。Claude 提问时不弹问题卡，一律回答“${AUTO_ANSWER}”（只对本会话有效，重启后恢复为关）`
+            : `自动回答：关。打开后 Claude 提问不再弹问题卡等人，一律回答“${AUTO_ANSWER}”`
+        }
+      >
+        <input type="checkbox" checked={autoAnswer} onChange={(e) => onSetAutoAnswer?.(e.target.checked)} />
+        <span>自动回答</span>
+      </label>
       <div className="sb-right">
         <ContextRingMini usage={ctxUsage} onClick={() => setPopup((v) => !v)} />
         {popup && <ContextUsagePopup usage={ctxUsage} onClose={() => setPopup(false)} />}
@@ -1853,6 +1880,8 @@ export function ChatView({
   onSetModel,
   onSetPermissionMode,
   onSetEffort,
+  autoAnswer = false,
+  onSetAutoAnswer,
   sideChatEnabled,
   onOpenSideChat,
   onOpenCollab,
@@ -2744,6 +2773,8 @@ export function ChatView({
           onSetModel={onSetModel}
           onSetPermissionMode={onSetPermissionMode}
           onSetEffort={onSetEffort}
+          autoAnswer={autoAnswer}
+          onSetAutoAnswer={onSetAutoAnswer}
         />
       )}
       {menu && (

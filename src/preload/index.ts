@@ -36,6 +36,8 @@ contextBridge.exposeInMainWorld('cc2desk', {
     ipcRenderer.invoke('session:setPermissionMode', sessionId, mode),
   setSessionEffort: (sessionId: string, effort: string | null) =>
     ipcRenderer.invoke('session:setEffort', sessionId, effort),
+  setSessionAutoAnswer: (sessionId: string, on: boolean) =>
+    ipcRenderer.invoke('session:setAutoAnswer', sessionId, on),
   // P3 后台任务面板：停掉某个后台任务（进程内控制，不杀会话）。
   stopBackgroundTask: (sessionId: string, taskId: string) =>
     ipcRenderer.invoke('session:stopBackgroundTask', sessionId, taskId),

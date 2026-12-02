@@ -17,6 +17,8 @@ import { HISTORY_RENDER_CAP } from '../../shared/types'
 import { mochiEventOf, MOCHI_DONE_LINGER_MS, type MochiCfg } from '../../shared/mochi'
 import { Sidebar, type SessionAction, type SessionSel } from './Sidebar'
 import { ChatView, type Preparing } from './ChatView'
+import { AUTO_ANSWER } from '../../shared/auto-answer'
+import type { AskQuestion } from './ChatView'
 import { SideChat, type SideChatMode } from './SideChat'
 import { NewSessionModal } from './NewSessionModal'
 import { Terminal } from './Terminal'
@@ -109,6 +111,27 @@ export default function App(): JSX.Element {
     delete n[sessionId]
     pendingPermsRef.current = n
     setPendingPerms(n)
+    return true
+  }
+  // 自动回答（状态栏开关）：sessionId → 开，只在内存里，默认关。真正答掉提问的是主进程 / daemon
+  // （canUseTool 里直接放行，提问根本不会发到这里）。这里再兜一层：万一提问事件还是到了
+  // （比如远端 daemon 刚重连、开关还没重新下发），开着的会话照样当场答掉，不让人卡在提问上。
+  const autoAnswerRef = useRef<Record<string, boolean>>({})
+  const [autoAnswer, setAutoAnswer] = useState<Record<string, boolean>>({})
+  // 以固定话术答掉一条提问。返回 false = 入参里没有问题，答不了（调用方照常弹卡）。
+  const autoAnswerAsk = (sessionId: string, request: PermissionRequest): boolean => {
+    const questions = (request.input as { questions?: AskQuestion[] } | undefined)?.questions
+    if (!questions || questions.length === 0) return false
+    const answers: Record<string, string> = {}
+    for (const q of questions) answers[q.question] = AUTO_ANSWER
+    void api
+      .permRespond({
+        sessionId,
+        toolUseID: request.toolUseID,
+        behavior: 'allow',
+        updatedInput: { ...(request.input as Record<string, unknown>), answers }
+      })
+      .catch(() => {})
     return true
   }
   // 卡片失效的统一说辞（掉线 / 进程没了 / resolver 已不在）
@@ -1020,6 +1043,7 @@ export default function App(): JSX.Element {
       // 权限卡片（内置模式）：按会话分桶，后台会话也存（切过去卡片还在，E4）。
       // 在"是否选中"守卫之前处理，跟 state 一样无条件应用。
       if (ev.type === 'permission') {
+        if (ev.request.toolName === 'AskUserQuestion' && autoAnswerRef.current[ev.sessionId] && autoAnswerAsk(ev.sessionId, ev.request)) return
         putPendingPerm(ev.sessionId, ev.request)
         return
       }
@@ -1966,6 +1990,17 @@ export default function App(): JSX.Element {
     if (!sel?.sessionId) return
     void api.setSessionEffort(sel.sessionId, effort)
   }, [])
+  // 自动回答开关（按会话）：记界面状态 + 交给主进程（远端会话由它转给 daemon）。
+  // 打开时已经挂着一张问题卡（主进程答不到已经发出来的）→ 立刻替用户答掉。
+  const onSetAutoAnswer = useCallback((on: boolean) => {
+    const sid = selectionRef.current?.sessionId
+    if (!sid) return
+    autoAnswerRef.current = { ...autoAnswerRef.current, [sid]: on }
+    setAutoAnswer(autoAnswerRef.current)
+    void api.setSessionAutoAnswer(sid, on)
+    const pend = pendingPermsRef.current[sid]
+    if (on && pend?.toolName === 'AskUserQuestion' && autoAnswerAsk(sid, pend)) dropPendingPerm(sid)
+  }, [])
   // P3 后台任务面板：停掉某个后台任务。任务被停后 SDK 发 background_tasks_changed
   // （REPLACE）把它从列表移除 → 面板自动收敛，这里不本地改 bgTasksMap。
   const onStopBackgroundTask = useCallback((taskId: string) => {
@@ -2185,6 +2220,8 @@ export default function App(): JSX.Element {
               onSetModel={onSetModel}
               onSetPermissionMode={onSetPermissionMode}
               onSetEffort={onSetEffort}
+              autoAnswer={!!selection?.sessionId && !!autoAnswer[selection.sessionId]}
+              onSetAutoAnswer={onSetAutoAnswer}
               bgTasks={selection?.sessionId ? bgTasksMap[selection.sessionId] ?? [] : []}
               onStopBackgroundTask={onStopBackgroundTask}
               stream={stream}

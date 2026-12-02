@@ -43,6 +43,7 @@ import {
   setSessionModel,
   setSessionPermissionMode,
   setSessionEffort,
+  setSessionAutoAnswer,
   stopBackgroundTask,
   getContextUsage
 } from './claude'
@@ -393,7 +394,9 @@ function registerIpc(): void {
   const settingSetters: Record<string, (id: string, v: any) => Promise<void>> = {
     'session:setModel': setSessionModel,
     'session:setPermissionMode': setSessionPermissionMode,
-    'session:setEffort': setSessionEffort
+    'session:setEffort': setSessionEffort,
+    // 自动回答：value 是 boolean，这里只是类型标成 string，原样透传
+    'session:setAutoAnswer': setSessionAutoAnswer
   }
   for (const [channel, fn] of Object.entries(settingSetters)) {
     ipcMain.handle(channel, async (_e, sessionId: string, value: string | null) => {

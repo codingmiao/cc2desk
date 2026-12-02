@@ -1115,35 +1115,92 @@ body {
   line-height: 1.5;
   white-space: pre;
 }
+/* "其它"行：和选项同款（同边框 + 同标记），单选题里有字 = 选中态 */
 .chat .perm-card .ask-other,
 .side-drawer .perm-card .ask-other {
   display: flex;
   align-items: center;
-  gap: 8px;
-  margin-top: 2px;
+  gap: 10px;
+  padding: 8px 12px;
+  border-radius: 8px;
+  border: 1px solid rgba(188, 140, 255, 0.22);
+  background: rgba(255, 255, 255, 0.02);
+  cursor: text;
+  transition: border-color 0.12s, background 0.12s;
+}
+.chat .perm-card .ask-other:hover,
+.side-drawer .perm-card .ask-other:hover {
+  border-color: rgba(188, 140, 255, 0.55);
+  background: rgba(188, 140, 255, 0.08);
+}
+.chat .perm-card .ask-other.on,
+.side-drawer .perm-card .ask-other.on {
+  border-color: rgba(188, 140, 255, 0.8);
+  background: rgba(188, 140, 255, 0.14);
+}
+.chat .perm-card .ask-other:focus-within,
+.side-drawer .perm-card .ask-other:focus-within {
+  border-color: #c2a0ff;
+}
+.chat .perm-card .ask-other .ask-opt-mark,
+.side-drawer .perm-card .ask-other .ask-opt-mark {
+  flex: none;
+  box-sizing: border-box;
+  width: 14px;
+  height: 14px;
+  border-radius: 50%;
+  border: 1.5px solid rgba(188, 140, 255, 0.5);
+  position: relative;
+}
+.chat .perm-card .ask-other .ask-opt-mark.multi,
+.side-drawer .perm-card .ask-other .ask-opt-mark.multi {
+  border-radius: 3px;
+}
+.chat .perm-card .ask-other.on .ask-opt-mark,
+.side-drawer .perm-card .ask-other.on .ask-opt-mark {
+  border-color: #c2a0ff;
+  background: #c2a0ff;
+}
+.chat .perm-card .ask-other.on .ask-opt-mark:not(.multi)::after,
+.side-drawer .perm-card .ask-other.on .ask-opt-mark:not(.multi)::after {
+  content: '';
+  position: absolute;
+  left: 4px;
+  top: 4px;
+  width: 3px;
+  height: 3px;
+  border-radius: 50%;
+  background: var(--c2d-bg);
+}
+.chat .perm-card .ask-other.on .ask-opt-mark.multi::after,
+.side-drawer .perm-card .ask-other.on .ask-opt-mark.multi::after {
+  content: '✓';
+  position: absolute;
+  left: 1px;
+  top: -2px;
+  font-size: 11px;
+  font-weight: 700;
+  color: var(--c2d-bg);
 }
 .chat .perm-card .ask-other-tag,
 .side-drawer .perm-card .ask-other-tag {
   flex: none;
-  font-size: 11px;
-  color: var(--c2d-text-dim);
+  font-size: 13px;
+  font-weight: 600;
+  color: var(--c2d-text);
 }
 .chat .perm-card .ask-other-input,
 .side-drawer .perm-card .ask-other-input {
   flex: 1;
   min-width: 0;
-  background: var(--c2d-bg);
-  border: 1px solid var(--c2d-border);
-  border-radius: 6px;
+  background: transparent;
+  border: none;
+  border-radius: 0;
   color: var(--c2d-text);
-  font-size: 12px;
-  padding: 5px 10px;
+  font-size: 13px;
+  padding: 0;
   font-family: inherit;
-}
-.chat .perm-card .ask-other-input:focus,
-.side-drawer .perm-card .ask-other-input:focus {
   outline: none;
-  border-color: #c2a0ff;
 }
 .chat .perm-card .ask-actions,
 .side-drawer .perm-card .ask-actions {
@@ -4611,6 +4668,35 @@ body {
   opacity: 0.5;
   cursor: not-allowed;
 }
+/* 状态栏“自动回答”开关：和下拉同高同边框的勾选项 */
+.sb-check {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  padding: 3px 8px;
+  border: 1px solid var(--c2d-border);
+  border-radius: var(--c2d-radius-xs);
+  background: var(--c2d-bg-elev);
+  color: var(--c2d-text-dim);
+  font-size: 12px;
+  white-space: nowrap;
+  cursor: pointer;
+  user-select: none;
+  transition: border-color var(--c2d-dur-fast) var(--c2d-ease), color var(--c2d-dur-fast) var(--c2d-ease);
+}
+.sb-check:hover {
+  border-color: var(--c2d-border-strong);
+  color: var(--c2d-text);
+}
+.sb-check input {
+  margin: 0;
+  accent-color: var(--c2d-accent);
+  cursor: pointer;
+}
+.sb-check.on {
+  color: var(--c2d-accent);
+  border-color: var(--c2d-accent);
+}
 .sb-right {
   margin-left: auto;
   position: relative;
@@ -5206,35 +5292,92 @@ body {
   line-height: 1.5;
   white-space: pre;
 }
+/* "其它"行：和选项同款（同边框 + 同标记），单选题里有字 = 选中态 */
 .chat .perm-card .ask-other,
 .side-drawer .perm-card .ask-other {
   display: flex;
   align-items: center;
-  gap: 8px;
-  margin-top: 2px;
+  gap: 10px;
+  padding: 8px 12px;
+  border-radius: 8px;
+  border: 1px solid rgba(188, 140, 255, 0.22);
+  background: rgba(255, 255, 255, 0.02);
+  cursor: text;
+  transition: border-color 0.12s, background 0.12s;
+}
+.chat .perm-card .ask-other:hover,
+.side-drawer .perm-card .ask-other:hover {
+  border-color: rgba(188, 140, 255, 0.55);
+  background: rgba(188, 140, 255, 0.08);
+}
+.chat .perm-card .ask-other.on,
+.side-drawer .perm-card .ask-other.on {
+  border-color: rgba(188, 140, 255, 0.8);
+  background: rgba(188, 140, 255, 0.14);
+}
+.chat .perm-card .ask-other:focus-within,
+.side-drawer .perm-card .ask-other:focus-within {
+  border-color: #c2a0ff;
+}
+.chat .perm-card .ask-other .ask-opt-mark,
+.side-drawer .perm-card .ask-other .ask-opt-mark {
+  flex: none;
+  box-sizing: border-box;
+  width: 14px;
+  height: 14px;
+  border-radius: 50%;
+  border: 1.5px solid rgba(188, 140, 255, 0.5);
+  position: relative;
+}
+.chat .perm-card .ask-other .ask-opt-mark.multi,
+.side-drawer .perm-card .ask-other .ask-opt-mark.multi {
+  border-radius: 3px;
+}
+.chat .perm-card .ask-other.on .ask-opt-mark,
+.side-drawer .perm-card .ask-other.on .ask-opt-mark {
+  border-color: #c2a0ff;
+  background: #c2a0ff;
+}
+.chat .perm-card .ask-other.on .ask-opt-mark:not(.multi)::after,
+.side-drawer .perm-card .ask-other.on .ask-opt-mark:not(.multi)::after {
+  content: '';
+  position: absolute;
+  left: 4px;
+  top: 4px;
+  width: 3px;
+  height: 3px;
+  border-radius: 50%;
+  background: var(--c2d-bg);
+}
+.chat .perm-card .ask-other.on .ask-opt-mark.multi::after,
+.side-drawer .perm-card .ask-other.on .ask-opt-mark.multi::after {
+  content: '✓';
+  position: absolute;
+  left: 1px;
+  top: -2px;
+  font-size: 11px;
+  font-weight: 700;
+  color: var(--c2d-bg);
 }
 .chat .perm-card .ask-other-tag,
 .side-drawer .perm-card .ask-other-tag {
   flex: none;
-  font-size: 11px;
-  color: var(--c2d-text-dim);
+  font-size: 13px;
+  font-weight: 600;
+  color: var(--c2d-text);
 }
 .chat .perm-card .ask-other-input,
 .side-drawer .perm-card .ask-other-input {
   flex: 1;
   min-width: 0;
-  background: var(--c2d-bg);
-  border: 1px solid var(--c2d-border);
-  border-radius: 6px;
+  background: transparent;
+  border: none;
+  border-radius: 0;
   color: var(--c2d-text);
-  font-size: 12px;
-  padding: 5px 10px;
+  font-size: 13px;
+  padding: 0;
   font-family: inherit;
-}
-.chat .perm-card .ask-other-input:focus,
-.side-drawer .perm-card .ask-other-input:focus {
   outline: none;
-  border-color: #c2a0ff;
 }
 .chat .perm-card .ask-actions,
 .side-drawer .perm-card .ask-actions {

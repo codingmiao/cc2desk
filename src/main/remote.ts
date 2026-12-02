@@ -181,6 +181,8 @@ class RemoteConn {
   private reexit = false
   // 重连后要在远端重新拉起的会话：sessionId → 首次 start/startIdle 的参数（resume 用）
   private sessionOpts = new Map<string, StartSessionOpts>()
+  // 自动回答开着的会话（daemon 重启后会丢，重连 resumeAll 时按它重新下发；remoteSetAutoAnswer 读写）
+  readonly autoAnswerIds = new Set<string>()
 
   constructor(
     readonly kind: 'wsl' | 'ssh',
@@ -485,6 +487,8 @@ class RemoteConn {
       try {
         const env = await relayEnv(o, this)
         await this.rpc<string>('startIdle', { opts: { ...o, resumeId: sid }, env })
+        // 重新下发失败不算恢复失败（只是提问会退回弹卡），别把会话 drop 掉
+        if (this.autoAnswerIds.has(sid)) await this.rpc('setAutoAnswer', { sessionId: sid, value: true }).catch(() => {})
       } catch (e) {
         // 恢复途中连接又断了：不是这条会话的问题，停在这里，剩下的由下一轮重连接着恢复
         if (!this.alive) return
@@ -825,6 +829,14 @@ export async function remoteSetEffort(sessionId: string, effort: string | null):
   const conn = connOf(sessionId)
   if (!conn) throw new Error('会话不在线')
   await conn.rpc('setEffort', { sessionId, value: effort })
+}
+
+export async function remoteSetAutoAnswer(sessionId: string, on: boolean): Promise<void> {
+  const conn = connOf(sessionId)
+  if (!conn) throw new Error('会话不在线')
+  if (on) conn.autoAnswerIds.add(sessionId)
+  else conn.autoAnswerIds.delete(sessionId)
+  await conn.rpc('setAutoAnswer', { sessionId, value: on })
 }
 
 export async function remoteStopBackgroundTask(sessionId: string, taskId: string): Promise<void> {

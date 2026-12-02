@@ -15,6 +15,7 @@ import { InputPump, StreamAssembler, holdIfQueued as holdIfQueuedPure, isToolRes
 import { extractSettingsArg, applyStreamEvent, runningSessionIds } from './hooks'
 import { peerNameFor, surfaceNativeInbound, injectRelay, buildPeerMcp, peerJsonl, type PeerEngineDeps } from './pure/peers'
 import { peerBubble, type PeerInbound } from '../shared/peers'
+import { autoAnswerDecision } from '../shared/auto-answer'
 import { peerSend as hubPeerSend, peerContext, collabAppendForOpts, registerPeerSink } from './peers'
 import {
   remoteStartSession,
@@ -29,6 +30,7 @@ import {
   remoteSetModel,
   remoteSetPermissionMode,
   remoteSetEffort,
+  remoteSetAutoAnswer,
   remoteStopBackgroundTask,
   remoteGetContextUsage
 } from './remote'
@@ -105,6 +107,9 @@ const peerDeps: PeerEngineDeps<LiveSession> = {
 }
 
 const sessions = new Map<string, LiveSession>()
+// 状态栏“自动回答”开着的会话（sessionId）。按 sessionId 记而不是挂在 LiveSession 上：
+// 会话进程重启 / 远端重连后同一 sessionId 恢复时开关仍然有效（界面那边也是按 sessionId 记的）。
+const autoAnswerSessions = new Set<string>()
 // init 还没回填 id、尚未注册进 sessions 的会话（新会话 priming 中）——退出时兜底杀
 const pendingSessions = new Set<LiveSession>()
 
@@ -275,6 +280,15 @@ export async function setSessionEffort(sessionId: string, effort: string | null)
   await s.q.applyFlagSettings({ effortLevel: effort as (typeof EFFORT_LEVELS)[number] | null })
   s.settings.effort = effort
   emitSettings(s)
+}
+
+// 状态栏“自动回答”开关：只改主进程内存里的标志位，不进 SDK、不发消息。
+// 远端会话 → 转给 daemon（同一份逻辑在那边的 canUseTool 里）；重连恢复会话后由 RemoteConn 重新下发。
+export async function setSessionAutoAnswer(sessionId: string, on: boolean): Promise<void> {
+  const s = sessions.get(sessionId)
+  if (on) autoAnswerSessions.add(sessionId)
+  else autoAnswerSessions.delete(sessionId)
+  if (!s) return remoteSetAutoAnswer(sessionId, on)
 }
 
 // P3 后台任务面板：停掉某个后台任务。SDK 的 stopTask(taskId) 是进程内控制，
@@ -656,6 +670,12 @@ function makeCanUseTool(s: LiveSession): CanUseTool {
   return async (toolName, input, o) => {
     // cc2desk 自己的协作工具（peers_list / peer_send）：只读花名册 / 投递消息，不弹权限卡
     if (toolName.startsWith('mcp__cc2desk__')) return { behavior: 'allow', updatedInput: input }
+    // 自动回答开着：提问不等用户，直接答固定话术。赶在置 waiting-permission 之前，
+    // 所以不闪“需要确认”、不弹系统通知、不弹卡。
+    if (toolName === 'AskUserQuestion' && autoAnswerSessions.has(s.id)) {
+      const auto = autoAnswerDecision(input)
+      if (auto) return auto
+    }
     s.status = 'waiting-permission'
     applyStreamEvent(s.id, 'Notification', 'permission_prompt')
     s.emit({ type: 'status', sessionId: s.id, status: 'waiting-permission' })
