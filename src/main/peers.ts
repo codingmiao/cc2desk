@@ -196,11 +196,15 @@ export async function peerSend(from: PeerSender, to: string, message: string, su
 
 // 往成员会话投一条（同侧 Windows → 本地注入；远端 → 经连接 relaySend）。抛 = 连接异常。
 function deliver(m: CollabMember, payload: RelayPayload): Promise<string | null> {
-  const label = memberHostLabel(m)
-  if (label === 'windows') {
-    return Promise.resolve(sink ? sink.injectLocal(m.sessionId, payload) : '本进程没有内置会话')
+  return deliverTo(memberHostLabel(m), m.sessionId, payload)
+}
+
+// 按会话 id + 所在侧投一条中继载荷。外部接口（extapi.ts）也走这里：目标不必在协作组里。
+export function deliverTo(hostLabel: string, sessionId: string, payload: RelayPayload): Promise<string | null> {
+  if (hostLabel === 'windows') {
+    return Promise.resolve(sink ? sink.injectLocal(sessionId, payload) : '本进程没有内置会话')
   }
-  return remotePeerCall<string | null>(label, 'relaySend', { payload })
+  return remotePeerCall<string | null>(hostLabel, 'relaySend', { payload })
 }
 
 // ---- 配置变更通知 ----

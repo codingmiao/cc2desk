@@ -9,6 +9,7 @@ import path from 'path'
 import {
   parsePeerInbound,
   buildPeerText,
+  buildExternalText,
   peerHostDisplay,
   type PeerInbound,
   type PeerSession,
@@ -246,7 +247,12 @@ export function injectRelay<S extends PeerCapable>(s: S, payload: RelayPayload, 
   }
   // notice = cc2desk 自己发的协作组配置通知（不是别的会话发来的消息）：正文原样进流，气泡显示"来自 cc2desk"
   const notice = payload.kind === 'notice'
-  const text = notice ? truncatePeerBody(payload.body) : relayText(payload)
+  const external = payload.kind === 'external'
+  const text = notice
+    ? truncatePeerBody(payload.body)
+    : external
+      ? buildExternalText({ name: payload.fromName, body: truncatePeerBody(payload.body) })
+      : relayText(payload)
   const p: PeerInbound = notice
     ? { from: 'cc2desk', fromName: 'cc2desk', body: payload.body }
     : { from: payload.fromSessionId, fromName: payload.fromName, fromHost: payload.fromHost, relayedBy: 'cc2desk', body: payload.body }

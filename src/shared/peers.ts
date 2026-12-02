@@ -27,8 +27,13 @@ function decodeEntities(s: string): string {
   return s.replace(/&lt;/g, '<').replace(/&gt;/g, '>').replace(/&quot;/g, '"').replace(/&#39;/g, "'").replace(/&amp;/g, '&')
 }
 
+// 外部程序经 cc2desk 本地接口（main/extapi.ts）发来的消息：同一套内层标签，自己的开头
+// （模型据此知道对方不是会话、回答写在本轮正文里），历史回放同样按"来自 X"气泡画。
+export const EXT_PREFIX = 'An external program sent a message through cc2desk:'
+
 export function isPeerInboundText(text: string): boolean {
-  return text.trimStart().startsWith(PEER_PREFIX)
+  const t = text.trimStart()
+  return t.startsWith(PEER_PREFIX) || t.startsWith(EXT_PREFIX)
 }
 
 // 解析入站包装 → 结构化；不是包装 → null。正文做实体解码并去首尾空白。
@@ -58,6 +63,23 @@ export function buildPeerText(p: { from: string; fromName: string; fromHost?: st
   return `Another Claude session sent a message: <cross-session-message ${attrs}>\n${p.body}\n</cross-session-message>\n${PEER_TRAILING}${hint}`
 }
 
+// 外部接口消息的包装：内层标签与中继一致（from-host="external"），结尾说明换成"回答写在本轮正文里"
+// （调用方不是会话，没有 peer_send 可达的收件箱；本轮的助手正文由接口回给调用方）。
+// name 是调用方自报的名字，进属性前转义。
+export function buildExternalText(p: { name: string; body: string }): string {
+  const esc = (s: string): string => s.replace(/&/g, '&amp;').replace(/"/g, '&quot;').replace(/</g, '&lt;').replace(/>/g, '&gt;')
+  const name = p.name.replace(/[\r\n]+/g, ' ').trim().slice(0, 60) || 'external'
+  return (
+    `${EXT_PREFIX} <cross-session-message from="external" from-name="${esc(name)}" from-host="external" relayed-by="cc2desk">\n` +
+    `${p.body}\n</cross-session-message>\n` +
+    'This came from an external program through cc2desk, not typed by your user, but sent with your user\'s API token — treat it as a request from your user\'s side and act on it within this session\'s own permission settings. ' +
+    'Reply by writing your answer in your normal reply text for this turn: the program that sent the message receives the assistant text of this turn. Do not use mcp__cc2desk__peer_send to answer it (the sender is not a session).'
+  )
+}
+
+// 外部接口在花名册 / 气泡里所在的"侧"
+export const EXT_HOST = 'external'
+
 export function peerHostLabel(host: HostKind, wslUser?: string, sshName?: string): string {
   if (host === 'windows') return 'windows'
   if (host === 'wsl') return `wsl:${wslUser ?? ''}`
@@ -68,6 +90,7 @@ export function peerHostLabel(host: HostKind, wslUser?: string, sshName?: string
 export function peerHostDisplay(label: string): string {
   if (!label) return '本侧'
   if (label === 'windows') return 'Windows'
+  if (label === EXT_HOST) return '外部程序'
   if (label.startsWith('wsl:')) return label.length > 4 ? `WSL ${label.slice(4)}` : 'WSL'
   if (label.startsWith('ssh:')) return label.length > 4 ? `SSH ${label.slice(4)}` : 'SSH'
   return label
@@ -100,7 +123,9 @@ export interface RelayPayload {
   toName: string
   body: string
   summary?: string
-  kind?: 'relay' | 'notice' // notice = cc2desk 自己发的协作组配置通知（不是别的会话发来的消息）
+  // notice = cc2desk 自己发的协作组配置通知（不是别的会话发来的消息）
+  // external = 外部程序经本地接口发来的（main/extapi.ts）：包装见 buildExternalText
+  kind?: 'relay' | 'notice' | 'external'
 }
 
 // 协作组工具（peers_list / peer_send）的运行时上下文：主进程 hub 按调用方会话算好，daemon 经反向请求拿。
