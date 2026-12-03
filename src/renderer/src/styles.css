@@ -4577,6 +4577,70 @@ body {
 .mochi-test-msg.err {
   color: var(--c2d-err);
 }
+/* 设置弹窗：外部接口的固定端口 / 令牌两行 + 当前生效的地址 / 令牌 */
+/* (0,2,1)：要盖过上面 .modal label 的 display:block) */
+.modal label.extapi-on {
+  display: flex;
+  align-items: flex-start;
+  justify-content: flex-start;
+  gap: 6px;
+  margin: 10px 0 0;
+  color: var(--c2d-text);
+  cursor: pointer;
+}
+.modal label.extapi-on input[type='checkbox'] {
+  flex: none;
+  width: auto;
+  margin: 3px 0 0;
+  padding: 0;
+}
+.extapi-grid {
+  display: grid;
+  grid-template-columns: auto 1fr;
+  align-items: center;
+  gap: 8px 10px;
+  margin-top: 8px;
+}
+.extapi-grid > span {
+  white-space: nowrap;
+}
+.extapi-grid input {
+  width: 100%;
+  min-width: 0;
+}
+.extapi-tok {
+  display: flex;
+  gap: 8px;
+  min-width: 0;
+}
+.extapi-tok input {
+  flex: 1;
+}
+.extapi-cur {
+  margin-top: 8px;
+  font-size: 12px;
+}
+.extapi-cur > div {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  margin-top: 4px;
+}
+.extapi-cur > div > span {
+  flex: 0 0 2.5em;
+  color: var(--c2d-muted, inherit);
+}
+.extapi-cur code {
+  flex: 1;
+  min-width: 0;
+  /* 多个地址一行一个；长令牌折行 */
+  white-space: pre-line;
+  overflow-wrap: anywhere;
+  user-select: all;
+}
+.extapi-cur .form-hint {
+  margin: 2px 0 0;
+}
 /* WSL 目录简单导航器 */
 .wsl-nav {
   position: fixed;

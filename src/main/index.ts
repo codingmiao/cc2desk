@@ -24,7 +24,7 @@ import { listSkills } from './skills'
 import { listMcpServers } from './mcp'
 import { listAgents } from './agents'
 import { listPeers, collabNotifySoon, deliverTo } from './peers'
-import { startExtApi, stopExtApi, extApiTap, extApiInfo } from './extapi'
+import { startExtApi, stopExtApi, extApiTap, extApiInfo, extApiNeedsRestart, extApiRetoken } from './extapi'
 import { getGroups, saveGroup, deleteGroup } from './collab'
 import { mochiSendEvent, mochiTest, mochiForget } from './mochi'
 import { wslProjectsRoot, wslHome, uncToLinux, wslExecAsUser, shQuote } from './wsl'
@@ -191,21 +191,31 @@ function sendToWin(channel: string, ...args: unknown[]): void {
 // 不能盖掉真正实例的 extapi.json）。
 async function applyExtApi(): Promise<void> {
   if (verifyMode || hiddenVerify) return
-  if (getSettings().extapi) {
-    if (extApiInfo().enabled) return
+  const s = getSettings()
+  const want = { port: s.extapiPort, token: s.extapiToken }
+  if (s.extapi) {
+    // 固定端口变了 / 令牌在固定和随机之间切换 → 重启服务；只是换了一个固定令牌 → 直接换
+    if (extApiNeedsRestart(want)) stopExtApi()
+    if (extApiInfo().enabled) {
+      extApiRetoken(want.token)
+      return
+    }
     try {
-      await startExtApi({
-        listSessions: () => listPeers(),
-        deliver: (hostLabel, sessionId, payload) => deliverTo(hostLabel, sessionId, payload),
-        readHistory: async (p) => {
-          const dirName = encodeCwd(p.cwd)
-          if (p.host === 'ssh') return remoteReadHistory(p.sshHost, dirName, p.id)
-          return readHistory(p.id, await sessionDir(dirName, p.host, p.wslUser))
+      await startExtApi(
+        {
+          listSessions: () => listPeers(),
+          deliver: (hostLabel, sessionId, payload) => deliverTo(hostLabel, sessionId, payload),
+          readHistory: async (p) => {
+            const dirName = encodeCwd(p.cwd)
+            if (p.host === 'ssh') return remoteReadHistory(p.sshHost, dirName, p.id)
+            return readHistory(p.id, await sessionDir(dirName, p.host, p.wslUser))
+          },
+          log: (msg, data) => appLog('extapi', msg, data),
+          wslIpAddress: () => detectWinVethIP(),
+          dataDir: () => app.getPath('userData')
         },
-        log: (msg, data) => appLog('extapi', msg, data),
-        wslIpAddress: () => detectWinVethIP(),
-        dataDir: () => app.getPath('userData')
-      })
+        want
+      )
     } catch (e) {
       appLog('extapi', 'cannot start', { error: e instanceof Error ? e.message : String(e) })
     }
@@ -611,19 +621,27 @@ function registerIpc(): void {
     writeSettingsFile(name, content)
   )
   ipcMain.handle('settingsFiles:delete', (_e, name: string) => deleteSettingsFile(name))
-  // 应用设置：改（合并写 + 落盘 + 应用）。返回新设置供 UI 回显。
-  ipcMain.handle('settings:set', (_e, patch: SettingsPatch) => {
+  // 应用设置：改（合并写 + 落盘 + 应用）。返回新设置（供 UI 回显）+ 外部接口的设置有没有变。
+  function applySettings(patch: SettingsPatch): { r: ReturnType<typeof getSettings>; extChanged: boolean } {
     const before = getSettings()
     const key = (s: typeof before) => `${s.updateServer}|${s.updateChannel}`
     const prevKey = key(before)
     const prevAuto = before.updateAutoCheck
     const prevExtApi = before.extapi
+    const prevExtPort = before.extapiPort
+    const prevExtToken = before.extapiToken
     const r = updateSettings(patch)
     if (patch.mochi) mochiForget()
-    // 外部接口开关变了 → 即时起 / 停（不阻塞这次 IPC）
-    if (r.extapi !== prevExtApi) void applyExtApi()
     // 更新服务器/通道变了 → 旧结论作废并重查；只是把自动检查打开 → 排一次延迟检查
     onSettingsChanged(key(r) !== prevKey || (r.updateAutoCheck && !prevAuto))
+    return { r, extChanged: r.extapi !== prevExtApi || r.extapiPort !== prevExtPort || r.extapiToken !== prevExtToken }
+  }
+
+  // 外部接口的开关 / 固定端口 / 令牌变了 → 即时起 / 停 / 重启，等它做完再回渲染层
+  // （设置弹窗保存完立刻能读到新端口）。
+  ipcMain.handle('settings:set', async (e, patch: SettingsPatch) => {
+    const { r, extChanged } = applySettings(patch)
+    if (extChanged) await Promise.race([applyExtApi(), new Promise((res) => setTimeout(res, 8000))])
     return r
   })
 
@@ -631,7 +649,7 @@ function registerIpc(): void {
   // 都是 1 秒超时快速失败，永不抛到渲染层。
   ipcMain.handle('mochi:event', (_e, state: string) => mochiSendEvent(state))
   ipcMain.handle('mochi:test', (_e, url: string) => mochiTest(url))
-  // 外部接口状态（设置弹窗显示端口 / 地址用；不带令牌，令牌只在数据目录的 extapi.json 里）
+  // 外部接口状态（设置弹窗显示端口 / 地址 / 当前令牌用）
   ipcMain.handle('extapi:info', () => extApiInfo())
 
   // 自更新（DESIGN-UPDATE.md §5）。

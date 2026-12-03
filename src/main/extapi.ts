@@ -4,7 +4,8 @@
 //
 // 安全模型（和 hooks.ts 那个 0.0.0.0 无鉴权的服务分开起、不共用端口）：
 //   - 只监听回环 + WSL vEthernet 的 Windows 侧 IP（WSL2 NAT 下够不到 Windows 的 127.0.0.1）
-//   - 每次启动随机令牌，Authorization: Bearer；令牌只写 <userData>/extapi.json（尽力限制成仅本用户可读）
+//   - 令牌 Authorization: Bearer：缺省每次启动随机；设置里可以固定（extapiToken），端口也可以固定（extapiPort）
+//   - 端口和令牌写 <userData>/extapi.json（尽力限制成仅本用户可读），设置弹窗里也直接显示
 //   - 带 Origin 的请求一律拒绝（网页里的脚本不能调）；Host 必须是本机地址（防 DNS 重绑定）
 import http from 'http'
 import crypto from 'crypto'
@@ -16,6 +17,7 @@ import type { PeerSession, RelayPayload } from '../shared/peers'
 import { ReplyTracker, extView } from './pure/extapi'
 import { EXT_BODY_MAX, truncateExtBody } from './pure/peers'
 import { buildExternalText } from '../shared/peers'
+import { saneExtPort, saneExtToken } from './settings'
 
 export interface ExtPeer extends PeerSession {
   wslUser?: string
@@ -43,6 +45,9 @@ let server: http.Server | null = null
 let wslServer: http.Server | null = null
 let token = ''
 let port = 0
+let fixedPort = 0 // 设置里的固定端口（0 = 随机）
+let portFallback = false // 固定端口绑不上，这次用的随机端口
+let fixedToken = false // 令牌是设置里固定的（false = 本次启动随机）
 let hosts = new Set<string>()
 let urls: string[] = []
 let stateFile = ''
@@ -67,29 +72,82 @@ export interface ExtApiInfo {
   port: number
   urls: string[]
   file: string
+  // 当前生效的令牌（没在跑 → ''）；fixedToken=false 表示这次是随机的、重启会变
+  token: string
+  fixedToken: boolean
+  // 设置里的固定端口（0 = 随机）；fallback=true 表示它绑不上、这次用了随机端口
+  fixedPort: number
+  fallback: boolean
 }
 
 export function extApiInfo(): ExtApiInfo {
-  return { enabled: !!server, port, urls, file: server ? stateFile : '' }
+  return {
+    enabled: !!server,
+    port,
+    urls,
+    file: server ? stateFile : '',
+    token: server ? token : '',
+    fixedToken: !!server && fixedToken,
+    fixedPort: server ? fixedPort : 0,
+    fallback: !!server && portFallback
+  }
+}
+
+// 服务在跑，但设置和当前状态对不上 → 要重启服务（在跑的请求回执会丢，等回复的调用方拿到连接断开）：
+// 固定端口变了，或者令牌在"固定"和"随机"之间切换。固定令牌换成另一个固定令牌不用重启（见下）。
+export function extApiNeedsRestart(o: ExtApiOptions): boolean {
+  if (!server) return false
+  return saneExtPort(o.port) !== fixedPort || !!saneExtToken(o.token) !== fixedToken
+}
+
+// 服务在跑、只是固定令牌换了 → 不重启，直接换令牌（在跑的请求照常回）。空串 = 随机 = 不归这里管。
+export function extApiRetoken(tokenSetting: string): void {
+  if (!server || !tokenSetting || tokenSetting === token) return
+  token = tokenSetting
+  fixedToken = true
+  writeState()
+  deps?.log('token changed')
+}
+
+export interface ExtApiOptions {
+  port?: number // 固定端口（0 / 不传 = 随机）
+  token?: string // 固定令牌（'' / 不传 = 每次启动随机）
+}
+
+function listen(srv: http.Server, p: number, host: string): Promise<number> {
+  return new Promise<number>((resolve, reject) => {
+    srv.once('error', reject)
+    srv.listen(p, host, () => {
+      const a = srv.address()
+      resolve(a && typeof a === 'object' ? a.port : 0)
+    })
+  })
 }
 
 // app 就绪后调（设置开着时）。已经在跑 → 无效。
-export async function startExtApi(d: ExtApiDeps): Promise<void> {
+export async function startExtApi(d: ExtApiDeps, o: ExtApiOptions = {}): Promise<void> {
   if (server) return
   deps = d
-  token = crypto.randomBytes(32).toString('hex')
+  fixedPort = saneExtPort(o.port)
+  const fixedTok = saneExtToken(o.token)
+  token = fixedTok || crypto.randomBytes(32).toString('hex')
+  fixedToken = !!fixedTok
+  portFallback = false
   hosts = new Set()
   urls = []
   const main = http.createServer(handle)
   server = main
   try {
-    port = await new Promise<number>((resolve, reject) => {
-      main.once('error', reject)
-      main.listen(0, '127.0.0.1', () => {
-        const a = main.address()
-        resolve(a && typeof a === 'object' ? a.port : 0)
+    let p = 0
+    if (fixedPort) {
+      p = await listen(main, fixedPort, '127.0.0.1').catch((e: NodeJS.ErrnoException) => {
+        deps?.log('fixed port unavailable, using a random one', { port: fixedPort, code: e?.code })
+        return 0
       })
-    })
+      portFallback = p === 0
+    }
+    if (!p) p = await listen(main, 0, '127.0.0.1')
+    port = p
     if (!port) throw new Error('no port')
     urls = [`http://127.0.0.1:${port}`]
     hosts.add(`127.0.0.1:${port}`)
@@ -111,7 +169,7 @@ export async function startExtApi(d: ExtApiDeps): Promise<void> {
       }
     }
     writeState()
-    deps?.log(`listening port=${port} wsl=${urls.length > 1 ? 'yes' : 'no'}`)
+    deps?.log(`listening port=${port}${portFallback ? ` (fixed port ${fixedPort} taken)` : fixedPort ? ' (fixed)' : ''}${fixedToken ? ' fixed-token' : ''} wsl=${urls.length > 1 ? 'yes' : 'no'}`)
   } catch (e) {
     stopExtApi()
     throw e
@@ -135,6 +193,9 @@ export function stopExtApi(): void {
   server = null
   wslServer = null
   port = 0
+  fixedPort = 0
+  portFallback = false
+  fixedToken = false
   urls = []
   hosts = new Set()
   tracker.reset()
@@ -154,7 +215,7 @@ export function extApiTap(ev: unknown): void {
   if (server && ev && typeof ev === 'object') tracker.tap(ev as Parameters<ReplyTracker['tap']>[0])
 }
 
-// extapi.json：{ port, token, pid, urls, file, wslFile }。每次启动重写（上次崩溃留下的也被盖掉）。
+// extapi.json：{ port, token, pid, urls, file, wslFile }。每次启动 / 换令牌重写（上次崩溃留下的也被盖掉）。
 function writeState(): void {
   const file = path.join(deps!.dataDir(), 'extapi.json')
   const body = stateBody()
@@ -435,7 +496,7 @@ async function handle(req: http.IncomingMessage, res: http.ServerResponse): Prom
     }
     if (!tokenOk(req.headers['authorization'])) {
       rejectOnce('token')
-      throw new HttpError(401, 'unauthorized', '令牌不对（Authorization: Bearer <token>，令牌在数据目录的 extapi.json）')
+      throw new HttpError(401, 'unauthorized', '令牌不对（Authorization: Bearer <token>；令牌在设置弹窗的外部接口一栏，或数据目录的 extapi.json）')
     }
     const body = await route(req)
     send(200, body)

@@ -85,6 +85,18 @@ function toRel(cwd: string, p: string): string | null {
   return null
 }
 
+// 外部接口的当前状态（main/extapi.ts extApiInfo）
+interface ExtapiInfo {
+  enabled: boolean
+  port: number
+  urls: string[]
+  file: string
+  token: string
+  fixedToken: boolean
+  fixedPort: number
+  fallback: boolean
+}
+
 export default function App(): JSX.Element {
   const [workspaces, setWorkspaces] = useState<Workspace[]>([])
   const [selection, setSelection] = useState<Selection | null>(null)
@@ -675,14 +687,28 @@ export default function App(): JSX.Element {
   const [mochiUrlInput, setMochiUrlInput] = useState('')
   // 测试连接的结果：ok=true 绿（含"连接中…"）/ false 红
   const [mochiTest, setMochiTest] = useState<{ ok: boolean; msg: string } | null>(null)
-  // 外部接口（main/extapi.ts）开关 + 主进程报上来的端口 / 地址（不含令牌）
+  // 外部接口（main/extapi.ts）开关 + 主进程报上来的端口 / 地址 / 当前令牌
   const [extapiInput, setExtapiInput] = useState(true)
-  const [extapiInfo, setExtapiInfo] = useState<{ enabled: boolean; port: number; urls: string[]; file: string } | null>(null)
+  // 固定端口（'' = 每次启动随机）/ 固定令牌（'' = 每次启动随机）；保存前的校验错误
+  const [extapiPortInput, setExtapiPortInput] = useState('')
+  const [extapiTokenInput, setExtapiTokenInput] = useState('')
+  const [extapiErr, setExtapiErr] = useState('')
+  const [extapiCopied, setExtapiCopied] = useState('')
+  const [extapiInfo, setExtapiInfo] = useState<ExtapiInfo | null>(null)
   const loadExtapiInfo = () =>
     api
       .extapiInfo()
-      .then((r: { enabled: boolean; port: number; urls: string[]; file: string }) => setExtapiInfo(r))
+      .then((r: ExtapiInfo) => setExtapiInfo(r))
       .catch(() => setExtapiInfo(null))
+  // 设置弹窗每次打开都重读：服务可能中途重启过（端口 / 令牌跟着变）
+  useEffect(() => {
+    if (showSettings) loadExtapiInfo()
+  }, [showSettings])
+  const extapiCopy = (key: string, text: string) => {
+    navigator.clipboard?.writeText(text).catch(() => {})
+    setExtapiCopied(key)
+    setTimeout(() => setExtapiCopied((k) => (k === key ? '' : k)), 1500)
+  }
   const defaultModeRef = useRef<'tui' | 'visual'>('visual')
   useEffect(() => {
     defaultModeRef.current = defaultMode
@@ -816,7 +842,7 @@ export default function App(): JSX.Element {
   useEffect(() => {
     api
       .settingsGet()
-      .then((s: { refreshMs: number; wslUsers: string[]; defaultMode?: 'tui' | 'visual'; mochi?: MochiCfg; extapi?: boolean }) => {
+      .then((s: { refreshMs: number; wslUsers: string[]; defaultMode?: 'tui' | 'visual'; mochi?: MochiCfg; extapi?: boolean; extapiPort?: number; extapiToken?: string }) => {
       setRefreshMs(s.refreshMs)
       setRefreshMsInput(String(s.refreshMs))
       setWslUsers(s.wslUsers)
@@ -828,6 +854,8 @@ export default function App(): JSX.Element {
       setMochiOnInput(mo.enabled)
       setMochiUrlInput(mo.url)
       setExtapiInput(s.extapi !== false)
+      setExtapiPortInput(s.extapiPort ? String(s.extapiPort) : '')
+      setExtapiTokenInput(s.extapiToken ?? '')
       loadExtapiInfo()
     })
   }, [])
@@ -2791,7 +2819,7 @@ export default function App(): JSX.Element {
               <div className={`form-hint mochi-test-msg ${mochiTest.ok ? 'ok' : 'err'}`}>{mochiTest.msg}</div>
             )}
             <SettingsFilesPanel />
-            <label className="mochi-on">
+            <label className="mochi-on extapi-on">
               <input
                 type="checkbox"
                 checked={extapiInput}
@@ -2800,13 +2828,68 @@ export default function App(): JSX.Element {
               />
               外部接口（让本机 / WSL 里的程序通过本地 HTTP 给内置会话发消息、取回答）
             </label>
+            <div className="extapi-grid">
+              <span>固定端口</span>
+              <input
+                data-testid="settings-extapi-port"
+                value={extapiPortInput}
+                onChange={(e) => setExtapiPortInput(e.target.value)}
+                placeholder="留空 = 每次启动随机"
+                inputMode="numeric"
+                spellCheck={false}
+              />
+              <span>令牌</span>
+              <div className="extapi-tok">
+                <input
+                  data-testid="settings-extapi-token"
+                  type="text"
+                  value={extapiTokenInput}
+                  onChange={(e) => setExtapiTokenInput(e.target.value)}
+                  placeholder="留空 = 每次启动随机"
+                  spellCheck={false}
+                  autoComplete="off"
+                />
+                <button
+                  className="btn"
+                  title="生成一个随机令牌填进去（固定下来，重启不变）"
+                  onClick={() => setExtapiTokenInput(Array.from(crypto.getRandomValues(new Uint8Array(16))).map((b) => b.toString(16).padStart(2, '0')).join(''))}
+                >
+                  生成
+                </button>
+              </div>
+            </div>
             <div className="form-hint" data-testid="settings-extapi-info">
               {extapiInput
                 ? extapiInfo?.enabled
-                  ? `地址：${extapiInfo.urls.join('，')}。令牌在数据目录的 extapi.json 里，调用时带 Authorization: Bearer。`
-                  : '保存后启动；令牌在数据目录的 extapi.json 里。'
+                  ? '下面是当前生效的地址和令牌，调用时带 Authorization: Bearer。改了端口保存后服务会重启。'
+                  : '保存后启动。'
                 : '关闭：不起服务，外部程序发来的消息一律连不上。'}
             </div>
+            {extapiInput && extapiInfo?.enabled && (
+              <div className="extapi-cur">
+                <div>
+                  <span>地址</span>
+                  <code data-testid="settings-extapi-url">{extapiInfo.urls.join('\n')}</code>
+                  <button className="btn" data-testid="settings-extapi-copy-url" onClick={() => extapiCopy('url', extapiInfo.urls[0] || '')}>
+                    {extapiCopied === 'url' ? '已复制' : '复制'}
+                  </button>
+                </div>
+                {extapiInfo.fallback && <div className="mochi-test-msg err">固定端口 {extapiInfo.fixedPort} 被占用，这次用的是随机端口。</div>}
+                <div>
+                  <span>令牌</span>
+                  <code data-testid="settings-extapi-token-cur">{extapiInfo.token}</code>
+                  <button className="btn" data-testid="settings-extapi-copy-token" onClick={() => extapiCopy('token', extapiInfo.token)}>
+                    {extapiCopied === 'token' ? '已复制' : '复制'}
+                  </button>
+                </div>
+                {!extapiInfo.fixedToken && <div className="form-hint">这个令牌是本次启动随机生成的，重启 cc2desk 会变；想固定下来就在上面填一个。</div>}
+              </div>
+            )}
+            {extapiErr && (
+              <div className="form-hint mochi-test-msg err" data-testid="settings-extapi-error">
+                {extapiErr}
+              </div>
+            )}
             <UpdatePanel state={update} onInstall={() => api.updateInstall()} />
             <div className="actions">
               <button className="btn" onClick={() => setShowSettings(false)}>
@@ -2815,12 +2898,33 @@ export default function App(): JSX.Element {
               <button
                 className="btn primary"
                 onClick={() => {
+                  // 外部接口：端口 1–65535（留空随机）；令牌 = 不含空白的可见字符（留空随机）。不合法就不保存，提示在下面
+                  const extPort = extapiPortInput.trim()
+                  const extTok = extapiTokenInput.trim()
+                  if (extPort && (!/^\d{1,5}$/.test(extPort) || Number(extPort) < 1 || Number(extPort) > 65535)) {
+                    setExtapiErr('外部接口的固定端口要在 1–65535 之间（留空 = 随机）')
+                    return
+                  }
+                  if (extTok.length > 256 || /^.*[^\x21-\x7e].*$/u.test(extTok)) {
+                    setExtapiErr('外部接口的令牌只能是不含空格的可见字符，最长 256 位（留空 = 随机）')
+                    return
+                  }
+                  setExtapiErr('')
                   const ms = Math.max(1000, parseInt(refreshMsInput, 10) || 5000)
                   setRefreshMsInput(String(ms))
                   const mo = { enabled: mochiOnInput, url: mochiUrlInput.trim() }
                   setMochiTest(null)
                   api
-                    .settingsSet({ refreshMs: ms, wslUsers, defaultMode: defaultModeInput, mochi: mo, extapi: extapiInput })
+                    // 主进程等外部接口起 / 停 / 重启完才回；回来时新端口已经能读了
+                    .settingsSet({
+                      refreshMs: ms,
+                      wslUsers,
+                      defaultMode: defaultModeInput,
+                      mochi: mo,
+                      extapi: extapiInput,
+                      extapiPort: extPort ? Number(extPort) : 0,
+                      extapiToken: extTok
+                    })
                     .then((s: { refreshMs: number; defaultMode?: 'tui' | 'visual'; mochi?: MochiCfg; extapi?: boolean }) => {
                       setRefreshMs(s.refreshMs)
                       const dm = s.defaultMode === 'tui' ? 'tui' : 'visual'
@@ -2831,8 +2935,7 @@ export default function App(): JSX.Element {
                       setMochi(m)
                       setMochiUrlInput(m.url)
                     })
-                    // 服务起 / 停是异步的：稍等再读端口（界面上的地址跟着变）
-                    setTimeout(loadExtapiInfo, 800)
+                    loadExtapiInfo()
                   setShowSettings(false)
                 }}
               >

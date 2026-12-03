@@ -65,8 +65,26 @@ export interface AppSettings {
   // ClawdMochi 状态灯：缺省关闭、地址空（不发任何请求）。
   mochi: MochiCfg
   // 外部接口（main/extapi.ts）：本机 / WSL 的外部程序经本地 HTTP 给内置会话发消息、取回答。
-  // 缺省开；令牌每次启动随机，写在 <userData>/extapi.json。改它主进程即时起 / 停服务。
+  // 缺省开。extapiPort（0 = 每次启动随机）和 extapiToken（'' = 每次启动随机）可以固定，
+  // 调用方不必每次去读 <userData>/extapi.json。改任何一个主进程即时重启 / 换令牌。
   extapi: boolean
+  extapiPort: number
+  extapiToken: string
+}
+
+export const EXT_PORT_MIN = 1
+export const EXT_PORT_MAX = 65535
+export const EXT_TOKEN_MAX = 256
+// 固定令牌只认不含空白的可见 ASCII（要放进 HTTP 头）；不合法 → ''（随机）
+export function saneExtToken(v: unknown): string {
+  if (typeof v !== 'string') return ''
+  const t = v.trim()
+  return t.length <= EXT_TOKEN_MAX && /^[\x21-\x7e]+$/.test(t) ? t : ''
+}
+// 固定端口：整数且在范围内才认，否则 0（随机）
+export function saneExtPort(v: unknown): number {
+  const n = typeof v === 'string' ? Number(v) : v
+  return typeof n === 'number' && Number.isInteger(n) && n >= EXT_PORT_MIN && n <= EXT_PORT_MAX ? n : 0
 }
 
 const DEFAULTS: AppSettings = {
@@ -79,7 +97,9 @@ const DEFAULTS: AppSettings = {
   updateAutoCheck: true,
   updateAutoDownload: true,
   mochi: { enabled: false, url: '' },
-  extapi: true
+  extapi: true,
+  extapiPort: 0,
+  extapiToken: ''
 }
 
 // 自更新相关字段：只认类型正确的值。
@@ -124,6 +144,8 @@ export function loadSettings(): void {
     const mo = saneMochi(j.mochi)
     if (mo) settings.mochi = mo
     if (typeof j.extapi === 'boolean') settings.extapi = j.extapi
+    settings.extapiPort = saneExtPort(j.extapiPort)
+    settings.extapiToken = saneExtToken(j.extapiToken)
   } catch {
     /* 文件不存在 / 损坏 → 用默认 */
   }
@@ -144,6 +166,8 @@ export function updateSettings(patch: Partial<AppSettings>): AppSettings {
   const mo = saneMochi((patch as Record<string, unknown>).mochi)
   if (mo) settings.mochi = mo
   if (typeof patch.extapi === 'boolean') settings.extapi = patch.extapi
+  if (typeof patch.extapiPort !== 'undefined') settings.extapiPort = saneExtPort(patch.extapiPort)
+  if (typeof patch.extapiToken !== 'undefined') settings.extapiToken = saneExtToken(patch.extapiToken)
   try {
     fs.writeFileSync(settingsFile(), JSON.stringify(settings, null, 2), 'utf8')
   } catch {
