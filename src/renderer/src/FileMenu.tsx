@@ -1,14 +1,21 @@
-// @ 文件补全菜单（纯展示）。键盘/高亮状态由 ChatView 持有，这里只渲染 + hover/click。
+// @ 补全菜单（纯展示）：技能在前、文件在后。键盘/高亮状态由 ChatView 持有，这里只渲染 + hover/click。
 // 交互抄 CommandMenu：弹在输入框上方、stale-while-revalidate、全空自动关。
 import { useEffect, useRef } from 'react'
 
+export interface AtItem {
+  key: string // React key（技能 = skill:<name>，文件 = path）
+  insert: string // 选中后写进输入框的串（技能名 / 相对路径）
+  desc?: string // 技能：frontmatter description
+  kind: 'file' | 'skill'
+}
+
 interface Props {
   open: boolean
-  items: string[] // 相对路径
+  items: AtItem[]
   loading: boolean
   hl: number
   onHlChange: (i: number) => void
-  onPick: (path: string) => void
+  onPick: (item: AtItem) => void
 }
 
 export function FileMenu({ open, items, loading, hl, onHlChange, onPick }: Props): JSX.Element | null {
@@ -33,18 +40,21 @@ export function FileMenu({ open, items, loading, hl, onHlChange, onPick }: Props
 
   return (
     <div className="cmdmenu" ref={listRef}>
-      <div className="cmdmenu-title">@ 引用文件 · 输入 @ 触发</div>
+      <div className="cmdmenu-title">@ 引用 · 技能 / 文件</div>
       {loading && items.length === 0 && <div className="cmdmenu-empty">加载中…</div>}
       {!loading && items.length === 0 && <div className="cmdmenu-empty">无匹配文件</div>}
-      {items.map((p, i) => (
+      {items.map((it, i) => (
         <div
-          key={p}
+          key={it.key}
           data-idx={i}
+          data-kind={it.kind}
           className={`cmdmenu-item ${i === hl ? 'hl' : ''}`}
           onMouseEnter={() => onHlChange(i)}
           onClick={() => pick(i)}
         >
-          <span className="cmdmenu-name">@{p}</span>
+          <span className="cmdmenu-name">@{it.insert}</span>
+          {it.kind === 'skill' && <span className="cmdmenu-tag">技能</span>}
+          {it.desc && <span className="cmdmenu-desc">{it.desc}</span>}
         </div>
       ))}
     </div>

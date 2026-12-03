@@ -115,6 +115,32 @@ export function typedUserInput(ev: any): string | undefined {
   return text.trim() || undefined
 }
 
+// system/api_retry → 界面的"后端报错，正在重试"提示（两条引擎共用）。不是 api_retry → null。
+export function retryNotice(ev: any): {
+  attempt: number
+  maxRetries: number
+  delayMs: number
+  status?: number
+  message: string
+} | null {
+  if (ev?.type !== 'system' || ev.subtype !== 'api_retry') return null
+  let message = typeof ev.error === 'string' ? ev.error : ''
+  if (!message && ev.error && typeof ev.error === 'object') {
+    try {
+      message = String((ev.error as { message?: unknown }).message ?? JSON.stringify(ev.error))
+    } catch {
+      message = ''
+    }
+  }
+  return {
+    attempt: Number(ev.attempt) || 0,
+    maxRetries: Number(ev.max_retries) || 0,
+    delayMs: Number(ev.retry_delay_ms) || 0,
+    status: typeof ev.error_status === 'number' ? ev.error_status : undefined,
+    message: message.replace(/\s+/g, ' ').trim().slice(0, 300)
+  }
+}
+
 // 把一条 jsonl 事件归一化成 0..n 条 ChatMessage（实时事件也复用这个）
 export function parseEvent(ev: any): ChatMessage[] {
   if (!ev || typeof ev !== 'object') return []
@@ -185,10 +211,21 @@ export function parseEvent(ev: any): ChatMessage[] {
     case 'assistant': {
       const c = ev.message?.content
       if (!Array.isArray(c)) return []
-      // CLI 自己合成的占位（model = "<synthetic>"，目前只见 "No response requested."）：
-      // 那一轮被中断（点停止 / 权限挂起时掉线）后补的，不是模型说的话 → 不画成 Claude 气泡。
-      // "已停止"细线已由 [Request interrupted…] 标记表达。
-      if (ev.message?.model === '<synthetic>') return []
+      // CLI 自己合成的消息（model = "<synthetic>"）分两类：
+      //   1) API 报错（isApiErrorMessage / "API Error: …" / "Not logged in …"）：模型后端 500、
+      //      连接被拒、并发上限、未登录等。以前和占位一起被丢掉 → 界面上什么都看不到，
+      //      用户只觉得"没反应"。保留成 apiError 卡（红色，不画成 Claude 气泡）。
+      //   2) 占位（"No response requested."）：那一轮被中断（点停止 / 权限挂起时掉线）后补的，
+      //      不是模型说的话 → 丢弃。"已停止"细线已由 [Request interrupted…] 标记表达。
+      // 报错标记的字段名两条路径不一样：SDK 实时流是下划线（is_api_error_message，实测 2026-12-03），
+      // CLI 落盘 jsonl 时才转成驼峰（isApiErrorMessage）。只认驼峰 → 历史能显示、实时那一条被当成占位丢掉。
+      const flagged = ev.isApiErrorMessage === true || ev.is_api_error_message === true
+      if (ev.message?.model === '<synthetic>' || flagged) {
+        const texts = c.filter((b) => b?.type === 'text' && typeof b.text === 'string').map((b) => String(b.text))
+        const apiErr = texts.find((t) => flagged || /^API Error:/.test(t) || /^Not logged in/.test(t))
+        if (!apiErr) return []
+        return [{ id: `${uid}-apierr`, kind: 'assistant', text: apiErr, timestamp: ts, apiError: true }]
+      }
       const out: ChatMessage[] = []
       for (const b of c) {
         if (b?.type === 'text' && b.text) {
@@ -230,6 +267,9 @@ export function parseEvent(ev: any): ChatMessage[] {
           kind: 'result',
           subtype: ev.subtype,
           interrupted: ev.interrupted === true ? true : undefined,
+          // 后端报错时 SDK 给的 result 是 subtype "success" + is_error true（实测）：
+          // 不标的话这一轮画成"✓ 完成"。
+          isError: ev.is_error === true ? true : undefined,
           cost: ev.total_cost_usd,
           usage: ev.usage,
           timestamp: ts

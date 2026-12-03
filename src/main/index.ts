@@ -57,6 +57,7 @@ import {
   remoteSaveImage,
   remoteListDir,
   remoteReadFile,
+  remoteReadImage,
   remoteStatFile,
   remoteCompleteFiles,
   remoteIsDir,
@@ -73,6 +74,7 @@ import {
 import { startPty, writePty, resizePty, stopPty, stopPtyBySession, stopAllPty, isPtyLive, livePtyIds, ptySessionId, adoptPty, sweepOrphanConhosts, sweepDeadParentConhosts } from './pty'
 import {
   readFile,
+  readImage,
   statFile,
   isDir,
   completeFiles,
@@ -750,6 +752,11 @@ function registerIpc(): void {
   // 文件查看器：读文件（带大小上限 + 二进制检测）。ssh 无 UNC 桥 → 走远端 daemon。
   ipcMain.handle('files:read', (_e, cwd: string, filePath: string, host?: string, sshHost?: string) =>
     host === 'ssh' ? remoteReadFile(sshHost, cwd, filePath) : readFile(cwd, filePath)
+  )
+
+  // 文件查看器：读图片（png/jpg/gif/webp/bmp/ico/avif → data URL 直接显示）
+  ipcMain.handle('files:readImage', (_e, cwd: string, filePath: string, host?: string, sshHost?: string) =>
+    host === 'ssh' ? remoteReadImage(sshHost, cwd, filePath) : readImage(cwd, filePath)
   )
 
   // 文件查看器：stat（轮询判断是否被外部修改）

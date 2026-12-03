@@ -161,7 +161,7 @@ export class ReplyTracker {
       if (s.current) {
         const c = s.current
         s.current = null
-        this.finish(c, s.buf.slice(c.mark, snap), { interrupted: !!m.interrupted })
+        this.finish(c, s.buf.slice(c.mark, snap), { interrupted: !!m.interrupted, error: !!m.isError && !m.interrupted })
       }
       // 还有排着的：它们要么已被吸收（引擎随后报 queued-absorbed），要么下一个回合开跑
       s.awaiting = s.pending.length > 0

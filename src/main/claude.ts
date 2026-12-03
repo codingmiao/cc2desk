@@ -11,10 +11,11 @@
 //   killSession / isLive / liveSessionIds / stopAllSessions
 // 新增：pendingResolver（permRespond 用）、isRunning（退出警告用）。
 import fs from 'fs'
-import { parseEvent, computeTurnMetrics } from './storage'
+import { parseEvent, computeTurnMetrics, retryNotice } from './storage'
 import { InputPump, StreamAssembler, holdIfQueued as holdIfQueuedPure, isToolResultOnly, noteQueued, onPromptStarted, queuedTurnStarted, releaseQueuedHold } from './pure/stream'
 import { extractSettingsArg, applyStreamEvent, runningSessionIds } from './hooks'
 import { peerNameFor, surfaceNativeInbound, injectRelay, buildPeerMcp, peerJsonl, type PeerEngineDeps } from './pure/peers'
+import { projectMcpStatus, mcpFromInit, sameMcp } from './pure/mcp-status'
 import { peerBubble, type PeerInbound } from '../shared/peers'
 import { autoAnswerDecision } from '../shared/auto-answer'
 import { peerSend as hubPeerSend, peerContext, collabAppendForOpts, registerPeerSink } from './peers'
@@ -39,6 +40,7 @@ import type {
   BgTask,
   ContextUsage,
   LiveEvent,
+  McpLiveServer,
   SessionSettings,
   SessionStatus,
   StartSessionOpts,
@@ -76,6 +78,11 @@ interface LiveSession {
   supportedModels?: ModelInfo[] // 首次 supportedModels() 后缓存（失败/慢 → 状态栏先显示 init 的 model）
   supportedCommands?: SlashCommand[] // P3 斜杠菜单：首次 supportedCommands() 后缓存（失败/慢 → UI 回退内置列表）
   settings?: { model: string; permissionMode: string; effort: string | null } // init 回填，切换后更新
+  // 会话实际加载的 MCP / 技能（init 回填；MCP 列表由 refreshMcp 用 mcpServerStatus() 刷新）。
+  // 故意不放进 s.settings：init 每次都会整体替换 s.settings。
+  mcpServers?: McpLiveServer[]
+  skills?: string[]
+  mcpRefreshing?: boolean
   prevApiMs?: number // 上一条 result 的累计 duration_api_ms（做差得单轮 API 时间）
   retriesSinceResult: number // 两条 result 之间的 api_retry 次数
   interruptedAt?: number // 点"停止"的时刻：其后第一条 result 标记成"已停止"（发新消息时清）
@@ -206,9 +213,29 @@ function emitSettings(s: LiveSession): void {
     settings: {
       ...s.settings,
       supportedModels: projectModels(s.supportedModels),
-      supportedCommands: projectCommands(s.supportedCommands)
+      supportedCommands: projectCommands(s.supportedCommands),
+      mcpServers: s.mcpServers,
+      skills: s.skills
     }
   })
+}
+
+// 刷新会话实际加载的 MCP 状态（init 只带 name/status/source；这里补 tools / 失败原因 / 配置）。
+// init 后 3 秒 + 每轮 result 后各调一次（server 可能是异步连上的）；内容没变就不重复下发。
+async function refreshMcp(s: LiveSession): Promise<void> {
+  if (s.mcpRefreshing || !s.q) return
+  s.mcpRefreshing = true
+  try {
+    const list = projectMcpStatus(await s.q.mcpServerStatus())
+    if (sessions.get(s.id) !== s) return
+    if (sameMcp(s.mcpServers, list)) return
+    s.mcpServers = list
+    emitSettings(s)
+  } catch {
+    /* 网关/CLI 不支持：面板沿用 init 的那份 */
+  } finally {
+    s.mcpRefreshing = false
+  }
 }
 
 // 懒加载模型列表（init 后触发一次；失败静默——状态栏先显示 init 的 model 字符串）
@@ -243,7 +270,9 @@ export async function getSessionSettings(sessionId: string): Promise<SessionSett
   return {
     ...s.settings,
     supportedModels: projectModels(s.supportedModels),
-    supportedCommands: projectCommands(s.supportedCommands)
+    supportedCommands: projectCommands(s.supportedCommands),
+    mcpServers: s.mcpServers,
+    skills: s.skills
   }
 }
 
@@ -498,9 +527,14 @@ async function runMessageLoop(
           effort: typeof im.effort === 'string' ? im.effort : null
         }
         s.bypass = s.settings.permissionMode === 'bypassPermissions'
+        // 会话实际加载的 MCP / 技能（面板数据源；MCP 稍后用 mcpServerStatus() 补全）
+        const initLive = mcpFromInit(msg)
+        s.skills = initLive.skills
+        s.mcpServers = initLive.servers
         emitSettings(s)
         void fetchSupportedModels(s)
         void fetchSupportedCommands(s)
+        setTimeout(() => void refreshMcp(s), 3000)
         continue
       }
       // CLI 拿排队的消息开了新回合（回放一条 user 提示，不是 tool_result）→ 销账（pure/stream.ts）
@@ -617,8 +651,11 @@ async function runMessageLoop(
           s.prevApiMs = (msg as { duration_api_ms: number }).duration_api_ms
         }
         s.retriesSinceResult = 0
+        void refreshMcp(s)
       } else if (msg.type === 'system' && (msg as { subtype?: unknown }).subtype === 'api_retry') {
         s.retriesSinceResult++
+        const rn = retryNotice(msg)
+        if (rn) s.emit({ type: 'retry', sessionId: s.id, ...rn })
       }
       for (const m of msgs) s.emit({ type: 'event', sessionId: s.id, event: m })
       // 状态机驱动点（§3.3）

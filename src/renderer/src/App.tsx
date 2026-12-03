@@ -14,6 +14,7 @@ import type {
   Workspace
 } from '../../shared/types'
 import { HISTORY_RENDER_CAP } from '../../shared/types'
+import { copyText } from './clipboard'
 import { mochiEventOf, MOCHI_DONE_LINGER_MS, type MochiCfg } from '../../shared/mochi'
 import { Sidebar, type SessionAction, type SessionSel } from './Sidebar'
 import { ChatView, type Preparing } from './ChatView'
@@ -151,6 +152,8 @@ export default function App(): JSX.Element {
   // P2B①：流式气泡（主视图 + 旁聊各一份）。partial 事件累积，完整 assistant/result 到达清空。
   const [stream, setStream] = useState<{ text: string; thinking: string } | null>(null)
   const [sideStream, setSideStream] = useState<{ text: string; thinking: string } | null>(null)
+  // 模型后端报错、CLI 自动重试中的提示（选中会话的；重试成功 / 本轮结束 / 切走即清）
+  const [retryHint, setRetryHint] = useState<{ attempt: number; maxRetries: number; delayMs: number; status?: number; message: string } | null>(null)
   // P2B③：子代理运行日志（toolUseId → 累积文本 tail，最多留尾部 ~4KB）。subagent-delta 累积，
   // subagent-end / 完整 tool_result 到达后保留（完成态卡展示最终报告用 structuredResult，日志作补充）。
   const [subagentLog, setSubagentLog] = useState<Record<string, string>>({})
@@ -564,6 +567,7 @@ export default function App(): JSX.Element {
     setBusy(false)
     setStatus('idle')
     setStream(null)
+    setRetryHint(null)
     // 起内置 idle 进程（同一会话 内置/终端 互斥，pty 已停；P2.4 起带 priming）
     if (sel.sessionId) {
       void api
@@ -1149,7 +1153,7 @@ export default function App(): JSX.Element {
       }
       // ---- 消息排队（每会话，先于"是否选中"守卫：后台会话的队列也要推进）----
       // 被停止的那一轮（result 标 interrupted）/ 出错的 result：不自动发
-      if (ev.type === 'event' && ev.event.kind === 'result' && (ev.event.interrupted || ev.event.subtype?.startsWith('error'))) {
+      if (ev.type === 'event' && ev.event.kind === 'result' && (ev.event.interrupted || ev.event.isError || ev.event.subtype?.startsWith('error'))) {
         setHold(ev.sessionId, true)
       }
       // 出错（query 抛错 / 重连恢复失败等）：队列保留并暂停，不自动发
@@ -1291,12 +1295,20 @@ export default function App(): JSX.Element {
           text: ev.text ?? prev?.text ?? '',
           thinking: ev.thinking ?? prev?.thinking ?? ''
         }))
+        setRetryHint(null)
+        return
+      }
+      // 模型后端报错、CLI 自动重试中：显示提示（选中守卫之后，同 partial）
+      if (ev.type === 'retry') {
+        setRetryHint({ attempt: ev.attempt, maxRetries: ev.maxRetries, delayMs: ev.delayMs, status: ev.status, message: ev.message })
         return
       }
       if (ev.type === 'event') {
         setMessages((prev) => [...prev, ev.event])
         // P2B①：完整 assistant 消息到达 → 清流式气泡（真实消息替换，无跳变）
         if (ev.event.kind === 'assistant') setStream(null)
+        // 重试成功（有输出了）或本轮收尾 → 提示撤掉
+        if (ev.event.kind === 'assistant' || ev.event.kind === 'result') setRetryHint(null)
       } else if (ev.type === 'status') {
         setStatus(ev.status)
         // 不是本视图发起的回合（peer 中继 / 协作组通知把空闲会话叫起来了、或刚点开就有人在跑）：
@@ -1306,10 +1318,12 @@ export default function App(): JSX.Element {
           // 会话被杀（侧栏杀进程等）：不会再有 idle 了，busy 在这里复位
           setBusy(false)
           setStream(null)
+          setRetryHint(null)
         }
         if (ev.status === 'idle') {
           setBusy(false)
           setStream(null)
+          setRetryHint(null)
           // P2 用量环刷新：每轮结束拉一次（克制 count_tokens 流量；失败保持上次值）
           void api
             .getContextUsage(curId)
@@ -1320,6 +1334,7 @@ export default function App(): JSX.Element {
         setStatus('error')
         setBusy(false)
         setStream(null)
+        setRetryHint(null)
         // 会话没建起来（还没有 id）的报错：翻成"原因 + 办法"。引擎的原话可能是
         // SDK 的 "native binary … failed to launch" 这类会把人带偏的说法。
         setErrMsg(!ev.sessionId || ev.sessionId === 'pending' ? startFailMsg(ev.message) : ev.message)
@@ -1336,6 +1351,7 @@ export default function App(): JSX.Element {
   // P2B①：切会话清流式气泡（避免上个会话的流式文本串到新会话）。
   useEffect(() => {
     setStream(null)
+    setRetryHint(null)
     // 刚切走的会话从现在起是"别人"：它的事件不能再被空 id 的新会话采纳
     const prev = prevSelIdRef.current
     if (prev && prev !== selection?.sessionId) foreignIdsRef.current.add(prev)
@@ -2166,6 +2182,10 @@ export default function App(): JSX.Element {
     [pendingPerms]
   )
 
+  // 左上角路径：点一下复制完整路径（输入框里的 @ 补全 / 终端里常要用），短暂显示"已复制"
+  const [cwdCopied, setCwdCopied] = useState(false)
+  const cwdCopiedTimer = useRef<ReturnType<typeof setTimeout> | null>(null)
+
   return (
     <div className="app">
       <div className="titlebar">
@@ -2173,7 +2193,22 @@ export default function App(): JSX.Element {
           <Icon name="box" />
           cc2desk
         </span>
-        <span className="cwd">{selection ? selection.cwd : '未选择会话'}</span>
+        <span
+          className={`cwd${selection ? ' copyable' : ''}`}
+          title={selection ? `${selection.cwd}\n点击复制完整路径` : undefined}
+          data-testid="titlebar-cwd"
+          data-copied={cwdCopied ? '1' : undefined}
+          onClick={() => {
+            if (!selection) return
+            void copyText(selection.cwd)
+            setCwdCopied(true)
+            if (cwdCopiedTimer.current) clearTimeout(cwdCopiedTimer.current)
+            cwdCopiedTimer.current = setTimeout(() => setCwdCopied(false), 1500)
+          }}
+        >
+          {selection ? selection.cwd : '未选择会话'}
+          {cwdCopied && <span className="cwd-copied">✓ 已复制</span>}
+        </span>
         <span className="spacer" />
         {selection && (
           <div className="mode-toggle">
@@ -2279,6 +2314,7 @@ export default function App(): JSX.Element {
               bgTasks={selection?.sessionId ? bgTasksMap[selection.sessionId] ?? [] : []}
               onStopBackgroundTask={onStopBackgroundTask}
               stream={stream}
+              retryHint={retryHint}
               subagentLog={subagentLog}
               sideChatEnabled={
                 isBuiltinLive(selection) &&

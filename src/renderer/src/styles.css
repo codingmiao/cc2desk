@@ -155,6 +155,23 @@ body {
   padding-left: 10px;
   border-left: 1px solid var(--c2d-border);
 }
+/* 有会话时：可选中（拖选 + Ctrl+C）、点击复制完整路径。要退出标题栏拖拽区才收得到点击/选择 */
+.titlebar .cwd.copyable {
+  -webkit-app-region: no-drag;
+  user-select: text;
+  cursor: pointer;
+}
+.titlebar .cwd.copyable:hover {
+  color: var(--c2d-text);
+}
+.titlebar .cwd-copied {
+  margin-left: 8px;
+  padding: 0 6px;
+  border-radius: var(--c2d-radius-xs);
+  background: rgba(90, 158, 109, 0.16);
+  color: #5a9e6d;
+  font-size: 11px;
+}
 .titlebar .spacer {
   flex: 1;
 }
@@ -2210,6 +2227,29 @@ body {
 .thinking-bubble {
   opacity: 0.9;
 }
+
+/* 模型后端报错、CLI 自动重试中的提示（不是消息，重试成功 / 本轮结束即消失） */
+.msg.retry-hint {
+  max-width: 860px;
+  padding: 8px 12px;
+  flex-direction: column;
+  align-items: stretch;
+  border: 1px solid rgba(210, 153, 34, 0.4);
+  border-left: 3px solid var(--c2d-warn);
+  border-radius: var(--c2d-radius-sm);
+  background: var(--c2d-warn-soft);
+}
+.retry-head {
+  font-size: 13px;
+  color: var(--c2d-warn);
+}
+.retry-text {
+  margin-top: 4px;
+  font-family: var(--c2d-font-mono);
+  font-size: 12px;
+  color: var(--c2d-text-faint);
+  word-break: break-all;
+}
 .thinking-dots {
   display: inline-flex;
   align-items: center;
@@ -2284,9 +2324,35 @@ body {
   white-space: nowrap;
 }
 
-.result-line.budget-line {
+.result-line.budget-line,
+.result-line.error-line {
   color: var(--c2d-err);
   border-top-color: var(--c2d-err);
+}
+
+/* 模型后端报错卡（CLI 合成的 API Error 消息）：红色，区别于 Claude 气泡 */
+.msg.api-error {
+  max-width: 860px;
+  padding: 8px 12px;
+  border: 1px solid rgba(248, 81, 73, 0.45);
+  border-left: 3px solid var(--c2d-err);
+  border-radius: var(--c2d-radius-sm);
+  background: rgba(248, 81, 73, 0.08);
+  user-select: text;
+}
+.msg.api-error .api-error-head {
+  font-size: 12px;
+  font-weight: 600;
+  color: #ffb3b3;
+  margin-bottom: 4px;
+}
+.msg.api-error .api-error-text {
+  font-size: 12px;
+  color: var(--c2d-text);
+  font-family: var(--c2d-font-mono);
+  white-space: pre-wrap;
+  word-break: break-word;
+  line-height: 1.5;
 }
 
 /* 历史截断横幅：大会话只渲染最近 N 条时，顶部提示更早消息未显示 */
@@ -2991,6 +3057,52 @@ body {
 .mcp-src-project {
   color: var(--c2d-accent);
   border-color: var(--c2d-accent);
+}
+/* 会话实际加载的 MCP：状态点 / 汇总 / 未在线提示 */
+.mcp-dot {
+  flex-shrink: 0;
+  width: 7px;
+  height: 7px;
+  border-radius: 50%;
+  background: var(--c2d-text-faint);
+}
+.mcp-dot-connected {
+  background: #5a9e6d;
+}
+.mcp-dot-failed {
+  background: var(--c2d-err);
+}
+.mcp-dot-needs-auth {
+  background: #d4a72c;
+}
+.mcp-summary {
+  display: flex;
+  gap: 8px;
+  font-size: 11px;
+}
+.mcp-sum-ok {
+  color: #5a9e6d;
+}
+.mcp-sum-bad {
+  color: var(--c2d-err);
+}
+.mcp-note {
+  padding: 4px 10px 2px;
+  font-size: 11px;
+  color: var(--c2d-text-faint);
+}
+.mcp-status.mcp-dot-connected {
+  color: #5a9e6d;
+}
+.mcp-status.mcp-dot-failed {
+  color: var(--c2d-err);
+}
+.mcp-status.mcp-dot-needs-auth {
+  color: #d4a72c;
+}
+.mcp-tools {
+  white-space: normal;
+  word-break: break-word;
 }
 .mcp-detail {
   flex: 1;
@@ -3712,6 +3824,22 @@ body {
   color: var(--c2d-text-faint);
   font-size: 12px;
   margin-left: auto;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  max-width: 55%;
+}
+.cmdmenu-name {
+  flex-shrink: 0;
+}
+/* @ 补全里的技能项：名字后的「技能」小标 */
+.cmdmenu-tag {
+  flex-shrink: 0;
+  font-size: 11px;
+  color: #5a9e6d;
+  border: 1px solid rgba(90, 158, 109, 0.5);
+  border-radius: var(--c2d-radius-xs);
+  padding: 0 5px;
 }
 .cmdmenu-empty {
   padding: 10px 12px;
@@ -3959,6 +4087,27 @@ body {
   width: 100%;
   border: none;
   background: #fff;
+}
+/* 图片预览：深色棋盘底衬透明图，等比缩放，大图可滚动 / 点开原始尺寸 */
+.viewer-image {
+  flex: 1;
+  min-height: 0;
+  overflow: auto;
+  padding: 16px;
+  display: flex;
+  align-items: flex-start;
+  justify-content: safe center;
+  background:
+    conic-gradient(#1f242c 25%, #171b21 0 50%, #1f242c 0 75%, #171b21 0) 0 0 / 20px 20px;
+  user-select: text;
+}
+.viewer-image img {
+  max-width: 100%;
+  max-height: none;
+  object-fit: contain;
+  /* 让 img 在 flex 容器里可收缩：否则大图把容器撑出横向滚动 */
+  min-width: 0;
+  box-shadow: 0 4px 18px rgba(0, 0, 0, 0.45);
 }
 .viewer-preview-toggle.on {
   background: var(--c2d-accent);

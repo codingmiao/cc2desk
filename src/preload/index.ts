@@ -158,6 +158,8 @@ contextBridge.exposeInMainWorld('cc2desk', {
   // 文件查看器 + @ 文件补全。host/sshHost：ssh 会话走远端 daemon（wsl/windows 忽略，走 UNC/本地）。
   readFile: (cwd: string, filePath: string, host?: string, sshHost?: string) =>
     ipcRenderer.invoke('files:read', cwd, filePath, host, sshHost),
+  readImage: (cwd: string, filePath: string, host?: string, sshHost?: string) =>
+    ipcRenderer.invoke('files:readImage', cwd, filePath, host, sshHost),
   statFile: (cwd: string, filePath: string, host?: string, sshHost?: string) =>
     ipcRenderer.invoke('files:stat', cwd, filePath, host, sshHost),
   isDir: (cwd: string, filePath: string, host?: string, sshHost?: string) =>

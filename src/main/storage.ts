@@ -530,5 +530,5 @@ async function listWslViaExec(
 // parseEvent / computeTurnMetrics moved to pure/parse.ts; listCommands / readHistory /
 // readUserInputs / projectsRoot / listWorkspacesIn moved to pure/projects.ts
 // (all shared with remote daemon); re-export here for compat — 调用方 import 路径不变。
-export { parseEvent, computeTurnMetrics } from './pure/parse'
+export { parseEvent, computeTurnMetrics, retryNotice } from './pure/parse'
 export { listCommands, readHistory, readUserInputs, projectsRoot } from './pure/projects'

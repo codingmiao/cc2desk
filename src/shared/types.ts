@@ -150,6 +150,23 @@ export interface McpServerInfo {
   source: 'project' | 'user' // 来自项目级（.mcp.json / 按项目）还是用户级
 }
 
+// 当前会话**实际加载**的 MCP server（SDK init 的 mcp_servers / mcpServerStatus() 的投影，
+// 见 main/pure/mcp-status.ts）。只有在线的内置会话才有（SessionSettings.mcpServers）。
+// 与 McpServerInfo（按配置文件扫出来的）的区别：这里是会话真正连上的，含 cc2desk 内置的、
+// 插件带的、--settings / settings.json 里配的，并带连接状态与失败原因。
+export interface McpLiveServer {
+  name: string // server 名
+  status: string // connected | failed | needs-auth | pending | disabled
+  source?: string // 配置来源：sdk | plugin | user | project | local | dynamic | managed ...
+  error?: string // status = failed 时的原因
+  tools?: string[] // 已连接时提供的工具名
+  type?: string // stdio | sse | http | claudeai-proxy …
+  command?: string
+  args?: string[]
+  url?: string
+  envKeys?: string[] // 环境变量名（值不投影，可能敏感）
+}
+
 // P3 子代理浏览器：一个自定义子代理（来自 <cwd>/.claude/agents 或 ~/.claude/agents 下的 *.md）。
 // 数据源 = 扫描目录 + 解析 .md 的 YAML frontmatter（name/description/tools）。
 // 同名子代理项目级优先（覆盖用户级）。content = .md 全文（点开看正文）。
@@ -161,6 +178,22 @@ export interface AgentInfo {
   path: string // .md 绝对路径（点开看正文用）
   content: string // .md 全文
 }
+
+// 文件查看器能直接显示的图片类型（扩展名 → MIME）。svg 是文本，仍走 Monaco，不在此列。
+// main / daemon（读图）/ renderer（判断要不要读图）共用。
+export const IMAGE_MIME: Record<string, string> = {
+  png: 'image/png',
+  jpg: 'image/jpeg',
+  jpeg: 'image/jpeg',
+  jfif: 'image/jpeg',
+  gif: 'image/gif',
+  webp: 'image/webp',
+  bmp: 'image/bmp',
+  ico: 'image/x-icon',
+  avif: 'image/avif'
+}
+// 图片读取上限：超过不读（base64 后还要再涨 1/3，IPC 传不动）
+export const MAX_IMAGE_BYTES = 20_000_000
 
 // 历史渲染上限：只渲染最近 N 条消息。大会话（实测 73MB / ~1.6 万条）全量渲染会
 // 一次性建 ~1.6 万个组件 + 跑 shiki 高亮，主线程阻塞数分钟 → 切内置模式卡死整机。
@@ -186,9 +219,15 @@ export interface ChatMessage {
   // "已停止"：result = 用户点"停止"中止的那一轮（live 才标）；user = CLI 落的
   // "[Request interrupted by user]" 标记消息（历史里也有）。都不画成常规样式。
   interrupted?: boolean
+  // result = 这一轮以出错收场（SDK result is_error，如后端报错 / 预算外的执行错误）：
+  // 画成"✗ 出错"而不是"✓ 完成"，排队消息不自动发（同 error_* 子类型）。
+  isError?: boolean
   // user = 压缩/续接后 CLI 自己写入的摘要（"This session is being continued…"）：不是用户输入，
   // 不画成"你"气泡，画成"上下文续接摘要"折叠块。
   compactSummary?: boolean
+  // assistant = CLI 合成的 API 报错（模型后端 500 / 连接被拒 / 并发上限 / 未登录…）：
+  // 画成红色报错卡，不画成 Claude 气泡。live 与历史回放同构（parse.ts）。
+  apiError?: boolean
   // user = 后台任务完成通知（<task-notification>，CLI 写入）：同样不是用户输入，画成折叠块。
   taskNotice?: boolean
   // user = 别的 Claude 会话发来的跨会话消息（原生入站 / cc2desk 中继）：画成"来自 X"气泡，
@@ -255,6 +294,10 @@ export interface SessionSettings {
   // P3 斜杠菜单：SDK supportedCommands() 的真实命令集（含 MCP/插件/项目命令 + 描述 + 参数提示）。
   // 网关不支持/未拉到 → undefined，UI 回退到内置硬编码列表。
   supportedCommands?: { name: string; description: string; argumentHint?: string; aliases?: string[]; builtin?: boolean }[]
+  // 会话实际加载的 MCP server（MCP 面板数据源；undefined = 不是在线的内置会话，面板回落到配置文件扫描）。
+  mcpServers?: McpLiveServer[]
+  // 会话实际加载的技能名（init 的 skills；含插件带的）。@ 补全的技能一栏用它补齐目录扫描漏掉的。
+  skills?: string[]
 }
 
 // 会话任务状态（钩子驱动，四态）：
@@ -301,6 +344,9 @@ export type LiveEvent =
   | { type: 'partial'; sessionId: string; text?: string; thinking?: string } // P2：主循环流式增量
   | { type: 'subagent-delta'; sessionId: string; toolUseId: string; text?: string; thinking?: string } // P2B：子代理内流增量
   | { type: 'subagent-end'; sessionId: string; toolUseId: string } // P2B：子代理 tool_result 到达
+  // 模型后端报错、CLI 正在自动重试（system/api_retry）：退避重试最长约 3 分钟才放弃，期间界面只转圈
+  // 像卡死 → 显示一条"后端报错 · 正在重试 n/m"提示，下一条 assistant / result / 状态变化时清掉。
+  | { type: 'retry'; sessionId: string; attempt: number; maxRetries: number; delayMs: number; status?: number; message: string }
   | { type: 'settings'; sessionId: string; settings: SessionSettings } // P2：状态栏数据同步（init 回填 / 切换后 / status 变更）
   | { type: 'background-tasks'; sessionId: string; tasks: BgTask[] } // P3：后台任务面板（REPLACE 语义，空 = 无后台任务）
   // 排在回合进行中的一条消息被 CLI 当前回合吸收了（pure/stream.ts holdIfQueued 读 jsonl 得知）。

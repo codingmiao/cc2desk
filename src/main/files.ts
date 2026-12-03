@@ -4,6 +4,7 @@
 import { promises as fs } from 'fs'
 import path from 'path'
 import { wslDistro, wslProjectsRoot, wslHome } from './wsl'
+import { IMAGE_MIME, MAX_IMAGE_BYTES } from '../shared/types'
 
 // 粘贴图片：存到磁盘，返回 claude 用 Read 能"看到"的路径。
 // stream-json 的 user 消息只认纯文本，内嵌不了图片块，所以走"存文件 + 路径引用"。
@@ -110,6 +111,17 @@ export async function readFile(cwd: string, filePath: string): Promise<FileReadR
   // 含 NUL 字节 → 当二进制
   const binary = content.slice(0, 8000).includes('\u0000')
   return { content: binary ? null : content, mtime: st.mtimeMs, size: st.size, tooLarge: false, binary }
+}
+
+// 读图片 → data URL（查看器直接显示；WSL 路径经 resolveWinPath）。与 pure/files.ts readImagePure 同逻辑。
+export async function readImage(cwd: string, filePath: string): Promise<{ dataUrl: string; mtime: number; size: number }> {
+  const p = await resolveWinPath(cwd, filePath)
+  const st = await fs.stat(p)
+  const mime = IMAGE_MIME[path.extname(p).slice(1).toLowerCase()]
+  if (!mime) throw new Error('不是支持的图片类型')
+  if (st.size > MAX_IMAGE_BYTES) throw new Error(`图片过大（${(st.size / 1048576).toFixed(1)} MB，上限 20 MB）`)
+  const dataUrl = `data:${mime};base64,${(await fs.readFile(p)).toString('base64')}`
+  return { dataUrl, mtime: st.mtimeMs, size: st.size }
 }
 
 // 文件 stat（查看器轮询用，判断是否被外部修改）。

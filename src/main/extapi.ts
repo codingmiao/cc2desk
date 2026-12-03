@@ -366,7 +366,7 @@ function messageView(m: ChatMessage, index: number): Record<string, unknown> | n
     if (!m.tool?.name) return null
     return { index, role: 'tool', tool: m.tool.name, isError: !!m.tool.isError, timestamp: m.timestamp }
   }
-  if (m.kind === 'result') return { index, role: 'result', subtype: m.subtype, interrupted: !!m.interrupted, timestamp: m.timestamp }
+  if (m.kind === 'result') return { index, role: 'result', subtype: m.subtype, interrupted: !!m.interrupted, isError: !!m.isError, timestamp: m.timestamp }
   const text = (m.text ?? '').trim()
   if (!text) return null
   const v: Record<string, unknown> = { index, role: m.kind, text, timestamp: m.timestamp }

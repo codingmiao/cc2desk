@@ -4,6 +4,7 @@
 // Windows/WSL-UNC 路径仍走 src/main/files.ts 的 resolveWinPath。
 import { promises as fs } from 'fs'
 import path from 'path'
+import { IMAGE_MIME, MAX_IMAGE_BYTES } from '../../shared/types'
 
 const MAX_READ = 1_000_000 // 1MB，超过不读内容（查看器提示过大）
 
@@ -38,6 +39,17 @@ export async function readFilePure(cwd: string, filePath: string): Promise<FileR
   // 含 NUL 字节 → 当二进制
   const binary = content.slice(0, 8000).includes('\u0000')
   return { content: binary ? null : content, mtime: st.mtimeMs, size: st.size, tooLarge: false, binary }
+}
+
+// 读图片 → data URL（查看器直接显示）。types.ts IMAGE_MIME 里的扩展名才读，超过 MAX_IMAGE_BYTES 报错。
+export async function readImagePure(cwd: string, filePath: string): Promise<{ dataUrl: string; mtime: number; size: number }> {
+  const p = resolvePath(cwd, filePath)
+  const st = await fs.stat(p)
+  const mime = IMAGE_MIME[path.posix.extname(p).slice(1).toLowerCase()]
+  if (!mime) throw new Error('不是支持的图片类型')
+  if (st.size > MAX_IMAGE_BYTES) throw new Error(`图片过大（${(st.size / 1048576).toFixed(1)} MB，上限 20 MB）`)
+  const dataUrl = `data:${mime};base64,${(await fs.readFile(p)).toString('base64')}`
+  return { dataUrl, mtime: st.mtimeMs, size: st.size }
 }
 
 // 文件 stat（查看器轮询用，判断是否被外部修改）。

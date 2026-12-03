@@ -925,6 +925,15 @@ export async function remoteReadFile(
   return conn.rpc('readFile', { cwd, filePath })
 }
 
+export async function remoteReadImage(
+  sshHost: string | undefined,
+  cwd: string,
+  filePath: string
+): Promise<{ dataUrl: string; mtime: number; size: number }> {
+  const conn = await fileConn(sshHost)
+  return conn.rpc('readImage', { cwd, filePath })
+}
+
 export async function remoteStatFile(
   sshHost: string | undefined,
   cwd: string,

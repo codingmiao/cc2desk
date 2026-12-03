@@ -31,7 +31,7 @@ import {
   type RemoteOp,
   type RemoteRequest
 } from '../shared/remote-protocol'
-import { parseEvent, computeTurnMetrics } from '../main/pure/parse'
+import { parseEvent, computeTurnMetrics, retryNotice } from '../main/pure/parse'
 import {
   peerNameFor,
   readPeerRegistry,
@@ -50,6 +50,7 @@ import { extractSettingsArg } from '../main/pure/settings-args'
 import { readHistory, readUserInputs, listCommands, listWorkspacesIn, projectsRoot } from '../main/pure/projects'
 import {
   readFilePure,
+  readImagePure,
   statFilePure,
   isDirPure,
   listDirPure,
@@ -61,11 +62,13 @@ import { saveMetaPure, renameSessionPure, deleteSessionPure, copySessionPure, ty
 import { listSkills } from '../main/skills'
 import { listMcpServers } from '../main/mcp'
 import { listAgents } from '../main/agents'
+import { projectMcpStatus, mcpFromInit, sameMcp } from '../main/pure/mcp-status'
 import type {
   BgTask,
   ContextUsage,
   HostKind,
   LiveEvent,
+  McpLiveServer,
   PermissionRequest,
   PermissionRespond,
   SessionSettings,
@@ -130,6 +133,11 @@ interface RemoteSess {
   supportedModels?: ModelInfo[]
   supportedCommands?: SlashCommand[]
   settings?: { model: string; permissionMode: string; effort: string | null }
+  // 会话实际加载的 MCP / 技能（init 回填；MCP 列表由 refreshMcp 用 mcpServerStatus() 刷新）。
+  // 故意不放进 s.settings：init 每次都会整体替换 s.settings。与 claude.ts 同构。
+  mcpServers?: McpLiveServer[]
+  skills?: string[]
+  mcpRefreshing?: boolean
   prevApiMs?: number
   retriesSinceResult: number
   interruptedAt?: number // 点"停止"的时刻：其后第一条 result 标记成"已停止"（发新消息时清）
@@ -263,9 +271,29 @@ function emitSettings(s: RemoteSess): void {
     settings: {
       ...s.settings,
       supportedModels: projectModels(s.supportedModels),
-      supportedCommands: projectCommands(s.supportedCommands)
+      supportedCommands: projectCommands(s.supportedCommands),
+      mcpServers: s.mcpServers,
+      skills: s.skills
     }
   })
+}
+
+// 刷新会话实际加载的 MCP 状态（init 只带 name/status/source；这里补 tools / 失败原因 / 配置）。
+// init 后 3 秒 + 每轮 result 后各调一次；内容没变就不重复下发。与 claude.ts 同构。
+async function refreshMcp(s: RemoteSess): Promise<void> {
+  if (s.mcpRefreshing || !s.q) return
+  s.mcpRefreshing = true
+  try {
+    const list = projectMcpStatus(await s.q.mcpServerStatus())
+    if (sessions.get(s.id) !== s) return
+    if (sameMcp(s.mcpServers, list)) return
+    s.mcpServers = list
+    emitSettings(s)
+  } catch {
+    /* 网关/CLI 不支持：面板沿用 init 的那份 */
+  } finally {
+    s.mcpRefreshing = false
+  }
 }
 
 async function fetchSupportedModels(s: RemoteSess): Promise<void> {
@@ -296,7 +324,9 @@ async function getSessionSettings(sessionId: string): Promise<SessionSettings | 
   return {
     ...s.settings,
     supportedModels: projectModels(s.supportedModels),
-    supportedCommands: projectCommands(s.supportedCommands)
+    supportedCommands: projectCommands(s.supportedCommands),
+    mcpServers: s.mcpServers,
+    skills: s.skills
   }
 }
 
@@ -527,9 +557,14 @@ async function runMessageLoop(
           effort: typeof im.effort === 'string' ? im.effort : null
         }
         s.bypass = s.settings.permissionMode === 'bypassPermissions'
+        // 会话实际加载的 MCP / 技能（面板数据源；MCP 稍后用 mcpServerStatus() 补全）
+        const initLive = mcpFromInit(msg)
+        s.skills = initLive.skills
+        s.mcpServers = initLive.servers
         emitSettings(s)
         void fetchSupportedModels(s)
         void fetchSupportedCommands(s)
+        setTimeout(() => void refreshMcp(s), 3000)
         continue
       }
       // CLI 拿排队的消息开了新回合（回放一条 user 提示，不是 tool_result）→ 销账（pure/stream.ts）
@@ -628,8 +663,11 @@ async function runMessageLoop(
           s.prevApiMs = (msg as { duration_api_ms: number }).duration_api_ms
         }
         s.retriesSinceResult = 0
+        void refreshMcp(s)
       } else if (msg.type === 'system' && (msg as { subtype?: unknown }).subtype === 'api_retry') {
         s.retriesSinceResult++
+        const rn = retryNotice(msg)
+        if (rn) push({ type: 'retry', sessionId: s.id, ...rn })
       }
       for (const m of msgs) push({ type: 'event', sessionId: s.id, event: m })
       // 状态机驱动点（与 claude.ts 相同）
@@ -1085,6 +1123,12 @@ async function handleRequest(req: RemoteRequest): Promise<void> {
     case 'isDir':
       respond(id, await isDirPure(String(args['cwd'] ?? ''), String(args['filePath'] ?? '')))
       return
+    case 'readImage': {
+      // 图片 → data URL（查看器显示）。上限 20MB（base64 后 ~27MB，单帧装得下）
+      const r = await readImagePure(String(args['cwd'] ?? ''), String(args['filePath'] ?? ''))
+      respond(id, { dataUrl: r.dataUrl, mtime: r.mtime, size: r.size })
+      return
+    }
     case 'writeText': {
       const content = String(args['content'] ?? '')
       // 单帧上限内的再加一道：几十 MB 的文本经 JSON 一行传输 + daemon 全文驻留内存，不接

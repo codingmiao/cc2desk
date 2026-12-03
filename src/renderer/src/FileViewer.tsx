@@ -5,6 +5,7 @@ import { useEffect, useRef, useState } from 'react'
 import { monaco, initMonaco } from './monaco'
 import { modelCache, dirtySet } from './fileModelCache'
 import { Markdown } from './Markdown'
+import { IMAGE_MIME } from '../../shared/types'
 
 const api = (window as any).cc2desk
 
@@ -69,11 +70,22 @@ export function FileViewer({ cwd, filePath, line, fullscreen, onToggleFullscreen
   const [stale, setStale] = useState(false)
   const [saving, setSaving] = useState(false)
   const [preview, setPreview] = useState(false)
+  // 图片预览：data URL（null = 还没读到 / 读失败回落到二进制提示）
+  const [imgUrl, setImgUrl] = useState<string | null>(null)
   const saveRef = useRef<() => void>(() => {})
 
   // md / html 才支持"编辑 / 预览"切换
   const ext = (filePath.split(/[\\/]/).pop() ?? '').split('.').pop()?.toLowerCase() ?? ''
   const canPreview = ext === 'md' || ext === 'markdown' || ext === 'html' || ext === 'htm'
+  // 图片直接显示（不进 Monaco）。svg 是文本，照旧走编辑器。
+  const isImage = !!IMAGE_MIME[ext]
+
+  const loadImage = async (): Promise<void> => {
+    const api = (window as any).cc2desk
+    const r = await api.readImage(cwd, filePath, host, sshHost)
+    mtimeRef.current = r.mtime
+    setImgUrl(r.dataUrl)
+  }
   // 切文件时重置预览态（避免上个文件的预览态串到新文件）
   useEffect(() => setPreview(false), [filePath])
 
@@ -129,7 +141,26 @@ export function FileViewer({ cwd, filePath, line, fullscreen, onToggleFullscreen
     setTooLarge(false)
     setBinary(false)
     setStale(false)
+    setImgUrl(null)
     let cancelled = false
+
+    // 图片：读成 data URL 直接显示。读不了（旧版远端 daemon 没有这个操作、类型不支持）
+    // → 回落到原来的"二进制文件，不显示内容。"
+    if (isImage) {
+      ed.setModel(null)
+      loadImage()
+        .catch((e: any) => {
+          if (cancelled) return
+          const raw = String(e?.message ?? e)
+          // 自己给出的明确原因（过大 / 类型 / 不存在 / 无权限）直接显示；其余（如旧版远端
+          // daemon 不认识这个操作）回落到"二进制文件，不显示内容。"
+          if (/图片过大|不是支持的图片类型|ENOENT|EACCES|EPERM|EISDIR/.test(raw)) setErr(friendlyErr(e, filePath))
+          else setBinary(true)
+        })
+      return () => {
+        cancelled = true
+      }
+    }
 
     const apply = (content: string, jump: boolean) => {
       if (cancelled) return
@@ -190,6 +221,11 @@ export function FileViewer({ cwd, filePath, line, fullscreen, onToggleFullscreen
           setStale(true)
           return
         }
+        // 图片：mtime 变了重新读图
+        if (isImage) {
+          await loadImage()
+          return
+        }
         const r = await api.readFile(cwd, filePath, host, sshHost)
         if (r.content == null) return
         const model = modelCache.get(filePath)
@@ -228,7 +264,7 @@ export function FileViewer({ cwd, filePath, line, fullscreen, onToggleFullscreen
         <button
           className="viewer-save"
           onClick={save}
-          disabled={saving || tooLarge || binary || !!err}
+          disabled={saving || tooLarge || binary || !!err || isImage}
           title="保存 (Ctrl+S)"
         >
           {saving ? '保存中…' : '保存'}
@@ -298,7 +334,12 @@ export function FileViewer({ cwd, filePath, line, fullscreen, onToggleFullscreen
         {tooLarge && <div className="viewer-note">文件过大，不显示内容。</div>}
         {binary && <div className="viewer-note">二进制文件，不显示内容。</div>}
         {/* monaco-host 常驻（编辑器绑定该 DOM 节点），预览时隐藏而非卸载 */}
-        <div className={`monaco-host ${preview ? 'hidden' : ''}`} ref={hostRef} />
+        <div className={`monaco-host ${preview || isImage ? 'hidden' : ''}`} ref={hostRef} />
+        {isImage && imgUrl && (
+          <div className="viewer-image" data-testid="viewer-image">
+            <img src={imgUrl} alt={name} />
+          </div>
+        )}
         {preview && canPreview && !tooLarge && !binary && !err && (
           ext === 'html' || ext === 'htm' ? (
             <iframe

@@ -6,6 +6,7 @@ import type {
   ContextUsage,
   HostKind,
   McpServerInfo,
+  McpLiveServer,
   PermissionRequest,
   RemoteProgress,
   RoundChange,
@@ -27,7 +28,7 @@ import { aggregateRoundChanges, aggregateSessionSummary } from './diff'
 import { buildTrajectory } from './trajectory'
 import { ReviewCtx, ReviewPanel, buildReviewMessage, type ReviewItem } from './review'
 import { CommandMenu, type CommandItem } from './CommandMenu'
-import { FileMenu } from './FileMenu'
+import { FileMenu, type AtItem } from './FileMenu'
 import { detectTrigger } from './trigger'
 import { ContextMenu } from './ContextMenu'
 import { copyText, pasteText } from './clipboard'
@@ -147,6 +148,8 @@ interface Props {
   collabRev?: number
   // P2B①：流式气泡（主循环流式增量累积；完整消息到达清空）。null = 无流式。
   stream?: { text: string; thinking: string } | null
+  // 模型后端报错、CLI 自动重试中（见 LiveEvent 'retry'）。null = 不显示。
+  retryHint?: RetryHint | null
   // P2B③：子代理运行日志（toolUseId → 累积文本 tail）。子代理卡展开时显示。
   subagentLog?: Record<string, string>
   // P3 后台任务面板：当前会话的后台任务（REPLACE 语义，空 = 无后台任务）。
@@ -242,7 +245,7 @@ function ctxColor(c: { id?: string; name: string; color?: string }): string {
 }
 
 // 每轮指标角标（替换原 $cost）
-function MetricsLine({ m, interrupted }: { m: TurnMetrics; interrupted?: boolean }): JSX.Element {
+function MetricsLine({ m, interrupted, isError }: { m: TurnMetrics; interrupted?: boolean; isError?: boolean }): JSX.Element {
   const parts: string[] = [fmtMs(m.durationMs), `↑${fmtTokens(m.inTokens)} ↓${fmtTokens(m.outTokens)}`]
   if (m.cacheHitRate != null) parts.push(`缓存命中 ${Math.round(m.cacheHitRate * 100)}%`)
   if (m.tps != null) parts.push(`${Math.round(m.tps)} tok/s`)
@@ -250,9 +253,9 @@ function MetricsLine({ m, interrupted }: { m: TurnMetrics; interrupted?: boolean
   if (m.numTurns) parts.push(`${m.numTurns} 步`)
   const detail = `输入 ${m.inTokens} · 输出 ${m.outTokens} · 缓存写 ${m.cacheWrite} · 缓存读 ${m.cacheRead} · API ${fmtMs(m.apiMs)}`
   return (
-    <div className="result-line" title={detail}>
+    <div className={`result-line${isError ? ' error-line' : ''}`} title={detail} data-testid={isError ? 'result-error' : undefined}>
       {/* 每个指标是一个不折行的小块：窄栏下整行可以折，但 "5 步" / "缓存命中 96%" 不会从中间断开 */}
-      {interrupted ? '■ 已停止' : '✓ 完成'}
+      {interrupted ? '■ 已停止' : isError ? '✗ 出错' : '✓ 完成'}
       {parts.map((p, i) => (
         <span key={i}>
           {' · '}
@@ -630,45 +633,112 @@ export function SkillsPanel({
 // 详情区展示 command/args/url/env；env 值可能敏感 → 打码（只显示 key + 掩码）。
 export function McpServersPanel({
   servers,
+  live,
   open,
   onToggle
 }: {
   servers: McpServerInfo[]
+  // 会话实际加载的 server（在线的内置会话才有；null/undefined = 历史会话 / 终端模式 → 回落到配置扫描）
+  live?: McpLiveServer[] | null
   open: boolean
   onToggle: () => void
 }): JSX.Element {
   const [sel, setSel] = useState<string | null>(null)
-  const cur = servers.find((s) => s.name === sel) ?? null
+  const isLive = live != null
+  // 统一行模型：live 行带状态/工具，配置缺的字段用同名扫描结果补；扫描行没有状态
+  const rows = useMemo(() => {
+    if (live) {
+      return live.map((l) => {
+        const sc = servers.find((s) => s.name === l.name)
+        return {
+          name: l.name,
+          type: l.type ?? sc?.type,
+          command: l.command ?? sc?.command,
+          args: l.args ?? sc?.args,
+          url: l.url ?? sc?.url,
+          envKeys: l.envKeys && l.envKeys.length ? l.envKeys : Object.keys(sc?.env ?? {}),
+          src: MCP_SOURCE_LABEL[l.source ?? ''] ?? l.source ?? '',
+          status: l.status,
+          error: l.error,
+          tools: l.tools
+        }
+      })
+    }
+    return servers.map((s) => ({
+      name: s.name,
+      type: s.type,
+      command: s.command,
+      args: s.args,
+      url: s.url,
+      envKeys: Object.keys(s.env ?? {}),
+      src: s.source === 'project' ? '项目' : '用户',
+      status: '',
+      error: undefined as string | undefined,
+      tools: undefined as string[] | undefined
+    }))
+  }, [live, servers])
+  const cur = rows.find((s) => s.name === sel) ?? null
+  const nOk = rows.filter((r) => r.status === 'connected').length
+  const nBad = rows.filter((r) => r.status === 'failed').length
   return (
     <div className="mcp">
       <div className="mcp-head" onClick={onToggle}>
         <span className="mcp-caret">{open ? '▾' : '▸'}</span>
         <span className="mcp-icon">🔌</span>
         <span className="mcp-title">MCP</span>
-        <span className="mcp-count">{servers.length} 个已配置</span>
+        <span className="mcp-count" data-testid="mcp-count">
+          {isLive ? `${rows.length} 个 · 会话实际加载` : `${servers.length} 个已配置`}
+        </span>
+        {isLive && (nOk > 0 || nBad > 0) && (
+          <span className="mcp-summary">
+            {nOk > 0 && <span className="mcp-sum-ok">{nOk} 已连接</span>}
+            {nBad > 0 && <span className="mcp-sum-bad">{nBad} 失败</span>}
+          </span>
+        )}
       </div>
       {open && (
         <div className="mcp-body">
-          {servers.length === 0 ? (
-            <div className="mcp-empty">（当前目录与用户配置里都没有 MCP server）</div>
+          {rows.length === 0 ? (
+            <div className="mcp-empty" data-testid="mcp-empty">
+              {isLive ? '（当前会话没有加载任何 MCP server）' : '（当前目录与用户配置里都没有 MCP server）'}
+            </div>
           ) : (
             <div className="mcp-cols">
               <div className="mcp-list">
-                {servers.map((s) => (
+                {!isLive && <div className="mcp-note">会话未在线：以下按配置文件扫描，仅供参考</div>}
+                {rows.map((s) => (
                   <div
                     key={s.name}
                     className={`mcp-item${cur?.name === s.name ? ' sel' : ''}`}
                     onClick={() => setSel(s.name)}
+                    data-testid="mcp-item"
+                    data-status={s.status || undefined}
                   >
+                    {isLive && <span className={`mcp-dot mcp-dot-${s.status}`} />}
                     <span className="mcp-item-name">{s.name}</span>
                     {s.type && <span className="mcp-item-type">{s.type}</span>}
-                    <span className={`mcp-src mcp-src-${s.source}`}>{s.source === 'project' ? '项目' : '用户'}</span>
+                    <span className="mcp-src">{s.src}</span>
                   </div>
                 ))}
               </div>
               <div className="mcp-detail">
                 {cur ? (
                   <div className="mcp-detail-body">
+                    {isLive && (
+                      <div className="mcp-detail-row">
+                        <span className="mcp-detail-k">状态</span>
+                        <span className={`mcp-detail-v mcp-status mcp-dot-${cur.status}`}>
+                          {MCP_STATUS_LABEL[cur.status] ?? cur.status}
+                          {cur.error ? ` · ${cur.error}` : ''}
+                        </span>
+                      </div>
+                    )}
+                    {cur.tools && cur.tools.length > 0 && (
+                      <div className="mcp-detail-row">
+                        <span className="mcp-detail-k">工具 {cur.tools.length}</span>
+                        <span className="mcp-detail-v mono mcp-tools">{cur.tools.join(', ')}</span>
+                      </div>
+                    )}
                     <div className="mcp-detail-row">
                       <span className="mcp-detail-k">类型</span>
                       <span className="mcp-detail-v">{cur.type || '（未指定）'}</span>
@@ -691,24 +761,21 @@ export function McpServersPanel({
                         <span className="mcp-detail-v mono">{cur.url}</span>
                       </div>
                     )}
-                    {cur.env && Object.keys(cur.env).length > 0 && (
+                    {cur.envKeys.length > 0 && (
                       <div className="mcp-detail-row">
                         <span className="mcp-detail-k">环境变量</span>
                         <span className="mcp-detail-v mono">
-                          {Object.entries(cur.env).map(([k]) => k).join(', ')}
+                          {cur.envKeys.join(', ')}
                           <span className="mcp-env-mask">（值已打码）</span>
                         </span>
                       </div>
                     )}
-                    {(!cur.env || Object.keys(cur.env).length === 0) &&
-                      !cur.command &&
-                      !cur.url &&
-                      (!cur.args || cur.args.length === 0) && (
-                        <div className="mcp-detail-hint">（无额外配置）</div>
-                      )}
+                    {cur.envKeys.length === 0 && !cur.command && !cur.url && (!cur.args || cur.args.length === 0) && (
+                      <div className="mcp-detail-hint">（无额外配置）</div>
+                    )}
                   </div>
                 ) : (
-                  <div className="mcp-detail-hint">← 点左侧 server 看配置</div>
+                  <div className="mcp-detail-hint">← 点左侧 server 看详情</div>
                 )}
               </div>
             </div>
@@ -717,6 +784,23 @@ export function McpServersPanel({
       )}
     </div>
   )
+}
+
+// MCP 来源 / 状态的中文标签（未知值原样显示）
+const MCP_SOURCE_LABEL: Record<string, string> = {
+  sdk: '内置',
+  plugin: '插件',
+  project: '项目',
+  user: '用户',
+  local: '项目',
+  dynamic: '运行时'
+}
+const MCP_STATUS_LABEL: Record<string, string> = {
+  connected: '已连接',
+  failed: '连接失败',
+  'needs-auth': '需要授权',
+  pending: '连接中',
+  disabled: '已禁用'
 }
 
 // P3 子代理浏览器：只读浏览当前会话能用的自定义子代理（名称/描述/来源 + 点开看正文）。
@@ -1682,9 +1766,9 @@ export const Message = memo(function Message({
     }
     // P2：每轮指标角标（无 metrics 的旧消息回落纯"✓ 完成"；$cost 永久丢弃）
     const metrics = m.metrics ? (
-      <MetricsLine m={m.metrics} interrupted={m.interrupted} />
+      <MetricsLine m={m.metrics} interrupted={m.interrupted} isError={m.isError} />
     ) : (
-      <div className="result-line">{m.interrupted ? '■ 已停止' : '✓ 完成'}</div>
+      <div className={`result-line${m.isError ? ' error-line' : ''}`}>{m.interrupted ? '■ 已停止' : m.isError ? '✗ 出错' : '✓ 完成'}</div>
     )
     // P3：本轮有 Edit/Write → 变更摘要卡（在指标行上方）
     if (roundChange) return (
@@ -1751,6 +1835,16 @@ export const Message = memo(function Message({
             <Markdown text={m.text ?? ''} onOpenFile={onOpenFile} />
           </div>
         </div>
+      </div>
+    )
+  }
+  // 模型后端报错（CLI 合成的 assistant 消息）：红色报错卡，不画成 Claude 气泡。
+  // 以前这类消息被整体丢弃 → 后端 500 / 连不上 / 并发上限时界面毫无反应。
+  if (m.apiError) {
+    return (
+      <div className="msg api-error" data-testid="api-error">
+        <div className="api-error-head">⚠ 模型后端报错</div>
+        <div className="api-error-text">{m.text ?? ''}</div>
       </div>
     )
   }
@@ -1845,6 +1939,28 @@ const ThinkingBubble = memo(function ThinkingBubble(): JSX.Element {
   )
 })
 
+
+// 模型后端报错、CLI 正在自动重试（LiveEvent 'retry'）：黄色提示条，不是消息、不进历史。
+type RetryHint = { attempt: number; maxRetries: number; delayMs: number; status?: number; message: string }
+const fmtWait = (ms: number) => (ms >= 1000 ? `${Math.round(ms / 1000)} 秒` : `${Math.max(1, Math.round(ms / 100)) / 10} 秒`)
+const RetryBubble = memo(function RetryBubble({ hint }: { hint: RetryHint }): JSX.Element {
+  return (
+    <div className="msg retry-hint" data-testid="retry-hint" data-attempt={hint.attempt}>
+      <div className="retry-head">
+        ⚠ 模型后端报错，正在自动重试 {hint.attempt}/{hint.maxRetries}
+        {hint.delayMs > 0 && ` · 约 ${fmtWait(hint.delayMs)}后`}
+      </div>
+      {hint.message && (
+        <div className="retry-text">
+          {hint.status ? `${hint.status} · ` : ''}
+          {hint.message}
+        </div>
+      )}
+      {hint.attempt >= hint.maxRetries && <div className="retry-text">这是最后一次重试，仍失败会以报错卡结束本轮。</div>}
+    </div>
+  )
+})
+
 export function ChatView({
   messages,
   status,
@@ -1888,6 +2004,7 @@ export function ChatView({
   collabRev = 0,
   stream,
   subagentLog,
+  retryHint,
   bgTasks,
   onStopBackgroundTask
 }: Props): JSX.Element {
@@ -2255,7 +2372,9 @@ export function ChatView({
   }, [sessionId])
 
   const hit = detectTrigger(input, caret)
-  const menuOpen = hit?.trigger === '/' && !dismissed && hasSelection && !readOnly
+  // 斜杠命令菜单只在 / 是输入的**首个字符**时弹：正文中间的 / 是路径、URL、除号，不是命令。
+  // （@ 引用不受此限，任何位置都能 @）
+  const menuOpen = hit?.trigger === '/' && hit.position === 'leading' && !dismissed && hasSelection && !readOnly
 
   // token 变了就重置 dismissed（Esc 关掉的菜单，继续敲会重新弹）
   const tokenSig = hit ? `${hit.start}:${hit.query}` : null
@@ -2337,14 +2456,33 @@ export function ChatView({
     })
   }
 
-  // @ 文件：把 @query 替换成 @path（保留光标后的文本）
-  const pickFile = (path: string) => {
-    if (!hit) return
+  // @ 补全列表：技能在前（按名/描述匹配；空 query 也列，最多 8 个），文件在后。
+  // 技能来源 = 目录扫描（skills）∪ init 带回的会话已加载技能（settings.skills，含插件带的）。
+  // 选中技能插入的是 @技能名（纯文本引用，模型看到名字后自己去调用）；严格调用用 /技能名。
+  const atItems = useMemo<AtItem[]>(() => {
+    if (!hit || hit.trigger !== '@') return []
+    const q = hit.query.toLowerCase()
+    const seen = new Set(skills.map((s) => s.name))
+    const all: { name: string; desc?: string }[] = [
+      ...skills.map((s) => ({ name: s.name, desc: s.description || undefined })),
+      ...(settings?.skills ?? []).filter((n) => !seen.has(n)).map((n) => ({ name: n, desc: '会话已加载的技能' }))
+    ]
+    const sk = all
+      .filter((s) => !q || s.name.toLowerCase().includes(q) || (s.desc ?? '').toLowerCase().includes(q))
+      .sort((a, b) => a.name.localeCompare(b.name))
+      .slice(0, 8)
+      .map((s) => ({ key: `skill:${s.name}`, insert: s.name, desc: s.desc, kind: 'skill' as const }))
+    return [...sk, ...fileItems.map((p) => ({ key: p, insert: p, kind: 'file' as const }))]
+  }, [hit, skills, settings?.skills, fileItems])
+
+  // @ 选中项：把 @query 替换成 @技能名 / @path（保留光标后的文本）
+  const pickFile = (item: AtItem | undefined) => {
+    if (!hit || !item) return
     const before = input.slice(0, hit.start)
     const after = input.slice(caret)
-    const newText = before + '@' + path + ' ' + after
+    const newText = before + '@' + item.insert + ' ' + after
     setInput(newText)
-    const pos = (before + '@' + path + ' ').length
+    const pos = (before + '@' + item.insert + ' ').length
     setFileDismissed(true)
     requestAnimationFrame(() => {
       const ta = taRef.current
@@ -2414,17 +2552,17 @@ export function ChatView({
     if (fileMenuOpen && histIdxRef.current === -1) {
       if (e.key === 'ArrowDown') {
         e.preventDefault()
-        setFileHl((h) => (fileItems.length ? (h + 1) % fileItems.length : 0))
+        setFileHl((h) => (atItems.length ? (h + 1) % atItems.length : 0))
         return
       }
       if (e.key === 'ArrowUp') {
         e.preventDefault()
-        setFileHl((h) => (fileItems.length ? (h - 1 + fileItems.length) % fileItems.length : 0))
+        setFileHl((h) => (atItems.length ? (h - 1 + atItems.length) % atItems.length : 0))
         return
       }
       if (e.key === 'Enter' || e.key === 'Tab') {
         e.preventDefault()
-        pickFile(fileItems[fileHl] ?? '')
+        pickFile(atItems[fileHl])
         return
       }
       if (e.key === 'Escape') {
@@ -2690,7 +2828,12 @@ export function ChatView({
       )}
       {/* P3 MCP 面板（顶部抽屉，受控展开；点"MCP"按钮展开，空也显示提示） */}
       {mcpOpen && (
-        <McpServersPanel servers={mcpServers} open={mcpOpen} onToggle={() => setMcpOpen((o) => !o)} />
+        <McpServersPanel
+          servers={mcpServers}
+          live={settings?.mcpServers ?? null}
+          open={mcpOpen}
+          onToggle={() => setMcpOpen((o) => !o)}
+        />
       )}
       {/* P3 子代理浏览器（顶部抽屉，受控展开；点"子代理"按钮展开，空也显示提示） */}
       {agentsOpen && (
@@ -2755,7 +2898,9 @@ export function ChatView({
           />
         ))}
         {/* 回合开始 → 首个 token 之间的"正在思考"指示（busy 且尚无流式内容） */}
-        {busy && (!stream || (!stream.text && !stream.thinking)) && <ThinkingBubble />}
+        {/* 后端报错、CLI 自动重试中：提示替代转圈（重试最长约 3 分钟，光转圈像卡死） */}
+        {retryHint && busy && <RetryBubble hint={retryHint} />}
+        {busy && !retryHint && (!stream || (!stream.text && !stream.thinking)) && <ThinkingBubble />}
         {/* P2B①：流式气泡（memo 隔离 + useDeferredValue，见 StreamBubble 注释） */}
         {stream && (stream.text || stream.thinking) && (
           <StreamBubble stream={stream} onOpenFile={onOpenFile} />
@@ -2888,7 +3033,7 @@ export function ChatView({
           {fileMenuOpen && (
             <FileMenu
               open={fileMenuOpen}
-              items={fileItems}
+              items={atItems}
               loading={fileLoading}
               hl={fileHl}
               onHlChange={setFileHl}
