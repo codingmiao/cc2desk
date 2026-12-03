@@ -1,24 +1,27 @@
 :root {
+  color-scheme: dark; /* 原生控件（复选框、下拉框、滚动条）按深色画，不再冒出白底 */
   /* 表面 */
-  --c2d-bg: #0d1117;
-  --c2d-bg-panel: #151a21;
-  --c2d-bg-elev: #1c2128;
-  --c2d-bg-hover: #22272f;
-  --c2d-bg-code: #010409;
+  --c2d-bg: #0b0f17;
+  --c2d-bg-panel: #10151d;
+  --c2d-bg-elev: #171d28;
+  --c2d-bg-hover: #1f2632;
+  --c2d-bg-code: #070a10;
+  --c2d-bg-modal: #141a24; /* 弹窗、菜单的浮起表面 */
   /* 边框 */
-  --c2d-border: #2b323b;
-  --c2d-border-strong: #444c56;
-  /* 文本。dim 对 #0d1117 对比度 7.2:1，faint 4.2:1 —— faint 只给占位符、禁用态、分隔符，不放必读文字 */
-  --c2d-text: #e6edf3;
-  --c2d-text-dim: #98a0aa;
-  --c2d-text-faint: #6e7681;
-  /* 强调（Claude 陶土色）。强调色只表示"选中 / 可操作"，不表示"要你注意"——后者用下面的语义状态色。
-     以前的强调色和警告色是同一个琥珀，「需确认」和「选中」长得一样。 */
-  --c2d-accent: #d97757;
-  --c2d-accent-hover: #e58b6d;
-  --c2d-on-accent: #1c120d; /* 强调色底上的文字：用深色（白字对比度只有 3.1:1）*/
-  --c2d-accent-soft: rgba(217, 119, 87, 0.14);
-  --c2d-ring: rgba(217, 119, 87, 0.55); /* 焦点环 */
+  --c2d-border: #222a37;
+  --c2d-border-strong: #35404f;
+  /* 文本。对 #0b1117 底：text 16.9:1，dim 7.7:1，faint 4.8:1 —— faint 只给占位符、时间、辅助说明，不放必读文字 */
+  --c2d-text: #e8edf4;
+  --c2d-text-dim: #9aa7b7;
+  --c2d-text-faint: #748092;
+  /* 强调（蓝，2026-12-04 起；此前是陶土色 #d97757）。强调色只表示"选中 / 可操作 / 焦点"，不表示"要你注意"——
+     后者用下面的语义状态色（琥珀 = 需要你确认）。陶土色和琥珀是近邻色，「需确认」和「选中」分不开，所以换掉。
+     整个应用要还原成陶土色：改这 5 个 accent 令牌即可（观感覆盖层见 theme.css）。 */
+  --c2d-accent: #58a0ff;
+  --c2d-accent-hover: #78b3ff;
+  --c2d-on-accent: #06111f; /* 强调色底上的文字：用深色（白字对蓝底只有 2.7:1）*/
+  --c2d-accent-soft: rgba(88, 160, 255, 0.14);
+  --c2d-ring: rgba(88, 160, 255, 0.5); /* 焦点环 */
   /* 语义状态 */
   --c2d-ok: #3fb950;
   --c2d-err: #f85149;
@@ -30,7 +33,7 @@
   --c2d-radius-xs: 4px;
   --c2d-radius-sm: 6px;
   --c2d-radius-md: 10px;
-  --c2d-radius-lg: 14px;
+  --c2d-radius-lg: 12px;
   --c2d-radius-full: 999px;
   /* 间距刻度（4 的倍数） */
   --c2d-sp-1: 4px;
@@ -59,7 +62,7 @@
   --c2d-shadow-pop: 0 8px 24px rgba(0, 0, 0, 0.45);
   --c2d-shadow-modal: 0 24px 64px rgba(0, 0, 0, 0.6);
   /* 动效 */
-  --c2d-ease: cubic-bezier(0.4, 0, 0.2, 1);
+  --c2d-ease: cubic-bezier(0.22, 1, 0.36, 1);
   --c2d-dur-fast: 0.1s;
   --c2d-dur: 0.2s;
   --c2d-dur-slow: 0.3s;

@@ -9,6 +9,7 @@ import type { ChatMessage, PermissionRequest, SessionStatus } from '../../shared
 import { mergeMessages } from './merge'
 import { Message, PermCard } from './ChatView'
 import { Markdown } from './Markdown'
+import { Icon } from './icons'
 
 export type SideChatMode = 'clean' | 'fork'
 
@@ -88,7 +89,8 @@ export function SideChat({
       </div>
       {errMsg && (
         <div className="side-err" title={errMsg}>
-          ⚠ {errMsg}
+          <Icon name="alert" size={14} />
+          {errMsg}
         </div>
       )}
       {pendingPerm && <PermCard pendingPerm={pendingPerm} onPermRespond={onPermRespond} />}
@@ -118,7 +120,7 @@ export function SideChat({
               <div className="who">Claude</div>
               {stream.thinking && (
                 <details className="think-block" open>
-                  <summary>💭 思考中…</summary>
+                  <summary><Icon name="brain" />思考中…</summary>
                   <div className="think-text">{stream.thinking}</div>
                 </details>
               )}

@@ -7,6 +7,7 @@ import { resultText } from './merge'
 import { Markdown } from './Markdown'
 import { projectDiff } from './diff'
 import { useReview } from './review'
+import { Icon, toolIcon } from './icons'
 
 interface Props {
   m: ChatMessage
@@ -18,23 +19,6 @@ interface Props {
   // P2B②：是否最新一条 TodoWrite（最新展开，历史折叠成一行）
   latestTodo?: boolean
 }
-
-// 工具 → variant 图标
-const VARIANT_ICON: Record<string, string> = {
-  Bash: '🔧',
-  Read: '📖',
-  Write: '✏️',
-  Edit: '✏️',
-  MultiEdit: '✏️',
-  Grep: '🔍',
-  Glob: '🔍',
-  WebFetch: '🌐',
-  WebSearch: '🌐',
-  Task: '🧩',
-  Agent: '🧩',
-  AskUserQuestion: '❓'
-}
-const iconOf = (name: string): string => VARIANT_ICON[name] ?? '✨'
 
 // 从 Bash 结果里抠退出码（claude 常在输出末尾写 "Exit code: N"）
 function exitCode(result: string): number | null {
@@ -358,7 +342,7 @@ function TodoCard({ m, latest }: { m: ChatMessage; latest: boolean }): JSX.Eleme
       <div className="toolcard todo-card collapsed">
         <div className="tc-head" onClick={() => setOpen((o) => !o)}>
           <span className="tc-caret">{open ? '▾' : '▸'}</span>
-          <span className="tc-icon">☑</span>
+          <span className="tc-icon"><Icon name="check-square" /></span>
           <span className="tc-name">任务列表</span>
           <span className="tc-summary">✓ 更新了任务列表</span>
         </div>
@@ -370,7 +354,7 @@ function TodoCard({ m, latest }: { m: ChatMessage; latest: boolean }): JSX.Eleme
     <div className="toolcard todo-card">
       <div className="tc-head" onClick={() => setOpen((o) => !o)}>
         <span className="tc-caret">{open ? '▾' : '▸'}</span>
-        <span className="tc-icon">☑</span>
+        <span className="tc-icon"><Icon name="check-square" /></span>
         <span className="tc-name">任务列表</span>
         <span className="tc-summary">
           {done}/{todos.length} 完成
@@ -426,7 +410,7 @@ function SubagentCard({ m, subagentLog }: { m: ChatMessage; subagentLog?: string
     <div className={`toolcard subagent-card ${state}`}>
       <div className="tc-head" onClick={() => setOpen((o) => !o)}>
         <span className="tc-caret">{open ? '▾' : '▸'}</span>
-        <span className="tc-icon">🧩</span>
+        <span className="tc-icon"><Icon name="puzzle" /></span>
         <span className="tc-name">子代理</span>
         {inp?.subagent_type && <span className="tc-badge">{inp.subagent_type}</span>}
         <span className={`tc-summary ${running ? 'shimmer' : ''}`}>{inp?.description ?? ''}</span>
@@ -458,7 +442,7 @@ function SubagentCard({ m, subagentLog }: { m: ChatMessage; subagentLog?: string
             <div className="tc-section subagent-metrics">
               {sr.totalDurationMs != null && <span>⏱ {Math.round(sr.totalDurationMs / 1000)}s</span>}
               {sr.totalTokens != null && <span>◷ {sr.totalTokens} tok</span>}
-              {sr.totalToolUseCount != null && <span>🔧 {sr.totalToolUseCount} 工具</span>}
+              {sr.totalToolUseCount != null && <span><Icon name="wrench" size={12} /> {sr.totalToolUseCount} 工具</span>}
               {sr.toolStats?.linesAdded != null && <span className="add">+{sr.toolStats.linesAdded}</span>}
               {sr.toolStats?.linesRemoved != null && <span className="del">−{sr.toolStats.linesRemoved}</span>}
             </div>
@@ -491,7 +475,7 @@ function DiffCard({ m, onOpenFile }: { m: ChatMessage; onOpenFile?: (p: string, 
       <div className={`toolcard diff-card ${state}`}>
         <div className="tc-head" onClick={() => setOpen((o) => !o)}>
           <span className="tc-caret">{open ? '▾' : '▸'}</span>
-          <span className="tc-icon">✎</span>
+          <span className="tc-icon"><Icon name="pencil" /></span>
           <span className="tc-name" title={t.name}>
           {t.name.startsWith('mcp__cc2desk__') ? `cc2desk:${t.name.slice('mcp__cc2desk__'.length)}` : t.name}
         </span>
@@ -527,7 +511,7 @@ function DiffCard({ m, onOpenFile }: { m: ChatMessage; onOpenFile?: (p: string, 
     <div className={`toolcard diff-card ${state}`}>
       <div className="tc-head" onClick={() => setOpen((o) => !o)}>
         <span className="tc-caret">{open ? '▾' : '▸'}</span>
-        <span className="tc-icon">{isCreate ? '＋' : '✎'}</span>
+        <span className="tc-icon"><Icon name={isCreate ? 'file-plus' : 'pencil'} /></span>
         <span className="tc-name" title={t.name}>
           {t.name.startsWith('mcp__cc2desk__') ? `cc2desk:${t.name.slice('mcp__cc2desk__'.length)}` : t.name}
         </span>
@@ -642,7 +626,7 @@ function DiffHunkView({
                 title={`在第 ${r.nw} 行加评论`}
                 onClick={() => review.add(file, r.nw!, r.text.slice(0, 80))}
               >
-                💬
+                <Icon name="message" size={12} />
               </button>
             )}
           </div>
@@ -676,7 +660,7 @@ export function ToolCard({ m, onOpenFile, subagentLog, latestTodo }: Props): JSX
     <div className={`toolcard ${state}`}>
       <div className="tc-head" onClick={() => setOpen((o) => !o)}>
         <span className="tc-caret">{open ? '▾' : '▸'}</span>
-        <span className="tc-icon">{iconOf(t.name)}</span>
+        <span className="tc-icon"><Icon name={toolIcon(t.name)} /></span>
         <span className="tc-name" title={t.name}>
           {t.name.startsWith('mcp__cc2desk__') ? `cc2desk:${t.name.slice('mcp__cc2desk__'.length)}` : t.name}
         </span>

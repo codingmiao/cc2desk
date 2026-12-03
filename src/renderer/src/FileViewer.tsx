@@ -5,6 +5,7 @@ import { useEffect, useRef, useState } from 'react'
 import { monaco, initMonaco } from './monaco'
 import { modelCache, dirtySet } from './fileModelCache'
 import { Markdown } from './Markdown'
+import { Icon } from './icons'
 import { IMAGE_MIME } from '../../shared/types'
 
 const api = (window as any).cc2desk
@@ -330,7 +331,7 @@ export function FileViewer({ cwd, filePath, line, fullscreen, onToggleFullscreen
       )}
 
       <div className="viewer-body">
-        {err && <div className="viewer-err">⚠ {err}</div>}
+        {err && <div className="viewer-err"><Icon name="alert" size={14} />{err}</div>}
         {tooLarge && <div className="viewer-note">文件过大，不显示内容。</div>}
         {binary && <div className="viewer-note">二进制文件，不显示内容。</div>}
         {/* monaco-host 常驻（编辑器绑定该 DOM 节点），预览时隐藏而非卸载 */}

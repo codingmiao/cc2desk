@@ -1,6 +1,7 @@
 // WSL 目录简单导航器：列当前目录子项、进/上/选此目录（走 UNC，api.listDir）。
 // 起点是 WSL home（或当前 cwd 若已是 linux 路径）。
 import { useEffect, useState } from 'react'
+import { Icon } from './icons'
 
 const api = (window as any).cc2desk
 
@@ -72,11 +73,11 @@ export function WslDirNav({ initialPath, onPick, onClose }: Props): JSX.Element 
         {entries.map((e) =>
           e.isDir ? (
             <div key={e.name} className="wsl-nav-item" onClick={() => setCur(joinPath(cur, e.name))}>
-              <span className="wsl-nav-icon">📁</span> {e.name}
+              <span className="wsl-nav-icon"><Icon name="folder" /></span> {e.name}
             </div>
           ) : (
             <div key={e.name} className="wsl-nav-item file" title="文件（不可进入）">
-              <span className="wsl-nav-icon">📄</span> {e.name}
+              <span className="wsl-nav-icon"><Icon name="file" /></span> {e.name}
             </div>
           )
         )}

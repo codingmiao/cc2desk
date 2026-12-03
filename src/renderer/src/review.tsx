@@ -3,6 +3,7 @@
 // [回传给 Claude] 组装成一条 user 消息走现有发送通道（模型看得懂 file:line 引用并据此改）。
 // 上下文独立成模块，避免 ChatView ↔ ToolCard 循环依赖（两者都从这里 import）。
 import { createContext, useContext } from 'react'
+import { Icon } from './icons'
 
 // 一条审阅意见
 export interface ReviewItem {
@@ -50,7 +51,7 @@ export function ReviewPanel({
   return (
     <div className="review-panel">
       <div className="review-head">
-        <span className="review-title">💬 审阅清单</span>
+        <span className="review-title"><Icon name="message" />审阅清单</span>
         <span className="review-count">{items.length}</span>
       </div>
       <div className="review-list">

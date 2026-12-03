@@ -32,7 +32,7 @@ import { FileMenu, type AtItem } from './FileMenu'
 import { detectTrigger } from './trigger'
 import { ContextMenu } from './ContextMenu'
 import { copyText, pasteText } from './clipboard'
-import { Icon } from './icons'
+import { Icon, toolIcon, type IconName } from './icons'
 
 // AskUserQuestion 工具入参里的单个问题（渲染层投影，只取用到的字段）。
 export interface AskQuestion {
@@ -287,7 +287,7 @@ function RoundChangeCard({ rc, onOpenFile }: { rc: RoundChange; onOpenFile?: (p:
     <div className="round-change">
       <div className="rc-head" onClick={() => setOpen((o) => !o)}>
         <span className="rc-caret">{open ? '▾' : '▸'}</span>
-        <span className="rc-icon">📝</span>
+        <span className="rc-icon"><Icon name="file-text" /></span>
         <span className="rc-title">本轮变更</span>
         <span className="rc-count">{n} 个文件</span>
         <span className="rc-total">
@@ -342,7 +342,7 @@ export function SessionSummaryPanel({
     <div className="session-summary">
       <div className="ss-head" onClick={onToggle}>
         <span className="ss-caret">{open ? '▾' : '▸'}</span>
-        <span className="ss-icon">📁</span>
+        <span className="ss-icon"><Icon name="folder" /></span>
         <span className="ss-title">会话摘要</span>
         <span className="ss-count">
           {nOut > 0 && <span className="ss-out">{nOut} 个产出</span>}
@@ -431,7 +431,7 @@ export function TrajectoryView({
     <div className="trajectory">
       <div className="traj-head" onClick={onToggle}>
         <span className="traj-caret">{open ? '▾' : '▸'}</span>
-        <span className="traj-icon">🧭</span>
+        <span className="traj-icon"><Icon name="compass" /></span>
         <span className="traj-title">轨迹</span>
         <span className="traj-count">
           {traj.rounds.length} 轮 · {traj.totalTools} 次工具
@@ -462,7 +462,7 @@ export function TrajectoryView({
                   <div className={`traj-tool ${t.state}`} key={key}>
                     <div className="traj-tool-head" onClick={() => toggleTool(key)}>
                       <span className="traj-tool-caret">{isOpen ? '▾' : '▸'}</span>
-                      <span className="traj-tool-icon">{TRAJ_ICON[t.name] ?? '✨'}</span>
+                      <span className="traj-tool-icon"><Icon name={toolIcon(t.name)} /></span>
                       <span className="traj-tool-name">{t.name}</span>
                       <span className="traj-tool-summary" title={t.summary}>
                         {t.summary}
@@ -491,30 +491,14 @@ export function TrajectoryView({
   )
 }
 
-// 轨迹视图工具图标（与 ToolCard 的 VARIANT_ICON 一致）
-const TRAJ_ICON: Record<string, string> = {
-  Bash: '🔧',
-  Read: '📖',
-  Write: '✏️',
-  Edit: '✏️',
-  MultiEdit: '✏️',
-  Grep: '🔍',
-  Glob: '🔍',
-  WebFetch: '🌐',
-  WebSearch: '🌐',
-  Task: '🧩',
-  Agent: '🧩',
-  TodoWrite: '☑'
-}
-
 // P3 后台任务面板：当前会话正在后台跑的任务（shell / subagent / monitor / workflow）。
 // 数据源 = SDK background_tasks_changed（REPLACE 语义，只含"活着"的任务；完成即移除）。
 // 受控展开/收起（chat-head"后台"按钮切换）。每任务一行：图标 + 类型 + 描述 + 停止按钮。
-const BG_TASK_ICON: Record<string, string> = {
-  shell: '🔧',
-  subagent: '🧩',
-  monitor: '📡',
-  workflow: '🔁'
+const BG_TASK_ICON: Record<string, IconName> = {
+  shell: 'wrench',
+  subagent: 'puzzle',
+  monitor: 'antenna',
+  workflow: 'repeat'
 }
 
 export function BackgroundTasksPanel({
@@ -541,7 +525,7 @@ export function BackgroundTasksPanel({
         <div className="bt-body">
           {tasks.map((t) => (
             <div className={`bt-task${t.ambient ? ' ambient' : ''}`} key={t.id}>
-              <span className="bt-task-icon">{BG_TASK_ICON[t.type] ?? '⏳'}</span>
+              <span className="bt-task-icon"><Icon name={BG_TASK_ICON[t.type] ?? 'clock'} /></span>
               <span className="bt-task-type" title={t.type}>
                 {t.type}
                 {t.subagentType ? ` · ${t.subagentType}` : ''}
@@ -587,7 +571,7 @@ export function SkillsPanel({
     <div className="skills">
       <div className="sk-head" onClick={onToggle}>
         <span className="sk-caret">{open ? '▾' : '▸'}</span>
-        <span className="sk-icon">🧠</span>
+        <span className="sk-icon"><Icon name="brain" /></span>
         <span className="sk-title">技能</span>
         <span className="sk-count">{skills.length} 个可用</span>
       </div>
@@ -684,7 +668,7 @@ export function McpServersPanel({
     <div className="mcp">
       <div className="mcp-head" onClick={onToggle}>
         <span className="mcp-caret">{open ? '▾' : '▸'}</span>
-        <span className="mcp-icon">🔌</span>
+        <span className="mcp-icon"><Icon name="plug" /></span>
         <span className="mcp-title">MCP</span>
         <span className="mcp-count" data-testid="mcp-count">
           {isLive ? `${rows.length} 个 · 会话实际加载` : `${servers.length} 个已配置`}
@@ -820,7 +804,7 @@ export function AgentsPanel({
     <div className="agents">
       <div className="ag-head" onClick={onToggle}>
         <span className="ag-caret">{open ? '▾' : '▸'}</span>
-        <span className="ag-icon">🤖</span>
+        <span className="ag-icon"><Icon name="bot" /></span>
         <span className="ag-title">子代理</span>
         <span className="ag-count">{agents.length} 个可用</span>
       </div>
@@ -1024,7 +1008,7 @@ export function PermCard({
     return (
       <div className="perm-card plan-approve">
         <div className="perm-head">
-          <span className="perm-tool">📋 计划</span>
+          <span className="perm-tool"><Icon name="clipboard" />计划</span>
           <span className="perm-title">Claude 请求批准计划</span>
         </div>
         {planText ? (
@@ -1111,7 +1095,7 @@ export function PermCard({
     return (
       <div className="perm-card ask-card">
         <div className="perm-head">
-          <span className="perm-tool">❓ 需要你选择</span>
+          <span className="perm-tool"><Icon name="question" />需要你选择</span>
           {questions.length > 1 && <span className="perm-title">{questions.length} 个问题</span>}
           <span className={`ask-progress ${unanswered ? 'todo' : 'done'}`}>
             {unanswered ? `已作答 ${answered}/${questions.length}` : '全部已作答'}
@@ -1298,7 +1282,7 @@ export function PlanPanel({
   return (
     <div className="plan-panel">
       <div className="plan-head">
-        <span className="plan-title">📋 计划</span>
+        <span className="plan-title"><Icon name="clipboard" />计划</span>
         <span className={`plan-status ${phase}`}>{PLAN_PHASE_TEXT[phase]}</span>
       </div>
       {planText ? (
@@ -1801,7 +1785,7 @@ export const Message = memo(function Message({
   if (m.kind === 'user' && m.compactSummary) {
     return (
       <details className="think-block compact-summary">
-        <summary>📎 上下文续接摘要（压缩后由程序写入，非用户输入）</summary>
+        <summary><Icon name="paperclip" />上下文续接摘要（压缩后由程序写入，非用户输入）</summary>
         <div className="think-text">{m.text ?? ''}</div>
       </details>
     )
@@ -1809,7 +1793,7 @@ export const Message = memo(function Message({
   if (m.kind === 'user' && m.taskNotice) {
     return (
       <details className="think-block compact-summary">
-        <summary>🔔 后台任务通知（程序写入，非用户输入）</summary>
+        <summary><Icon name="bell" />后台任务通知（程序写入，非用户输入）</summary>
         <div className="think-text">{m.text ?? ''}</div>
       </details>
     )
@@ -1843,7 +1827,7 @@ export const Message = memo(function Message({
   if (m.apiError) {
     return (
       <div className="msg api-error" data-testid="api-error">
-        <div className="api-error-head">⚠ 模型后端报错</div>
+        <div className="api-error-head"><Icon name="alert" />模型后端报错</div>
         <div className="api-error-text">{m.text ?? ''}</div>
       </div>
     )
@@ -1866,7 +1850,7 @@ export const Message = memo(function Message({
             {/* P2B①：思考块（折叠，默认收起；redacted 显示占位） */}
             {m.thinking && (
               <details className="think-block">
-                <summary>💭 思考</summary>
+                <summary><Icon name="brain" />思考</summary>
                 <div className="think-text">{m.thinking}</div>
               </details>
             )}
@@ -1902,7 +1886,7 @@ const StreamBubble = memo(function StreamBubble({
         <div className="who">Claude</div>
         {dThinking && (
           <details className="think-block" open>
-            <summary>💭 思考中…</summary>
+            <summary><Icon name="brain" />思考中…</summary>
             <div className="think-text">{dThinking}</div>
           </details>
         )}
@@ -1947,7 +1931,7 @@ const RetryBubble = memo(function RetryBubble({ hint }: { hint: RetryHint }): JS
   return (
     <div className="msg retry-hint" data-testid="retry-hint" data-attempt={hint.attempt}>
       <div className="retry-head">
-        ⚠ 模型后端报错，正在自动重试 {hint.attempt}/{hint.maxRetries}
+        <Icon name="alert" />模型后端报错，正在自动重试 {hint.attempt}/{hint.maxRetries}
         {hint.delayMs > 0 && ` · 约 ${fmtWait(hint.delayMs)}后`}
       </div>
       {hint.message && (

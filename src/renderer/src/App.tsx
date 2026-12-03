@@ -2494,7 +2494,7 @@ export default function App(): JSX.Element {
             ) : (
               <div className="viewer viewer-empty">
                 <div className="viewer-empty-inner">
-                  <div className="viewer-empty-icon">📄</div>
+                  <div className="viewer-empty-icon"><Icon name="file" size={28} /></div>
                   <div>点文件树或对话里的文件路径<br />在此查看</div>
                 </div>
               </div>
@@ -2503,7 +2503,7 @@ export default function App(): JSX.Element {
         ) : (
           <div className="viewer viewer-empty" style={{ width: viewerWidth }}>
             <div className="viewer-empty-inner">
-              <div className="viewer-empty-icon">📄</div>
+              <div className="viewer-empty-icon"><Icon name="file" size={28} /></div>
               <div>先选一个会话<br />再浏览文件</div>
             </div>
           </div>
