@@ -1,6 +1,6 @@
 {
   "name": "cc2desk",
-  "version": "0.2.9",
+  "version": "0.2.10",
   "description": "A custom Claude Code desktop GUI: pretty frontend + thin backend driving the claude CLI",
   "main": "./out/main/index.js",
   "author": "cc2desk",
