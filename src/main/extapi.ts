@@ -72,6 +72,8 @@ export interface ExtApiInfo {
   port: number
   urls: string[]
   file: string
+  // 同一个 extapi.json 在 WSL 里的路径（/mnt/<盘符>/…；非 Windows = file；没在跑 → ''）
+  wslFile: string
   // 当前生效的令牌（没在跑 → ''）；fixedToken=false 表示这次是随机的、重启会变
   token: string
   fixedToken: boolean
@@ -86,6 +88,7 @@ export function extApiInfo(): ExtApiInfo {
     port,
     urls,
     file: server ? stateFile : '',
+    wslFile: server ? wslPath(stateFile) : '',
     token: server ? token : '',
     fixedToken: !!server && fixedToken,
     fixedPort: server ? fixedPort : 0,
@@ -228,10 +231,15 @@ function writeState(): void {
   }
 }
 
-// extapi.json 的正文。wslFile = 同一个文件在 WSL 里的路径（/mnt/<盘符>/…），WSL 里的程序直接读它。
+// Windows 路径 → 同一个文件在 WSL 里的路径（/mnt/<盘符>/…），WSL 里的程序直接读它。
+function wslPath(file: string): string {
+  return process.platform === 'win32' ? file.replace(/^([A-Za-z]):[\\/]/, (_m, d: string) => `/mnt/${d.toLowerCase()}/`).replace(/\\/g, '/') : file
+}
+
+// extapi.json 的正文。
 function stateBody(): string {
   const file = path.join(deps!.dataDir(), 'extapi.json')
-  const wslFile = process.platform === 'win32' ? file.replace(/^([A-Za-z]):[\\/]/, (_m, d: string) => `/mnt/${d.toLowerCase()}/`).replace(/\\/g, '/') : file
+  const wslFile = wslPath(file)
   return JSON.stringify({ port, token, pid: process.pid, urls, file, wslFile }, null, 2)
 }
 

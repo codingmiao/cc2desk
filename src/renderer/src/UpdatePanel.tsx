@@ -117,8 +117,8 @@ export function UpdatePanel({ state, onInstall }: { state: UpdateState | null; o
   const pct = st && st.total > 0 ? Math.min(100, Math.round((st.downloaded / st.total) * 100)) : 0
 
   return (
-    <div className="upd-panel">
-      <div className="upd-title">应用更新</div>
+    <div className="upd-panel set-group">
+      <div className="set-title">应用更新</div>
       <label>更新服务器地址（留空 = 默认 {defaultUrl || '未内置'}）</label>
       <input
         type="text"
@@ -130,7 +130,6 @@ export function UpdatePanel({ state, onInstall }: { state: UpdateState | null; o
           if (serverInput.trim() !== cfg.updateServer) save({ updateServer: serverInput.trim() })
         }}
       />
-      <div className="form-hint">任何静态文件服务都行：根下有 channels/&lt;通道&gt;.json 与 releases/。只接受内置公钥签过名的更新。</div>
       <div className="upd-row">
         <label className="upd-inline">
           通道
@@ -195,11 +194,9 @@ export function UpdatePanel({ state, onInstall }: { state: UpdateState | null; o
           </button>
         )}
       </div>
-      <div className="form-hint">
-        {st?.phase === 'manual'
-          ? '下载后解压、覆盖到安装目录即可（先退出 cc2desk；data 目录里的会话和设置会保留）。'
-          : '更新是增量的（只下载变化的文件）；安装前旧文件全部备份，新版本启动失败会自动回滚。'}
-      </div>
+      {st?.phase === 'manual' && (
+        <div className="form-hint">下载后解压、覆盖到安装目录即可（先退出 cc2desk；data 目录里的会话和设置会保留）。</div>
+      )}
     </div>
   )
 }

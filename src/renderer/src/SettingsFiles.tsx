@@ -289,8 +289,9 @@ export function SettingsFilesPanel(): JSX.Element {
   }
 
   return (
-    <div className="sfp-panel">
-      <label>配置文件（会话的 --settings 可直接选用；存在 {dir || '数据目录/settings-files'}）</label>
+    <div className="sfp-panel set-group">
+      <div className="set-title">会话配置文件</div>
+      <div className="form-hint">新建会话时 --settings 可以直接选用；存在 {dir || '数据目录/settings-files'}</div>
       <div className="sfp-list">
         {files === null ? (
           <span className="sfp-empty">读取中…</span>

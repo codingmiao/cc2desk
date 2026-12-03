@@ -36,6 +36,7 @@ import { findMemberSession } from './collabView'
 import type { CollabGroup, CollabMember } from '../../shared/collab'
 import { mergeMessages } from './merge'
 import { confirm } from './confirm'
+import ExtapiDoc, { type ExtapiInfo } from './ExtapiDoc'
 import { Icon } from './icons'
 
 // preload 暴露的 API（见 preload/index.ts）
@@ -85,17 +86,6 @@ function toRel(cwd: string, p: string): string | null {
   return null
 }
 
-// 外部接口的当前状态（main/extapi.ts extApiInfo）
-interface ExtapiInfo {
-  enabled: boolean
-  port: number
-  urls: string[]
-  file: string
-  token: string
-  fixedToken: boolean
-  fixedPort: number
-  fallback: boolean
-}
 
 export default function App(): JSX.Element {
   const [workspaces, setWorkspaces] = useState<Workspace[]>([])
@@ -695,6 +685,8 @@ export default function App(): JSX.Element {
   const [extapiErr, setExtapiErr] = useState('')
   const [extapiCopied, setExtapiCopied] = useState('')
   const [extapiInfo, setExtapiInfo] = useState<ExtapiInfo | null>(null)
+  // 设置弹窗里「外部接口 → 详情」的说明窗（盖在设置弹窗上面）
+  const [showExtapiDoc, setShowExtapiDoc] = useState(false)
   const loadExtapiInfo = () =>
     api
       .extapiInfo()
@@ -2704,194 +2696,208 @@ export default function App(): JSX.Element {
       )}
       {showSettings && (
         <div className="modal-backdrop" onClick={() => setShowSettings(false)}>
-          <div className="modal" onClick={(e) => e.stopPropagation()}>
+          <div className="modal settings-modal" onClick={(e) => e.stopPropagation()}>
             <h3>设置</h3>
-            <label>会话列表轮询间隔（毫秒，最小 1000）</label>
-            <input
-              type="number"
-              min={1000}
-              step={500}
-              value={refreshMsInput}
-              onChange={(e) => setRefreshMsInput(e.target.value)}
-            />
-            <div className="form-hint">
-              自动轮询只重读运行中的会话（死会话吃缓存）；改完立即生效。
-            </div>
-            <label>默认显示模式（会话没单独设模式时，打开 / 新建按它来）</label>
-            <select
-              value={defaultModeInput}
-              onChange={(e) => setDefaultModeInput(e.target.value as 'tui' | 'visual')}
-            >
-              <option value="tui">终端</option>
-              <option value="visual">内置</option>
-            </select>
-            <div className="form-hint">
-              每个会话可在右上角 终端 / 内置 切换里单独设，切换即记住（下次打开沿用）。
-            </div>
-            <label>WSL 监听用户（会话列表会读这些用户下的会话；留空 = 只默认用户）</label>
-            <div className="wsl-users">
-              {wslUsers.map((u) => (
-                <span key={u} className="wsl-user-chip">
-                  {u}
-                  <button
-                    className="wsl-user-x"
-                    title="移除"
-                    onClick={() => setWslUsers((prev) => prev.filter((x) => x !== u))}
-                  >
-                    ✕
-                  </button>
-                </span>
-              ))}
-              {wslUsers.length === 0 && <span className="wsl-users-empty">（无，仅默认用户）</span>}
-            </div>
-            <div className="wsl-user-add">
+            {/* 正文自己滚；取消 / 保存在底下的固定区，滚到哪都看得见 */}
+            <div className="set-body">
+              <section className="set-group">
+                <div className="set-title">会话</div>
+              <label>列表轮询间隔（毫秒，最小 1000）</label>
               <input
-                value={newWslUser}
-                onChange={(e) => setNewWslUser(e.target.value)}
-                placeholder="如 root"
-                onKeyDown={(e) => {
-                  if (e.key === 'Enter' && newWslUser.trim()) {
-                    const v = newWslUser.trim()
-                    if (!wslUsers.includes(v)) setWslUsers((prev) => [...prev, v])
-                    setNewWslUser('')
-                  }
-                }}
+                type="number"
+                min={1000}
+                step={500}
+                value={refreshMsInput}
+                onChange={(e) => setRefreshMsInput(e.target.value)}
               />
-              <button
-                className="btn"
-                disabled={!newWslUser.trim() || wslUsers.includes(newWslUser.trim())}
-                onClick={() => {
-                  const v = newWslUser.trim()
-                  if (v && !wslUsers.includes(v)) setWslUsers((prev) => [...prev, v])
-                  setNewWslUser('')
-                }}
+              <div className="form-hint">
+                自动轮询只重读运行中的会话（死会话吃缓存）；改完立即生效。
+              </div>
+              <label>默认显示模式（会话没单独设模式时，打开 / 新建按它来）</label>
+              <select
+                value={defaultModeInput}
+                onChange={(e) => setDefaultModeInput(e.target.value as 'tui' | 'visual')}
               >
-                添加
-              </button>
-            </div>
-            <label>ClawdMochi 桌面状态灯（把会话状态发给局域网里的小固件）</label>
-            <div className="mochi-row">
-              <label className="mochi-on">
+                <option value="tui">终端</option>
+                <option value="visual">内置</option>
+              </select>
+              <div className="form-hint">
+                每个会话可在右上角 终端 / 内置 切换里单独设，切换即记住（下次打开沿用）。
+              </div>
+              </section>
+              <section className="set-group">
+                <div className="set-title">WSL</div>
+              <label>监听用户（会话列表会读这些用户下的会话；留空 = 只默认用户）</label>
+              <div className="wsl-users">
+                {wslUsers.map((u) => (
+                  <span key={u} className="wsl-user-chip">
+                    {u}
+                    <button
+                      className="wsl-user-x"
+                      title="移除"
+                      onClick={() => setWslUsers((prev) => prev.filter((x) => x !== u))}
+                    >
+                      ✕
+                    </button>
+                  </span>
+                ))}
+                {wslUsers.length === 0 && <span className="wsl-users-empty">（无，仅默认用户）</span>}
+              </div>
+              <div className="wsl-user-add">
                 <input
-                  type="checkbox"
-                  checked={mochiOnInput}
-                  onChange={(e) => {
-                    setMochiOnInput(e.target.checked)
-                    setMochiTest(null)
+                  value={newWslUser}
+                  onChange={(e) => setNewWslUser(e.target.value)}
+                  placeholder="如 root"
+                  onKeyDown={(e) => {
+                    if (e.key === 'Enter' && newWslUser.trim()) {
+                      const v = newWslUser.trim()
+                      if (!wslUsers.includes(v)) setWslUsers((prev) => [...prev, v])
+                      setNewWslUser('')
+                    }
                   }}
-                />
-                开启
-              </label>
-              <input
-                value={mochiUrlInput}
-                onChange={(e) => {
-                  setMochiUrlInput(e.target.value)
-                  setMochiTest(null)
-                }}
-                placeholder="设备地址，如 http://192.168.1.20/"
-                disabled={!mochiOnInput}
-              />
-              <button
-                className="btn"
-                disabled={!mochiUrlInput.trim()}
-                onClick={() => {
-                  setMochiTest({ ok: true, msg: '连接中…' })
-                  api
-                    .mochiTest(mochiUrlInput)
-                    .then((r: { ok: boolean; error?: string; state?: unknown }) => {
-                      setMochiTest(
-                        r.ok
-                          ? { ok: true, msg: `连接正常（画面 ${String((r.state as { view?: unknown })?.view ?? '?')}）` }
-                          : { ok: false, msg: `连不上：${r.error ?? ''}` }
-                      )
-                    })
-                    .catch((e: any) => setMochiTest({ ok: false, msg: String(e?.message ?? e) }))
-                }}
-              >
-                测试
-              </button>
-            </div>
-            <div className="form-hint">
-              都空闲 → sleep；有跑完没看的 → done；有等你确认没看的 → waiting（优先）；有在跑的 → coding。
-              只发 /event，1 秒超时、失败即丢，不影响会话。
-            </div>
-            {mochiTest && (
-              <div className={`form-hint mochi-test-msg ${mochiTest.ok ? 'ok' : 'err'}`}>{mochiTest.msg}</div>
-            )}
-            <SettingsFilesPanel />
-            <label className="mochi-on extapi-on">
-              <input
-                type="checkbox"
-                checked={extapiInput}
-                onChange={(e) => setExtapiInput(e.target.checked)}
-                data-testid="settings-extapi"
-              />
-              外部接口（让本机 / WSL 里的程序通过本地 HTTP 给内置会话发消息、取回答）
-            </label>
-            <div className="extapi-grid">
-              <span>固定端口</span>
-              <input
-                data-testid="settings-extapi-port"
-                value={extapiPortInput}
-                onChange={(e) => setExtapiPortInput(e.target.value)}
-                placeholder="留空 = 每次启动随机"
-                inputMode="numeric"
-                spellCheck={false}
-              />
-              <span>令牌</span>
-              <div className="extapi-tok">
-                <input
-                  data-testid="settings-extapi-token"
-                  type="text"
-                  value={extapiTokenInput}
-                  onChange={(e) => setExtapiTokenInput(e.target.value)}
-                  placeholder="留空 = 每次启动随机"
-                  spellCheck={false}
-                  autoComplete="off"
                 />
                 <button
                   className="btn"
-                  title="生成一个随机令牌填进去（固定下来，重启不变）"
-                  onClick={() => setExtapiTokenInput(Array.from(crypto.getRandomValues(new Uint8Array(16))).map((b) => b.toString(16).padStart(2, '0')).join(''))}
+                  disabled={!newWslUser.trim() || wslUsers.includes(newWslUser.trim())}
+                  onClick={() => {
+                    const v = newWslUser.trim()
+                    if (v && !wslUsers.includes(v)) setWslUsers((prev) => [...prev, v])
+                    setNewWslUser('')
+                  }}
                 >
-                  生成
+                  添加
                 </button>
               </div>
-            </div>
-            <div className="form-hint" data-testid="settings-extapi-info">
-              {extapiInput
-                ? extapiInfo?.enabled
-                  ? '下面是当前生效的地址和令牌，调用时带 Authorization: Bearer。改了端口保存后服务会重启。'
-                  : '保存后启动。'
-                : '关闭：不起服务，外部程序发来的消息一律连不上。'}
-            </div>
-            {extapiInput && extapiInfo?.enabled && (
-              <div className="extapi-cur">
-                <div>
-                  <span>地址</span>
-                  <code data-testid="settings-extapi-url">{extapiInfo.urls.join('\n')}</code>
-                  <button className="btn" data-testid="settings-extapi-copy-url" onClick={() => extapiCopy('url', extapiInfo.urls[0] || '')}>
-                    {extapiCopied === 'url' ? '已复制' : '复制'}
-                  </button>
-                </div>
-                {extapiInfo.fallback && <div className="mochi-test-msg err">固定端口 {extapiInfo.fixedPort} 被占用，这次用的是随机端口。</div>}
-                <div>
-                  <span>令牌</span>
-                  <code data-testid="settings-extapi-token-cur">{extapiInfo.token}</code>
-                  <button className="btn" data-testid="settings-extapi-copy-token" onClick={() => extapiCopy('token', extapiInfo.token)}>
-                    {extapiCopied === 'token' ? '已复制' : '复制'}
-                  </button>
-                </div>
-                {!extapiInfo.fixedToken && <div className="form-hint">这个令牌是本次启动随机生成的，重启 cc2desk 会变；想固定下来就在上面填一个。</div>}
+              </section>
+              <section className="set-group">
+                <div className="set-title">ClawdMochi 桌面状态灯</div>
+              <div className="mochi-row">
+                <label className="mochi-on">
+                  <input
+                    type="checkbox"
+                    checked={mochiOnInput}
+                    onChange={(e) => {
+                      setMochiOnInput(e.target.checked)
+                      setMochiTest(null)
+                    }}
+                  />
+                  开启
+                </label>
+                <input
+                  value={mochiUrlInput}
+                  onChange={(e) => {
+                    setMochiUrlInput(e.target.value)
+                    setMochiTest(null)
+                  }}
+                  placeholder="设备地址，如 http://192.168.1.20/"
+                  disabled={!mochiOnInput}
+                />
+                <button
+                  className="btn"
+                  disabled={!mochiUrlInput.trim()}
+                  onClick={() => {
+                    setMochiTest({ ok: true, msg: '连接中…' })
+                    api
+                      .mochiTest(mochiUrlInput)
+                      .then((r: { ok: boolean; error?: string; state?: unknown }) => {
+                        setMochiTest(
+                          r.ok
+                            ? { ok: true, msg: `连接正常（画面 ${String((r.state as { view?: unknown })?.view ?? '?')}）` }
+                            : { ok: false, msg: `连不上：${r.error ?? ''}` }
+                        )
+                      })
+                      .catch((e: any) => setMochiTest({ ok: false, msg: String(e?.message ?? e) }))
+                  }}
+                >
+                  测试
+                </button>
               </div>
-            )}
+              {mochiTest && (
+                <div className={`form-hint mochi-test-msg ${mochiTest.ok ? 'ok' : 'err'}`}>{mochiTest.msg}</div>
+              )}
+              </section>
+              <SettingsFilesPanel />
+              <section className="set-group">
+                {/* 大标题本身就是开关：勾上 = 开 */}
+                <div className="set-title set-title-row">
+                  <label className="set-switch">
+                    <input
+                      type="checkbox"
+                      checked={extapiInput}
+                      onChange={(e) => setExtapiInput(e.target.checked)}
+                      data-testid="settings-extapi"
+                    />
+                    外部接口
+                  </label>
+                  <button className="extapi-link" onClick={() => setShowExtapiDoc(true)} data-testid="settings-extapi-doc">
+                    详情
+                  </button>
+                </div>
+              <div className="extapi-grid">
+                <span>固定端口</span>
+                <input
+                  data-testid="settings-extapi-port"
+                  value={extapiPortInput}
+                  onChange={(e) => setExtapiPortInput(e.target.value)}
+                  placeholder="留空 = 每次启动随机"
+                  inputMode="numeric"
+                  spellCheck={false}
+                />
+                <span>令牌</span>
+                <div className="extapi-tok">
+                  <input
+                    data-testid="settings-extapi-token"
+                    type="text"
+                    value={extapiTokenInput}
+                    onChange={(e) => setExtapiTokenInput(e.target.value)}
+                    placeholder="留空 = 每次启动随机"
+                    spellCheck={false}
+                    autoComplete="off"
+                  />
+                  <button
+                    className="btn"
+                    title="生成一个随机令牌填进去（固定下来，重启不变）"
+                    onClick={() => setExtapiTokenInput(Array.from(crypto.getRandomValues(new Uint8Array(16))).map((b) => b.toString(16).padStart(2, '0')).join(''))}
+                  >
+                    生成
+                  </button>
+                </div>
+              </div>
+              {(extapiInput ? !extapiInfo?.enabled : true) && (
+                <div className="form-hint" data-testid="settings-extapi-info">
+                  {extapiInput ? '保存后启动。' : '关闭：不起服务，外部程序发来的消息一律连不上。'}
+                </div>
+              )}
+              {extapiInput && extapiInfo?.enabled && (
+                <div className="extapi-cur">
+                  <div>
+                    <span>地址</span>
+                    <code data-testid="settings-extapi-url">{extapiInfo.urls.join('\n')}</code>
+                    <button className="btn" data-testid="settings-extapi-copy-url" onClick={() => extapiCopy('url', extapiInfo.urls[0] || '')}>
+                      {extapiCopied === 'url' ? '已复制' : '复制'}
+                    </button>
+                  </div>
+                  {extapiInfo.fallback && <div className="mochi-test-msg err">固定端口 {extapiInfo.fixedPort} 被占用，这次用的是随机端口。</div>}
+                  <div>
+                    <span>令牌</span>
+                    <code data-testid="settings-extapi-token-cur">{extapiInfo.token}</code>
+                    <button className="btn" data-testid="settings-extapi-copy-token" onClick={() => extapiCopy('token', extapiInfo.token)}>
+                      {extapiCopied === 'token' ? '已复制' : '复制'}
+                    </button>
+                  </div>
+                  {!extapiInfo.fixedToken && <div className="form-hint">这个令牌是本次启动随机生成的，重启 cc2desk 会变；想固定下来就在上面填一个。</div>}
+                </div>
+              )}
+              </section>
+              <UpdatePanel state={update} onInstall={() => api.updateInstall()} />
+            </div>
+            {/* 保存被拦下的原因贴着按钮显示，不会因为正文滚走了而看不见 */}
             {extapiErr && (
-              <div className="form-hint mochi-test-msg err" data-testid="settings-extapi-error">
+              <div className="form-hint mochi-test-msg err set-err" data-testid="settings-extapi-error">
                 {extapiErr}
               </div>
             )}
-            <UpdatePanel state={update} onInstall={() => api.updateInstall()} />
-            <div className="actions">
+            <div className="actions set-actions">
               <button className="btn" onClick={() => setShowSettings(false)}>
                 取消
               </button>
@@ -2945,6 +2951,7 @@ export default function App(): JSX.Element {
           </div>
         </div>
       )}
+      {showSettings && showExtapiDoc && <ExtapiDoc info={extapiInfo} onClose={() => setShowExtapiDoc(false)} />}
       {showScheduler && <SchedulerPanel onClose={() => setShowScheduler(false)} />}
       {showCollab && (
         <CollabPanel
