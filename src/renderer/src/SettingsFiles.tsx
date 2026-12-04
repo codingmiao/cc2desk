@@ -285,7 +285,8 @@ export function SettingsFilesPanel(): JSX.Element {
     setNameErr('')
     setNewName('')
     setCreating(false)
-    setEditing({ name, raw: '{\n  "env": {}\n}\n' })
+    // 新建自带两个默认值（压缩窗口 / 最大输出）；可视化页签里清空即删除，改别的值即覆盖
+    setEditing({ name, raw: JSON.stringify({ env: { [FORM_KEYS.compactWindow]: '131072', [FORM_KEYS.maxOutputTokens]: '32768' } }, null, 2) + '\n' })
   }
 
   return (
