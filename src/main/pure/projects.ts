@@ -84,6 +84,60 @@ export function parseHead(text: string): { title: string; cwd?: string } {
 // 手动刷新 / 变更后（poll=false）全量重读并重建缓存。
 // 死会话的字段在进程死后就冻结了，所以缓存值一直有效，直到文件被删（readdir 不再列出）或会话重新变 live（重读覆盖）。
 const deadCache = new Map<string, Omit<SessionMeta, 'live'>>()
+// 上次读到的完整 sidecar 原文（key 同 deadCache）。sidecar 读出错 / 内容不完整时回退到它，
+// 原因见 settleMeta。
+const deadSide = new Map<string, string>()
+
+type DeadMeta = Omit<SessionMeta, 'live'>
+
+// sidecar 文本是否完整：正在写的半个文件、被截断的降级读取都不算。
+function sidecarOk(text: string): boolean {
+  try {
+    const o = JSON.parse(text)
+    return !!o && typeof o === 'object'
+  } catch {
+    return false
+  }
+}
+
+// 一次全量读之后落缓存。headOk / sideOk = false 表示"该读到却没读到"：jsonl 在但读头失败，
+// sidecar 读出错或内容不完整（WSL 的 UNC 9P 共享会偶发出错，降级列举也可能漏文件）。
+// 这种降级结果以前照样进缓存：没有 sidecar 被算成"没设过"，显示模式 / 自定义标题 / 预算在列表里
+// 凭空消失，而死会话的缓存只会在手动刷新或重新变 live 时才重建 —— 设过"内置"的会话就被按默认
+// 模式当终端打开。现在：读全了才覆盖缓存；降级时有旧缓存就沿用旧的（这次确实读到的部分覆盖上去），
+// 没有就返回降级结果但不缓存，下轮轮询重试。
+function settleMeta(full: string, meta: DeadMeta, headOk: boolean, sideOk: boolean, side: string | null): DeadMeta {
+  if (headOk && sideOk) {
+    deadCache.set(full, meta)
+    if (side === null) deadSide.delete(full)
+    else deadSide.set(full, side)
+    return meta
+  }
+  const prev = deadCache.get(full)
+  if (!prev) return meta
+  const merged: DeadMeta = { ...prev, mtime: meta.mtime || prev.mtime, size: meta.size || prev.size }
+  // sidecar：这次读全了就按这次的（含"确实没有 sidecar"）；读失败就按上次读到的完整原文；都没有就不动
+  if (sideOk || side !== null) {
+    const c = side === null ? {} : parseSidecar(side)
+    merged.title = c.title ?? (headOk ? meta.title : prev.title)
+    merged.extraArgs = c.extraArgs
+    merged.settingsPath = c.settingsPath
+    merged.fullPermissions = c.fullPermissions
+    merged.maxBudgetUsd = c.maxBudgetUsd
+    merged.mode = c.mode
+    merged.side = c.side
+  }
+  return merged
+}
+
+// sidecar 被改写 / 删除之后调用（saveMetaPure / deleteSessionPure）：丢掉这条会话的缓存，
+// 下一次列举（哪怕是轮询）重新读盘。否则没在运行的会话会一直按旧 sidecar 显示，
+// 直到它重新变 live 或手动刷新。
+export function forgetSession(workspaceDir: string, sessionId: string): void {
+  const full = path.join(workspaceDir, sessionId + '.jsonl')
+  deadCache.delete(full)
+  deadSide.delete(full)
+}
 
 // 一条会话的 meta（live 由调用方补）。head / side 是 jsonl 头部与 sidecar 的文本，
 // null = 没读到（文件没了 / 无权限）——能算多少算多少，与"stat 成功、读头失败"的老行为一致。
@@ -147,6 +201,7 @@ export async function listSessionsIn(
       out.push({ ...deadCache.get(full)!, live: false, host, wslUser })
       continue
     }
+    const prevSide = deadSide.get(full) ?? null
     let mtime = 0
     let size = 0
     let head: string | null = null
@@ -163,13 +218,25 @@ export async function listSessionsIn(
     } catch {
       /* ignore */
     }
+    // sidecar：不存在 = 真没有；读出错 / 内容不完整 = 这次没读到，回退到上次读到的完整原文
+    let sideOk = true
     try {
-      side = await fs.readFile(sidecarPath(dir, sessionId), 'utf8')
-    } catch {
-      side = null // 没有 sidecar / 读不到 → 用 jsonl 推导
+      const text = await fs.readFile(sidecarPath(dir, sessionId), 'utf8')
+      if (sidecarOk(text)) side = text
+      else {
+        sideOk = false
+        side = prevSide
+      }
+    } catch (e: any) {
+      if (e?.code === 'ENOENT') side = null
+      else {
+        sideOk = false
+        side = prevSide
+      }
     }
-    const meta = buildMeta(sessionId, mtime, size, host, wslUser, head, side)
-    deadCache.set(full, meta)
+    // jsonl 在（stat 到了）却读不了头 = 这次没读到
+    const headOk = head !== null || mtime === 0
+    const meta = settleMeta(full, buildMeta(sessionId, mtime, size, host, wslUser, head, side), headOk, sideOk, side)
     out.push({ ...meta, live })
   }
   out.sort((a, b) => b.mtime - a.mtime)
@@ -228,9 +295,23 @@ export function listWorkspacesFromDump(
       continue
     }
     const sideRel = `${e.dir}/${sessionId}.cc2desk.json`
-    const side = entries.some((x) => x.dir === e.dir && x.file === `${sessionId}.cc2desk.json`) ? texts.get(sideRel) ?? null : null
-    const meta = buildMeta(sessionId, e.mtime, e.size, host, wslUser, texts.get(rel) ?? null, side)
-    deadCache.set(full, meta)
+    // 清单里有这个 sidecar 却没取回文本（或取回的不完整）= 这次没读到，回退到上次的完整原文
+    const sideListed = entries.some((x) => x.dir === e.dir && x.file === `${sessionId}.cc2desk.json`)
+    const sideText = sideListed ? texts.get(sideRel) : undefined
+    let side = sideText ?? null
+    let sideOk = true
+    if (sideListed && (sideText === undefined || !sidecarOk(sideText))) {
+      sideOk = false
+      side = deadSide.get(full) ?? null
+    }
+    const headText = texts.get(rel) ?? null
+    const meta = settleMeta(
+      full,
+      buildMeta(sessionId, e.mtime, e.size, host, wslUser, headText, side),
+      headText !== null || e.mtime === 0,
+      sideOk,
+      side
+    )
     const list = byDir.get(e.dir) ?? []
     list.push({ ...meta, live })
     byDir.set(e.dir, list)

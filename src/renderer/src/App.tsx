@@ -584,16 +584,23 @@ export default function App(): JSX.Element {
         })
         .catch(() => {})
     }
+    // 先把"内置"落盘，再去读历史：读历史要等（大会话 / WSL / SSH 冷启动），之前是读完才存，
+    // 这中间出错或关掉应用，这次切换就没记上，下次点开又按旧模式进终端。
+    if (sel.sessionId) api.saveMeta(sel.wsDir, sel.sessionId, { mode: 'visual' }, sel.host, sel.wslUser, sel.sshHost)
+    // 读历史失败（远端没连上等）不能挡住切换：模式照样切过去，消息区空着。
     if (sel.sessionId) {
-      setMessages(
-        await api.readHistory(sel.wsDir, sel.sessionId, sel.host, sel.wslUser, HISTORY_RENDER_CAP, sel.sshHost)
-      )
+      let hist: ChatMessage[] = []
+      try {
+        hist = await api.readHistory(sel.wsDir, sel.sessionId, sel.host, sel.wslUser, HISTORY_RENDER_CAP, sel.sshHost)
+      } catch {
+        /* 切换本身不受影响 */
+      }
+      setMessages(hist)
     } else {
       setMessages([])
     }
     // 更新 selection.mode → 驱动 currentIsTerminal（显示模式切到内置）
     setSelection((p) => (p ? { ...p, mode: 'visual' } : p))
-    if (sel.sessionId) api.saveMeta(sel.wsDir, sel.sessionId, { mode: 'visual' }, sel.host, sel.wslUser, sel.sshHost)
   }, [isSessionLive, sessionState])
 
   // 把 tool_use + tool_result 合并成工具卡片（历史与实时流都走这里）
@@ -1476,12 +1483,14 @@ export default function App(): JSX.Element {
               adoptDraft(id)
               setSelection(upd)
             }
-            // 与 Windows/WSL 可视化新建对齐：持久化额外参数 / settings / 全权限 / 预算到 sidecar
-            if (selObj.extraArgs?.length || selObj.settingsPath || selObj.fullPermissions || selObj.maxBudgetUsd) {
+            // 与 Windows/WSL 可视化新建对齐：持久化额外参数 / settings / 全权限 / 预算到 sidecar。
+            // mode 一并落（见下方可视化新建的说明）。
+            {
               api.saveMeta(
                 cwd.replace(/[^a-zA-Z0-9]/g, '-'),
                 id,
                 {
+                  mode: 'visual',
                   ...(selObj.extraArgs?.length ? { extraArgs: selObj.extraArgs } : {}),
                   ...(selObj.settingsPath ? { settingsPath: selObj.settingsPath } : {}),
                   ...(selObj.fullPermissions ? { fullPermissions: true } : {}),
@@ -1526,12 +1535,15 @@ export default function App(): JSX.Element {
               }
               // 持久化 extraArgs + settingsPath + fullPermissions + maxBudgetUsd 到 sidecar（下次开启带上）。
               // 与 TUI 新建路径（ptyAdopt 后 saveMeta）对齐：可视化新建此前漏存，重开会话会丢预算/全权限。
-              if (selObj.extraArgs?.length || selObj.settingsPath || selObj.fullPermissions || selObj.maxBudgetUsd) {
+              // mode 也落：内置里建的会话记成"内置"。id 在这里就回填了，首条消息那条兜底（要求还没有 id）
+              // 走不到，以前这种会话从来不存 mode —— 应用默认模式之后改成终端时，它们重开就进终端。
+              {
                 const wsDir = cwd.replace(/[^a-zA-Z0-9]/g, '-')
                 api.saveMeta(
                   wsDir,
                   id,
                   {
+                    mode: 'visual',
                     ...(selObj.extraArgs?.length ? { extraArgs: selObj.extraArgs } : {}),
                     ...(selObj.settingsPath ? { settingsPath: selObj.settingsPath } : {}),
                     ...(selObj.fullPermissions ? { fullPermissions: true } : {}),

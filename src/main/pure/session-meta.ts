@@ -6,7 +6,7 @@ import { promises as fs } from 'fs'
 import { randomUUID } from 'crypto'
 import path from 'path'
 import { normalizeSettingsPathValue } from './settings-args'
-import { readHead, sidecarPath, readSessionMeta, type SidecarMeta } from './projects'
+import { readHead, sidecarPath, readSessionMeta, forgetSession, type SidecarMeta } from './projects'
 
 export interface SessionMetaPatch {
   title?: string
@@ -78,12 +78,16 @@ export async function saveMetaPure(workspaceDir: string, sessionId: string, meta
     } catch {
       /* 没有 sidecar 就忽略 */
     }
+    forgetSession(workspaceDir, sessionId)
     return
   }
   // 全新 cwd 的 projects 子目录可能还没被 CLI 建出来（jsonl 稍后才落盘）→ 先确保目录存在，
   // 否则 writeFile 会 ENOENT（新建会话首条消息即 saveMeta 的场景）。
   await fs.mkdir(workspaceDir, { recursive: true })
   await fs.writeFile(p, JSON.stringify(next, null, 2), 'utf8')
+  // 列举缓存里这条会话的 meta 是按旧 sidecar 算的：丢掉，下一轮轮询重读（否则没在运行的会话
+  // 一直显示旧值，直到手动刷新或重新变 live）。
+  forgetSession(workspaceDir, sessionId)
 }
 
 // 重命名会话（空串 = 清除，回落到 jsonl 推导标题）。
@@ -133,5 +137,6 @@ export async function copySessionPure(
   const { title: _drop, ...inherit } = cur
   void _drop
   await fs.writeFile(sidecarPath(workspaceDir, newId), JSON.stringify({ ...inherit, title: `${base}（副本）` }, null, 2), 'utf8')
+  forgetSession(workspaceDir, newId)
   return newId
 }
