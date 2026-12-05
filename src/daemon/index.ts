@@ -341,8 +341,9 @@ async function setSessionModel(sessionId: string, model: string): Promise<void> 
 async function setSessionPermissionMode(sessionId: string, mode: string): Promise<void> {
   const s = sessions.get(sessionId)
   if (!s?.q || !s.settings) throw new Error('会话不在线')
-  await s.q.setPermissionMode(mode as Parameters<Query['setPermissionMode']>[0])
-  s.settings.permissionMode = mode
+  // SDK ≥ 0.3.329 回传实际生效的模式（同 main/claude.ts）；旧 SDK 返回 undefined → 按请求值记
+  const r = await s.q.setPermissionMode(mode as Parameters<Query['setPermissionMode']>[0])
+  s.settings.permissionMode = r?.mode ?? mode
   emitSettings(s)
 }
 
