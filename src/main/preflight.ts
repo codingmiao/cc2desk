@@ -11,6 +11,7 @@ import { execFile } from 'child_process'
 import type { HostKind } from '../shared/types'
 import { encodeCwd } from './storage'
 import { wslDistro, wslExecAsUser, shQuote, toLinuxPath } from './wsl'
+import { resolveWinPath } from './files'
 
 export interface PreflightIssue {
   // 机器可读的类别：cwd_missing / cwd_notdir / no_distro / wsl_user / home / claude_missing /
@@ -284,11 +285,24 @@ async function checkWsl(p: PreflightInput): Promise<PreflightResult> {
   }
   const st = kv.get('settings')
   if (st && p.settingsPath?.trim()) issues.push(...settingsIssues(st !== 'missing', undefined, p.settingsPath.trim()))
-  if (st === 'ok') {
+  // JSON 校验只认"读到了内容但解析失败"：读不到（UNC 共享故障、无权限）不下结论。
+  // 路径是 Windows 盘上的文件（cc2desk 管理的配置文件、或 /mnt/<盘>/...）时直接读原生路径：
+  // 经 UNC 走 //wsl.localhost/<distro>/mnt/<盘>/... 会 EPERM（drvfs 不许经 9P 访问），
+  // 以前这个 EPERM 被当成"不是合法的 JSON"报出来。
+  const shownSettings = p.settingsPath?.trim() ?? ''
+  if (st === 'ok' && shownSettings) {
+    let text = ''
     try {
-      JSON.parse(fs.readFileSync(`//wsl.localhost/${distro}${settings}`, 'utf8'))
+      text = fs.readFileSync(await resolveWinPath(cwd, shownSettings), 'utf8')
     } catch {
-      issues.push({ code: 'settings_invalid', fatal: false, message: `settings 文件不是合法的 JSON：${p.settingsPath}`, hint: '修正后再启动，否则 claude 会报错退出。' })
+      /* 读不到：不下结论 */
+    }
+    if (text) {
+      try {
+        JSON.parse(text)
+      } catch {
+        issues.push({ code: 'settings_invalid', fatal: false, message: `settings 文件不是合法的 JSON：${p.settingsPath}`, hint: '修正后再启动，否则 claude 会报错退出。' })
+      }
     }
   }
   if (!kv.has('cfgenv') && !kv.has('cfgfile'))
