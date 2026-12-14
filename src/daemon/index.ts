@@ -47,7 +47,7 @@ import { autoAnswerDecision } from '../shared/auto-answer'
 import { InputPump, StreamAssembler, holdIfQueued as holdIfQueuedPure, isToolResultOnly, noteQueued, onPromptStarted, queuedTurnStarted, releaseQueuedHold } from '../main/pure/stream'
 import { TaskStateTracker } from '../main/pure/task-state'
 import { extractSettingsArg } from '../main/pure/settings-args'
-import { readHistory, readUserInputs, listCommands, listWorkspacesIn, projectsRoot } from '../main/pure/projects'
+import { readHistory, readHistoryOmitted, readUserInputs, listCommands, listWorkspacesIn, projectsRoot } from '../main/pure/projects'
 import {
   readFilePure,
   readImagePure,
@@ -1085,12 +1085,22 @@ async function handleRequest(req: RemoteRequest): Promise<void> {
     case 'readHistory': {
       const opts = dirArgs('readHistory', args)
       const tail = typeof args['tail'] === 'number' ? args['tail'] : undefined
-      respond(id, await readHistory(opts.sessionId, path.join(projectsRoot(), opts.dir), tail))
+      // lazyTotal：横幅数字没数出来先返回（旧客户端不传 → 数完再返回）
+      const lazy = args['lazyTotal'] === true
+      respond(id, await readHistory(opts.sessionId, path.join(projectsRoot(), opts.dir), tail, { lazyTotal: lazy }))
       return
     }
-    case 'readUserInputs':
-      respond(id, await readUserInputs(path.join(projectsRoot(), dirArgs('readUserInputs', args).dir)))
+    // readHistory(tail) 的横幅数字（客户端先拿到不带数字的横幅，随后用它在后台数完再取）
+    case 'historyOmitted':
+      respond(id, await readHistoryOmitted(dirArgs('historyOmitted', args).sessionId, path.join(projectsRoot(), dirArgs('historyOmitted', args).dir)))
       return
+    case 'readUserInputs': {
+      // sessionId 可选：传了必须合法，这个会话自己的输入排到最前
+      const sid = args['sessionId']
+      if (sid !== undefined && !/^[A-Za-z0-9_-]+$/.test(String(sid))) throw new Error('readUserInputs 的 sessionId 非法')
+      respond(id, await readUserInputs(path.join(projectsRoot(), dirArgs('readUserInputs', args).dir), undefined, undefined, sid === undefined ? undefined : String(sid)))
+      return
+    }
     case 'listCommands':
       respond(id, await listCommands(cwdArg(op, args)))
       return

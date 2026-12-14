@@ -833,7 +833,7 @@ export function startSessionIdle(opts: StartSessionOpts, emit: (e: LiveEvent) =>
   if (opts.resumeId && sessions.has(opts.resumeId)) return Promise.resolve(opts.resumeId)
   if (opts.host !== 'windows') {
     return remoteStartSessionIdle(opts, emit).catch((e) => {
-      emit({ type: 'error', sessionId: opts.resumeId ?? 'pending', message: e instanceof Error ? e.message : String(e) })
+      emit({ type: 'error', sessionId: opts.resumeId ?? 'pending', message: e instanceof Error ? e.message : String(e), stage: 'start' })
       throw e
     })
   }
@@ -889,7 +889,21 @@ export function startSessionIdle(opts: StartSessionOpts, emit: (e: LiveEvent) =>
       // resume：id 已知，立即 resolve（不等 priming；priming init 只是补 settings）
       if (opts.resumeId) resolve(opts.resumeId)
       // 新会话：init 回填真实 id 后 resolve（runMessageLoop 的 resolveId）
-      void runMessageLoop(s, resolve, reject)
+      void runMessageLoop(
+        s,
+        resolve,
+        opts.resumeId
+          ? (e) => {
+              // 续接：promise 上面已经 resolve 了，这里的 reject 没人接。进程在 init 之前就没了
+              // （settings 文件没了 / 记录坏了 / exe 起不来）如果不发事件，界面毫无提示——
+              // 点开只是没有绿点，要到发消息才报错。按「启动失败」发 error（stage 标记：渲染层翻成人话）。
+              // 用户自己杀的不算（killSession 先把 status 置 stopped，进程随后才退）。
+              if (s.status === 'stopped') return
+              const msg = e instanceof Error ? e.message : String(e)
+              s.emit({ type: 'error', sessionId: s.id, message: msg, stage: 'start' })
+            }
+          : reject
+      )
     })()
   })
 }

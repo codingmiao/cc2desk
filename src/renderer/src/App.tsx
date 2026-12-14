@@ -92,6 +92,21 @@ export default function App(): JSX.Element {
   const [workspaces, setWorkspaces] = useState<Workspace[]>([])
   const [selection, setSelection] = useState<Selection | null>(null)
   const [messages, setMessages] = useState<ChatMessage[]>([])
+  // messages 里装的是哪个会话的消息（'' = 空的）。切会话时据此判断要不要先撤下旧内容、重读。
+  const shownSidRef = useRef('')
+  // 每个会话历史读取的序号：await 期间又切走、或又发起了一次读取，晚到的旧结果作废。
+  const histSeqRef = useRef(new Map<string, number>())
+  // 正在读当前会话的历史（消息区先显示「正在加载」，不再挂着上一个会话的内容）。
+  const [histLoading, setHistLoading] = useState(false)
+  // 发起一次读取：返回序号；await 之后 histCurrent 为 false 就别再 setMessages
+  const beginHist = useCallback((sessionId: string): number => {
+    const n = (histSeqRef.current.get(sessionId) ?? 0) + 1
+    histSeqRef.current.set(sessionId, n)
+    return n
+  }, [])
+  const histCurrent = useCallback((sessionId: string, seq: number): boolean => {
+    return selectionRef.current?.sessionId === sessionId && histSeqRef.current.get(sessionId) === seq
+  }, [])
   const [status, setStatus] = useState<SessionStatus>('idle')
   // 每会话任务状态（钩子驱动，四态）：sessionId → idle/running/completed/needs-confirm
   const [sessionState, setSessionState] = useState<Record<string, TaskState>>({})
@@ -589,14 +604,23 @@ export default function App(): JSX.Element {
     if (sel.sessionId) api.saveMeta(sel.wsDir, sel.sessionId, { mode: 'visual' }, sel.host, sel.wslUser, sel.sshHost)
     // 读历史失败（远端没连上等）不能挡住切换：模式照样切过去，消息区空着。
     if (sel.sessionId) {
+      // 终端视图里没有消息（messages 是空的）：读历史期间显示「正在加载」
+      setHistLoading(true)
+      const seq = beginHist(sel.sessionId)
       let hist: ChatMessage[] = []
       try {
         hist = await api.readHistory(sel.wsDir, sel.sessionId, sel.host, sel.wslUser, HISTORY_RENDER_CAP, sel.sshHost)
       } catch {
         /* 切换本身不受影响 */
       }
+      // 读的期间切到别的会话了：这份结果是旧会话的，不覆盖当前会话
+      if (!histCurrent(sel.sessionId, seq)) return
+      shownSidRef.current = sel.sessionId
+      setHistLoading(false)
       setMessages(hist)
     } else {
+      shownSidRef.current = ''
+      setHistLoading(false)
       setMessages([])
     }
     // 更新 selection.mode → 驱动 currentIsTerminal（显示模式切到内置）
@@ -605,6 +629,26 @@ export default function App(): JSX.Element {
 
   // 把 tool_use + tool_result 合并成工具卡片（历史与实时流都走这里）
   const merged = useMemo(() => mergeMessages(messages), [messages])
+
+  // 历史横幅的数字还没数出来（大会话先出内容、总数在后台数）：单独取一次补上。
+  // 取不到（老版本 daemon 不认这个 op 等）就一直显示不带数字的说法。
+  const bannerSid = messages[0]?.id === '__history-omitted__' && !messages[0].text ? (selectionRef.current?.sessionId ?? '') : null
+  useEffect(() => {
+    if (!bannerSid) return
+    const sel = selectionRef.current
+    if (!sel) return
+    let dead = false
+    api
+      .historyOmitted(sel.wsDir, bannerSid, sel.host, sel.wslUser, sel.sshHost)
+      .then((n: number | null) => {
+        if (dead || n === null || n === undefined) return
+        setMessages((prev) => (prev[0]?.id === '__history-omitted__' && !prev[0].text ? [{ ...prev[0], text: String(n) }, ...prev.slice(1)] : prev))
+      })
+      .catch(() => {})
+    return () => {
+      dead = true
+    }
+  }, [bannerSid])
 
   // 切会话（cwd 变）时清掉旧 tab：tab 路径相对 cwd，跨会话无意义
   const curCwd = selection?.cwd ?? ''
@@ -803,9 +847,9 @@ export default function App(): JSX.Element {
           const next = { ...cur, settingsPath, extraArgs, fullPermissions: fullPerm, maxBudgetUsd: budget }
           setSelection(next)
           selectionRef.current = next
-          setMessages(
-            await api.readHistory(sel.wsDir, sel.sessionId, sel.host, sel.wslUser, HISTORY_RENDER_CAP, sel.sshHost)
-          )
+          const seq = beginHist(sel.sessionId)
+          const hist = await api.readHistory(sel.wsDir, sel.sessionId, sel.host, sel.wslUser, HISTORY_RENDER_CAP, sel.sshHost)
+          if (histCurrent(sel.sessionId, seq)) setMessages(hist)
         }
       }
       refreshFull()
@@ -1028,6 +1072,8 @@ export default function App(): JSX.Element {
         setOpenTerminal((prev) => (prev[ptyIdOf(sel)] ? prev : { ...prev, [ptyIdOf(sel)]: sel }))
         // 清掉上一个会话的残留消息/流气泡（终端视图不显示消息区，但别让旧状态漏到任何后续路径）
         setMessages([])
+        shownSidRef.current = ''
+        setHistLoading(false)
         setStream(null)
         setStatus('running')
         return
@@ -1059,13 +1105,34 @@ export default function App(): JSX.Element {
           void trackIdle(p, false, () => selectionRef.current?.sessionId === sel.sessionId).catch(() => {})
         }
       }
-      // 点的就是当前已选中、进程还活着的会话：live 列表已是最新，不重读（见 aliveRef）。
+      // 切到了另一个会话（消息区里还是上一个的）：读历史要等（大会话 / 远端），以前上一个会话的
+      // 内容一直挂到这个会话读完才换，看着像没切过去。先撤下、显示「正在加载」。
+      const shown = shownSidRef.current === sel.sessionId
+      if (!shown) {
+        setMessages([])
+        shownSidRef.current = ''
+        setHistLoading(true)
+      }
+      // 点的就是当前显示着、进程还活着的会话：live 列表已是最新，不重读（见 aliveRef）。
       // 被杀过的会话点开 = 重启进程，仍走重读（jsonl 里有上一条命的"已停止"等尾巴）。
-      if (!!sel.sessionId && selectionRef.current?.sessionId === sel.sessionId && aliveRef.current.has(sel.sessionId)) return
-      const hist = await api.readHistory(sel.wsDir, sel.sessionId, host, sel.wslUser, HISTORY_RENDER_CAP, sel.sshHost)
+      if (shown && selectionRef.current?.sessionId === sel.sessionId && aliveRef.current.has(sel.sessionId)) {
+        setHistLoading(false)
+        return
+      }
+      const seq = beginHist(sel.sessionId)
+      let hist: ChatMessage[]
+      try {
+        hist = await api.readHistory(sel.wsDir, sel.sessionId, host, sel.wslUser, HISTORY_RENDER_CAP, sel.sshHost)
+      } catch {
+        hist = [] // 读失败（远端没连上等）：空着，不影响切换
+      }
+      // 读的期间又切走了：这份是旧会话的，不覆盖
+      if (!histCurrent(sel.sessionId, seq)) return
+      shownSidRef.current = sel.sessionId
+      setHistLoading(false)
       setMessages(withPeerBacklog(sel.sessionId, hist))
     },
-    []
+    [beginHist, histCurrent]
   )
 
   // 实时事件接线（只建一次）
@@ -1149,7 +1216,11 @@ export default function App(): JSX.Element {
             api
               .readHistory(c.wsDir, ev.sessionId, c.host, c.wslUser, HISTORY_RENDER_CAP, c.sshHost)
               .then((h: ChatMessage[]) => {
-                if (selectionRef.current?.sessionId === ev.sessionId) setMessages(h)
+                if (selectionRef.current?.sessionId === ev.sessionId) {
+                  shownSidRef.current = ev.sessionId
+                  setHistLoading(false)
+                  setMessages(h)
+                }
               })
               .catch(() => {})
           }
@@ -1344,7 +1415,8 @@ export default function App(): JSX.Element {
         setRetryHint(null)
         // 会话没建起来（还没有 id）的报错：翻成"原因 + 办法"。引擎的原话可能是
         // SDK 的 "native binary … failed to launch" 这类会把人带偏的说法。
-        setErrMsg(!ev.sessionId || ev.sessionId === 'pending' ? startFailMsg(ev.message) : ev.message)
+        // stage: 'start' = 点开已有会话时的"即起"进程在 init 之前就退了：id 是真实的，同样要翻。
+        setErrMsg(!ev.sessionId || ev.sessionId === 'pending' || ev.stage === 'start' ? startFailMsg(ev.message) : ev.message)
       }
     })
     return off
@@ -1460,6 +1532,9 @@ export default function App(): JSX.Element {
       // 新会话不可能在生成：清掉上个视图残留的 busy（别的会话生成中新建会话，busy
       // 不清会带着"停止"按钮和思考气泡过来，且来源会话 idle 事件被 sid 守卫丢弃后卡死）
       setBusy(false)
+      // 新会话不显示任何历史：上一个会话的历史若还在读（点了新建），别把「正在加载」带过来
+      shownSidRef.current = ''
+      setHistLoading(false)
       if (host === 'ssh') {
         // SSH 无终端驱动：固定内置。与 Windows/WSL 可视化新建同构（idle 起进程 →
         // init 回填 id），仅远端连接多一步（主进程 remote.ts 按 sshHost 选主机）。
@@ -1913,12 +1988,12 @@ export default function App(): JSX.Element {
     setBusy(true)
     setStatus('running')
     setErrMsg('')
-    setMessages((prev) => [
-      ...prev,
-      { id: `local-${Date.now()}`, kind: 'user', text, timestamp: Date.now() }
-    ])
+    const localId = `local-${Date.now()}`
+    setMessages((prev) => [...prev, { id: localId, kind: 'user', text, timestamp: Date.now() }])
+    let dispatched = false // 这条消息有没有真的交给进程（false = 进程没建起来）
     try {
       if (sel.sessionId && (await api.isLive(sel.sessionId))) {
+        dispatched = true
         api.send(sel.sessionId, text)
       } else if (!sel.sessionId && newIdleRef.current) {
         // P2.4 竞态守卫：新会话 idle 进程还在 priming（id 未回填）时用户就发了首条消息
@@ -1929,6 +2004,7 @@ export default function App(): JSX.Element {
           selectionRef.current = upd
           setSelection((prev) => (prev && !prev.sessionId ? { ...prev, sessionId: spawned } : prev))
           rekeyQueue(queueKeyOf(sel), spawned)
+          dispatched = true
           api.send(spawned, text)
           // jsonl 首条消息后落盘 → 稍等片刻刷新侧栏（新会话进列表）
           setTimeout(() => void refreshFull(), 2000)
@@ -1951,6 +2027,7 @@ export default function App(): JSX.Element {
           },
           text
         )
+        dispatched = true
         // 回填真实 session_id
         setSelection((prev) => (prev ? { ...prev, sessionId: id } : prev))
         selectionRef.current = { ...sel, sessionId: id }
@@ -1986,7 +2063,17 @@ export default function App(): JSX.Element {
     } catch (e: any) {
       setStatus('error')
       setBusy(false)
-      setErrMsg(startFailMsg(e))
+      // 进程没建起来（消息压根没交给 claude）：乐观气泡撤掉、文字放回输入框。留着的话看着像
+      // "已发出"，其实模型没见过；而且它不在 jsonl 里，切走再切回（重读历史）就凭空消失。
+      const undelivered = !dispatched && selectionRef.current === sel
+      if (undelivered) {
+        setMessages((prev) => prev.filter((m) => m.id !== localId))
+        // 放回该会话的草稿（等待期间用户要是打了别的字，排在后面，不覆盖）
+        const k = queueKeyOf(sel)
+        setDrafts((prev) => ({ ...prev, [k]: prev[k]?.trim() ? text + '\n' + prev[k] : text }))
+      }
+      // 括号起头：前面的文案有的以句号结尾、有的以文件路径结尾，直接拼接会连在一起
+      setErrMsg(startFailMsg(e) + (undelivered ? '（这条消息没有发出去，已放回输入框；处理好之后直接重发即可。）' : ''))
     }
   }, [input, refreshFull, setHold, rekeyQueue, startFailMsg])
 
@@ -2306,6 +2393,7 @@ export default function App(): JSX.Element {
               onOpenFile={onOpenFile}
               bottomRef={bottomRef}
               hasSelection={!!selection}
+              histLoading={histLoading}
               readOnly={false}
               visible={!currentIsTerminal}
               title={titleOf(selection)}

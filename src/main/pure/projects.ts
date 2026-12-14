@@ -8,7 +8,15 @@ import os from 'os'
 import path from 'path'
 import { HISTORY_RENDER_CAP } from '../../shared/types'
 import type { ChatMessage, HostKind, SessionMeta, Workspace } from '../../shared/types'
-import { parseEvent, computeTurnMetrics, isLocalCommandWrapper, isCompactSummary, typedUserInput } from './parse'
+import { parseEvent, computeTurnMetrics, isLocalCommandWrapper, isCompactSummary } from './parse'
+import {
+  feedEvent,
+  scanForward,
+  readHistoryTail,
+  readHistoryOmitted as tailOmitted,
+  scanUserInputs,
+  type MetricsState
+} from './jsonl-tail'
 import { isPeerInboundText } from '../../shared/peers'
 import { collabNoticeBody } from '../../shared/collab'
 
@@ -445,105 +453,94 @@ export async function listCommands(cwd: string): Promise<string[]> {
 }
 
 // 解析 jsonl 为渲染用消息。
-// tail = 只取最近 N 条（渲染用，防大会话卡死）；undefined = 全量（输入历史等内部用途）。
+// tail = 只取最近 N 条（渲染用）：从文件尾往回读到够数为止（readHistoryTail，见 jsonl-tail.ts），
+// 再打开同一个会话直接用缓存、只续读新增的字节。undefined = 全量（外部接口等内部用途）。
+// lazyTotal：更早部分的条数还没数出来时先返回（横幅不带数字，随后用 readHistoryOmitted 取）。
 export async function readHistory(
   sessionId: string,
   workspaceDir: string,
-  tail?: number
+  tail?: number,
+  opts?: { lazyTotal?: boolean }
 ): Promise<ChatMessage[]> {
   const file = path.join(workspaceDir, `${sessionId}.jsonl`)
-  let text: string
+  if (tail && tail > 0) return readHistoryTail(file, tail, !!opts?.lazyTotal)
+  let end: number
   try {
-    text = await fs.readFile(file, 'utf8')
+    end = (await fs.stat(file)).size
   } catch {
     return []
   }
   const msgs: ChatMessage[] = []
-  // 每轮指标后处理状态：usage 单轮直用；duration_api_ms 跨轮累计 → 记上次值做差
-  let prevApiMs: number | undefined
-  let retryCount = 0
-  for (const line of text.split('\n')) {
-    if (!line.trim()) continue
+  const st: MetricsState = { retryCount: 0 }
+  await scanForward(file, 0, end, (line) => {
     let ev: any
     try {
       ev = JSON.parse(line)
     } catch {
-      continue
+      return
     }
-    const before = msgs.length
-    msgs.push(...parseEvent(ev))
-    if (ev.type === 'system' && ev.subtype === 'api_retry') retryCount++
-    if (ev.type === 'result' && ev.usage) {
-      const m = computeTurnMetrics(ev, retryCount, prevApiMs)
-      // parseEvent 对 result 恒返回 1 条，metrics 挂到它上面
-      if (m && msgs.length > before) msgs[msgs.length - 1].metrics = m
-      if (typeof ev.duration_api_ms === 'number') prevApiMs = ev.duration_api_ms
-      retryCount = 0
-    }
-  }
-  if (tail && msgs.length > tail) {
-    const omitted = msgs.length - tail
-    // 顶部横幅：告知用户更早的消息未渲染（kind:'system' 是 parseEvent 从不产出的
-    // 保留 kind，Message 组件据此渲染成一条居中提示，不与真实消息混淆）。
-    return [{ id: '__history-omitted__', kind: 'system', text: String(omitted) }, ...msgs.slice(-tail)]
-  }
+    feedEvent(msgs, ev, st)
+  })
   return msgs
 }
 
-// ↑ 输入历史：本工作区所有会话的用户输入（跨会话聚合，最近在前）。
-// 换个会话也能翻到之前问过的。按 jsonl mtime 只读最近 maxFiles 个；每条 user 事件经
-// typedUserInput 取"用户亲手敲的"（压缩摘要/系统提醒/任务通知/中断标记都排除），总量截到 maxInputs，去重。
+// readHistory(tail) 顶部横幅上的数字还没数出来时用它取（数完才返回；没有更早的消息 → null）。
+export async function readHistoryOmitted(sessionId: string, workspaceDir: string): Promise<number | null> {
+  return tailOmitted(path.join(workspaceDir, `${sessionId}.jsonl`))
+}
+
+// ↑ 输入历史。当前会话（sessionId）自己收到的输入排最前、新的在前；其后才是本工作区其它
+// 会话的输入，按消息时间新的在前（以前按文件修改时间整文件分组，A 会话里按 ↑ 会先翻出
+// B 会话的内容，看起来像串台）。按 mtime 只看最近 maxFiles 个文件，当前会话的文件总包含。
+// 每条 user 事件经 typedUserInput 取"用户亲手敲的"（压缩摘要/系统提醒/任务通知/中断标记都
+// 排除），按文本去重（同一条输入在多个会话里出现过就归最新的那个），总量截到 maxInputs。
+// 每个文件解析过的部分有缓存（jsonl-tail.ts），切会话重取只读新增的字节。
 export async function readUserInputs(
   workspaceDir: string,
   maxFiles = 8,
-  maxInputs = 200
+  maxInputs = 200,
+  sessionId?: string
 ): Promise<string[]> {
-  let entries: { file: string; mtime: number }[]
+  let names: string[]
+  let recent: string[]
   try {
-    const names = await fs.readdir(workspaceDir)
-    entries = []
+    names = await fs.readdir(workspaceDir)
+    const sized: { file: string; mtime: number }[] = []
     for (const f of names) {
       if (!f.endsWith('.jsonl')) continue
       try {
-        const st = await fs.stat(path.join(workspaceDir, f))
-        entries.push({ file: f, mtime: st.mtimeMs })
+        sized.push({ file: f, mtime: (await fs.stat(path.join(workspaceDir, f))).mtimeMs })
       } catch {
         continue
       }
     }
+    // 只看最近修改的 maxFiles 个会话文件；当前会话的不在里面也带上
+    sized.sort((x, y) => x.mtime - y.mtime)
+    recent = sized.slice(-maxFiles).map((e) => e.file)
   } catch {
     return []
   }
-  // mtime 正序（老→新）读，末尾 reverse 一次即"最近在前"
-  entries.sort((a, b) => a.mtime - b.mtime)
-  const out: string[] = []
+  const ownFile = sessionId ? `${sessionId}.jsonl` : ''
+  if (ownFile && !recent.includes(ownFile) && names.includes(ownFile)) recent.push(ownFile)
+  // 按消息时间新的在前。sort 稳定：同一文件里的条目本来是旧 → 新，时间相同/缺失的保持文件顺序
+  const byTime = (x: { ts: number; text: string }, y: { ts: number; text: string }) => y.ts - x.ts
   const seen = new Set<string>()
-  for (const e of entries.slice(-maxFiles)) {
-    let text: string
-    try {
-      text = await fs.readFile(path.join(workspaceDir, e.file), 'utf8')
-    } catch {
-      continue
-    }
-    for (const line of text.split('\n')) {
-      if (out.length >= maxInputs) break
-      if (!line.trim()) continue
-      let ev: any
-      try {
-        ev = JSON.parse(line)
-      } catch {
-        continue
-      }
-      // 只收用户亲手敲的（typedUserInput）：压缩续接摘要、系统提醒、后台任务通知、中断标记、
-      // 本地命令回显都不是人输入的，进了 ↑ 历史纯干扰。
-      const typed = typedUserInput(ev)
-      if (typed && !seen.has(typed)) {
-        seen.add(typed)
-        out.push(typed)
-      }
+  const out: string[] = []
+  const take = (items: { ts: number; text: string }[]) => {
+    for (const it of [...items].sort(byTime)) {
+      if (out.length >= maxInputs) return
+      if (seen.has(it.text)) continue
+      seen.add(it.text)
+      out.push(it.text)
     }
   }
-  out.reverse()
+  const others: { ts: number; text: string }[][] = []
+  for (const f of recent) {
+    const items = await scanUserInputs(path.join(workspaceDir, f))
+    if (f === ownFile) take(items)
+    else others.push(items)
+  }
+  for (const items of others) take(items)
   return out
 }
 

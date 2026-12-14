@@ -864,9 +864,10 @@ function sshOpts(sshHost: string | undefined): StartSessionOpts {
   return { host: 'ssh', cwd: '', sshHost }
 }
 
-export async function remoteReadUserInputs(sshHost: string | undefined, dir: string): Promise<string[]> {
+// sessionId 可选：传了就把这个会话自己的输入排到最前（旧 daemon 不认这个参数，按原来的顺序返回）。
+export async function remoteReadUserInputs(sshHost: string | undefined, dir: string, sessionId?: string): Promise<string[]> {
   const conn = await getConn(sshOpts(sshHost))
-  return conn.rpc<string[]>('readUserInputs', { dir })
+  return conn.rpc<string[]>('readUserInputs', sessionId ? { dir, sessionId } : { dir })
 }
 
 export async function remoteListCommands(sshHost: string | undefined, cwd: string): Promise<string[]> {
@@ -881,7 +882,17 @@ export async function remoteReadHistory(
   tail?: number
 ): Promise<ChatMessage[]> {
   const conn = await getConn(sshOpts(sshHost))
-  return conn.rpc<ChatMessage[]>('readHistory', { dir, sessionId, tail })
+  // lazyTotal：横幅数字没数出来先返回（旧 daemon 不认这个参数，会数完再返回，结果一样只是慢）
+  return conn.rpc<ChatMessage[]>('readHistory', tail ? { dir, sessionId, tail, lazyTotal: true } : { dir, sessionId, tail })
+}
+
+export async function remoteReadHistoryOmitted(
+  sshHost: string | undefined,
+  dir: string,
+  sessionId: string
+): Promise<number | null> {
+  const conn = await getConn(sshOpts(sshHost))
+  return conn.rpc<number | null>('historyOmitted', { dir, sessionId })
 }
 
 // 粘贴图片：远端是 linux，路径用 / 拼（不用 path.join，Windows 侧是反斜杠）。

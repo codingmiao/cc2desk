@@ -1820,6 +1820,20 @@ body {
     transform: rotate(360deg);
   }
 }
+/* 流式思考块：收起着也在输出 → 标题文字带流动高亮，一眼看得出在动 */
+.think-block.think-live summary .shimmer {
+  background: linear-gradient(
+    90deg,
+    var(--c2d-text-faint) 0%,
+    var(--c2d-text) 50%,
+    var(--c2d-text-faint) 100%
+  );
+  background-size: 200% 100%;
+  -webkit-background-clip: text;
+  background-clip: text;
+  -webkit-text-fill-color: transparent;
+  animation: shimmer 1.4s linear infinite;
+}
 /* 运行中摘要 shimmer */
 .tc-summary.shimmer {
   background: linear-gradient(
@@ -2370,6 +2384,15 @@ body {
   border: 1px dashed var(--c2d-border);
   border-radius: var(--c2d-radius-sm);
   background: var(--c2d-bg-elev);
+}
+
+/* 切到一个历史还在读的会话（大会话 / 远端）：消息区顶部的占位 */
+.hist-loading {
+  padding: 18px 0;
+  text-align: center;
+  font-size: 12px;
+  color: var(--c2d-text-faint);
+  font-family: var(--c2d-font-mono);
 }
 
 /* P3 变更摘要卡：一轮 Edit/Write 的聚合（折叠一行，展开列文件） */
@@ -5041,6 +5064,7 @@ body {
   box-shadow: 0 8px 24px rgba(0, 0, 0, 0.5);
   padding: 4px;
   animation: tc-in var(--c2d-dur-fast) var(--c2d-ease);
+  user-select: none;
 }
 .ctx-item {
   padding: 6px 12px;

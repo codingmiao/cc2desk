@@ -49,14 +49,23 @@ export function SideChat({
   // 贴底跟随（与主视图 ChatView 同构）：上翻阅读历史时不被新消息/流式拽回底部，
   // 只有停在底部附近（<80px）才自动跟；自己刚发的消息无条件跳底。
   const stickRef = useRef(true)
+  // 与主视图同构，分两层（见 ChatView）："是不是自己发的"只在新消息到达时判一次，
+  // 流式 partial 仅贴底时跟随——否则流式期间往上翻一下就被拽回底部。
+  const lastIdRef = useRef('')
+  const wheelUpRef = useRef(0) // 滚轮往上手势的截止时刻（见 ChatView onScroll）
   useEffect(() => {
-    const own = messages.length > 0 && messages[messages.length - 1].kind === 'user'
+    const last = messages[messages.length - 1]
+    const id = last ? last.id : ''
+    if (id === lastIdRef.current) return
+    lastIdRef.current = id
+    const own = !!last && last.kind === 'user'
     if (own) stickRef.current = true
-    if (own || stickRef.current) {
-      // 流式期间用即时滚动（smooth 每 ~60ms 重启会抖），新消息用平滑
-      bottomRef.current?.scrollIntoView({ behavior: stream ? 'auto' : 'smooth' })
-    }
-  }, [messages, stream, busy])
+    if (own || stickRef.current) bottomRef.current?.scrollIntoView({ behavior: 'smooth' })
+  }, [messages])
+  useEffect(() => {
+    // 流式期间用即时滚动（smooth 每 ~60ms 重启会抖）
+    if (stickRef.current) bottomRef.current?.scrollIntoView({ behavior: 'auto' })
+  }, [stream, busy])
   useEffect(() => {
     taRef.current?.focus()
   }, [])
@@ -97,7 +106,15 @@ export function SideChat({
       <div
         className="side-drawer-body"
         ref={bodyRef}
+        onWheel={(e) => {
+          // 滚轮往上：先解除贴底，不等滚动事件（见 ChatView）
+          if (e.deltaY < 0) {
+            stickRef.current = false
+            wheelUpRef.current = Date.now() + 400
+          }
+        }}
         onScroll={() => {
+          if (Date.now() < wheelUpRef.current) return
           const el = bodyRef.current
           if (el) stickRef.current = el.scrollHeight - el.scrollTop - el.clientHeight < 80
         }}
@@ -119,8 +136,9 @@ export function SideChat({
             <div className="content">
               <div className="who">Claude</div>
               {stream.thinking && (
-                <details className="think-block" open>
-                  <summary><Icon name="brain" />思考中…</summary>
+                // 默认收起，点击展开（与主视图一致）；标题 shimmer 表示还在输出
+                <details className="think-block think-live">
+                  <summary><Icon name="brain" /><span className="shimmer">思考中…</span></summary>
                   <div className="think-text">{stream.thinking}</div>
                 </details>
               )}

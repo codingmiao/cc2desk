@@ -19,7 +19,17 @@ function friendly(msg: string): string | undefined {
 
 // msg：原始报错文本（Error.message）。ctx：排错时用得上的上下文（host / cwd 等，已脱敏）。
 export function explainStartError(msgRaw: string, ctx?: { host?: string; cwd?: string; wslUser?: string }): StartFailExplain {
-  const msg = (msgRaw || '').trim()
+  // SDK 的外包装对人没用，剥掉再认：
+  //   "Claude Code returned an error result: Error: <CLI 的话>"
+  //   "Claude Code process exited with code 1. stderr: Error: <CLI 的话>"
+  // 顺带砍掉 CLI 用法说明（"Usage: claude -p --resume …"）。
+  const msg = (msgRaw || '')
+    .trim()
+    .replace(/^claude code returned an error result:\s*/i, '')
+    .replace(/^claude code process exited with code \d+\.\s*/i, '')
+    .replace(/^(stderr:\s*)?(error|cli|notreadyerror):\s*/i, '')
+    .replace(/\s+Usage:[\s\S]*$/i, '')
+    .trim()
   const m = msg.toLowerCase()
   const host = ctx?.host === 'wsl' ? 'WSL' : ctx?.host === 'ssh' ? 'SSH 远端' : 'Windows'
   if (!msg) return { title: '会话进程启动失败（没有返回原因）', hint: LOG_HINT }
@@ -48,6 +58,13 @@ export function explainStartError(msgRaw: string, ctx?: { host?: string; cwd?: s
   if (/sdk (load|加载)/i.test(msg) || /(cannot find module|dynamic import of|failed to import|importing) ['"]?@anthropic-ai\//i.test(msg))
     return { title: '内置引擎加载失败（cc2desk 自带的 Claude Agent SDK 不可用）', hint: `重新解压 / 安装 cc2desk。${LOG_HINT}` }
   if (/node\.js|node 版本|npm install/.test(msg)) return { title: msg, hint: LOG_HINT }
+
+  // ---- 续接不上（点开已有会话再发消息 / 即起）----
+  if (/requires a valid session|not a uuid|does not match any session title|no session found|no conversation found|invalid session id/i.test(m))
+    return {
+      title: '要续接的会话恢复不了（会话记录不存在，或会话 id 不合法）',
+      hint: `会话记录文件（jsonl）可能已被删除或损坏。还在的话重启 cc2desk 再试；不在就新建会话。${LOG_HINT}`
+    }
 
   // ---- 超时 / 进程退出 ----
   if (/15s 超时|timed? ?out|timeout/.test(m))

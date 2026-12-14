@@ -337,7 +337,9 @@ export interface PermissionRespond {
 export type LiveEvent =
   | { type: 'event'; sessionId: string; event: ChatMessage }
   | { type: 'status'; sessionId: string; status: SessionStatus }
-  | { type: 'error'; sessionId: string; message: string }
+  // stage: 'start' = 会话进程没建起来（点开即起 / 续接在 init 之前就退了）：文案走 start-fail 的"原因 + 办法"翻译，
+  // sessionId 是真实 id（续接时已知），所以不能靠 "id 为空" 来认
+  | { type: 'error'; sessionId: string; message: string; stage?: 'start' }
   | { type: 'state'; sessionId: string; state: TaskState }
   | { type: 'permission'; sessionId: string; request: PermissionRequest } // P1：权限卡片
   | { type: 'permission-resolved'; sessionId: string; toolUseID: string } // P1：卡片收起

@@ -113,6 +113,8 @@ interface Props {
   onOpenFile?: (path: string, line?: number) => void
   bottomRef: React.RefObject<HTMLDivElement>
   hasSelection: boolean
+  // 正在读当前会话的历史（大会话 / 远端）：消息区显示「正在加载」而不是"没有会话"的空提示。
+  histLoading?: boolean
   readOnly: boolean
   // 当前是否显示（内置模式可见）。变可见时自动聚焦输入框——从终端切过来焦点还留在
   // 被隐藏的 xterm 上，不聚焦就得先点一下才能敲字（对齐 Terminal 的 term.focus()）。
@@ -1722,9 +1724,12 @@ export const Message = memo(function Message({
   subagentLog,
   latestTodoId,
   roundChange,
-  stopDup
+  stopDup,
+  defaultThinkOpen
 }: {
   m: ChatMessage
+  // 流式气泡被本条接替时，用户已点开了思考块 → 本条挂载时保持展开（之后仍由用户点击决定）
+  defaultThinkOpen?: boolean
   // 本条是"已停止"标记且紧跟一条 interrupted 的 result → 本条不画（避免两个"已停止"）
   stopDup?: boolean
   onOpenFile?: (p: string, l?: number) => void
@@ -1733,12 +1738,19 @@ export const Message = memo(function Message({
   latestTodoId?: string | null
   roundChange?: RoundChange
 }): JSX.Element | null {
+  const thinkRef = useRef<HTMLDetailsElement>(null)
+  useEffect(() => {
+    if (defaultThinkOpen && thinkRef.current) thinkRef.current.open = true
+  }, [])
   // 历史截断横幅：readHistory 只渲染最近 N 条时，在顶部插一条 system 消息
   // （parseEvent 从不产出 system kind，故此处必为截断提示）。text = 被省略的条数。
   if (m.kind === 'system') {
     return (
       <div className="history-omitted">
-        更早的 {m.text} 条消息未显示（仅渲染最近上下文，完整历史仍在会话文件中）
+        {m.text
+          ? `更早的 ${m.text} 条消息未显示（仅渲染最近上下文，完整历史仍在会话文件中）`
+          : // 大会话的总数在后台数、数完 App 再补上；没数出来之前不带数字
+            '更早的消息未显示（仅渲染最近上下文，完整历史仍在会话文件中）'}
       </div>
     )
   }
@@ -1849,7 +1861,7 @@ export const Message = memo(function Message({
           <>
             {/* P2B①：思考块（折叠，默认收起；redacted 显示占位） */}
             {m.thinking && (
-              <details className="think-block">
+              <details className="think-block" ref={thinkRef}>
                 <summary><Icon name="brain" />思考</summary>
                 <div className="think-text">{m.thinking}</div>
               </details>
@@ -1871,22 +1883,35 @@ export const Message = memo(function Message({
 // 让 markdown 重解析走低优先级（React 可丢帧/合并），主线程不被长文本的高亮阻塞。
 const StreamBubble = memo(function StreamBubble({
   stream,
-  onOpenFile
+  onOpenFile,
+  onThinkToggle
 }: {
   stream: { text: string; thinking: string }
   onOpenFile?: (p: string, l?: number) => void
+  // 用户点开/收起流式思考块（展开状态由父级记着，气泡被完整消息接替时沿用）
+  onThinkToggle?: (open: boolean) => void
 }): JSX.Element {
   // 延迟值：partial 高频更新时，markdown 用"稍旧"的文本渲染，主线程优先保交互/输入。
   const dText = useDeferredValue(stream.text)
   const dThinking = useDeferredValue(stream.thinking)
+  // 思考块默认收起（收起时气泡高度不随思考文字增长，往上翻历史也不受影响）；
+  // 标题带 shimmer 表示还在输出。展开状态是非受控的：用户点开后后续 partial 不会把它合上。
+  const [thinkOpen, setThinkOpen] = useState(false)
   return (
     <div className="msg assistant stream-bubble">
       <div className="avatar">◆</div>
       <div className="content">
         <div className="who">Claude</div>
         {dThinking && (
-          <details className="think-block" open>
-            <summary><Icon name="brain" />思考中…</summary>
+          <details
+            className="think-block think-live"
+            open={thinkOpen}
+            onToggle={(e) => {
+              setThinkOpen(e.currentTarget.open)
+              onThinkToggle?.(e.currentTarget.open)
+            }}
+          >
+            <summary><Icon name="brain" /><span className="shimmer">思考中…</span></summary>
             <div className="think-text">{dThinking}</div>
           </details>
         )}
@@ -1963,6 +1988,7 @@ export function ChatView({
   onOpenFile,
   bottomRef,
   hasSelection,
+  histLoading,
   readOnly,
   preparing,
   connNotice,
@@ -1999,17 +2025,40 @@ export function ChatView({
   // 切会话 → 恢复贴底跟随（新会话历史由 readHistory 异步到位，到位时 stick=true 自动跳底）
   useEffect(() => {
     stickRef.current = true
+    lastIdRef.current = ''
   }, [sessionId])
-  // 自动贴底：自己刚发的消息无条件跳底；其余（工具输出、流式 partial、思考指示）仅当
-  // 用户停在底部附近才跟随——上翻阅读历史时不被新消息拽走。流式期间用即时滚动
-  // （smooth 每 ~60ms 重启会抖），新消息用平滑。
+  // 自动贴底分两层：
+  // ① 消息列表变了（最后一条的 id 变了）才算"新消息"：自己发的无条件跳底；其余（工具输出、
+  //    完整回复）仅当用户停在底部附近才跟随。流式期间最后一条一直是自己那条消息，所以
+  //    "是不是自己发的"只在新消息到达那一刻判断一次——以前每个 partial 都重新判一遍，
+  //    整轮流式输出都算"自己刚发的"，往上翻一下就被拽回底部。
+  // ② 流式 partial / 思考指示：仅贴底时即时跟随（smooth 每 ~60ms 重启会抖）。
+  const lastIdRef = useRef('')
+  const wheelUpRef = useRef(0) // 滚轮往上手势的截止时刻（见 onScroll）
   useEffect(() => {
-    const own = messages.length > 0 && messages[messages.length - 1].kind === 'user'
-    if (own) stickRef.current = true
-    if (own || stickRef.current) {
-      bottomRef.current?.scrollIntoView({ behavior: stream ? 'auto' : 'smooth' })
+    const last = messages[messages.length - 1]
+    const id = last ? last.id : ''
+    if (id === lastIdRef.current) return
+    lastIdRef.current = id
+    const own = !!last && last.kind === 'user'
+    if (own) {
+      stickRef.current = true
+      streamThinkOpenRef.current = false
     }
-  }, [messages, stream, busy])
+    if (own || stickRef.current) bottomRef.current?.scrollIntoView({ behavior: 'smooth' })
+  }, [messages])
+  useEffect(() => {
+    if (stickRef.current) bottomRef.current?.scrollIntoView({ behavior: 'auto' })
+  }, [stream, busy])
+  // 流式思考块的展开状态：用户点开了，气泡被完整消息接替时那条也展开着。新一轮流式气泡
+  // 出现（空 → 非空）重新开始，免得下一轮没点开却被带开。
+  const streamThinkOpenRef = useRef(false)
+  const hadStreamRef = useRef(false)
+  useEffect(() => {
+    const has = !!stream && (!!stream.text || !!stream.thinking)
+    if (has && !hadStreamRef.current) streamThinkOpenRef.current = false
+    hadStreamRef.current = has
+  }, [stream])
   // P2B②：最新一条 TodoWrite 的消息 id（该卡展开，历史折叠成一行）
   const latestTodoId = useMemo(() => {
     for (let i = messages.length - 1; i >= 0; i--) {
@@ -2253,6 +2302,9 @@ export function ChatView({
   const [fileDismissed, setFileDismissed] = useState(false)
   // 右键菜单（复制选区 / 粘贴进输入框）
   const [menu, setMenu] = useState<{ x: number; y: number } | null>(null)
+  // 右键那一刻的选区文字。菜单项是在点击时才读 window.getSelection()，而鼠标左键在菜单项上
+  // 一按下，浏览器就把页面里的选区收掉了 → 点击时读到空串，「复制」什么都没复制（Ctrl+C 正常）。
+  const selTextRef = useRef('')
   // 剪贴板状态（右键菜单按内容显示"粘贴"/"粘贴图片"）：打开菜单时探测一次。
   const [clipState, setClipState] = useState<{ hasImage: boolean; hasText: boolean }>({
     hasImage: false,
@@ -2321,12 +2373,15 @@ export function ChatView({
     }
   }, [cwd, host, sshHost, wslUser])
 
-  // 载入本工作区历史输入（cwd 变时）：跨会话聚合的用户输入，最近在前。
+  // 载入历史输入（工作区 / 会话变时）：本会话自己敲过的输入排在最前（新的在前），后面才是
+  // 同一工作区其它会话的输入。带上 sessionId：不带的话主进程按文件修改时间翻所有会话的文件，
+  // 在 B 里按 ↑ 先翻出来的是 A 的输入（看着像串台）。老 daemon 忽略这个参数，结果退回按工作区聚合。
   // 本次新发的消息在 onSend 里 push 到 history 头部，↑ 能翻到刚发过的。
   // （旧实现误把原始 cwd 当 workspaceDir、sessionId 传空串 → 永远读不到文件，
   //  ↑ 历史只剩本次运行发过的消息；改走 main 侧专用 IPC，按 encodeCwd 定位。）
+  // 切了会话：历史时间线也归零（上一次翻到的位置、改过的版本、暂存草稿都不跨会话）——
+  // 否则留着的是上个会话翻到的位置/暂存草稿，按 ↓ 会把它写进这个会话的草稿里。
   useEffect(() => {
-    // 换了工作区/会话：历史时间线归零（上一次翻到的位置、改过的版本、暂存草稿都不跨会话）
     histIdxRef.current = -1
     editRef.current.clear()
     draftRef.current = ''
@@ -2337,7 +2392,7 @@ export function ChatView({
     let cancelled = false
     const api = (window as any).cc2desk
     api
-      .inputHistory(cwd, host, wslUser, sshHost)
+      .inputHistory(cwd, host, wslUser, sshHost, sessionId || undefined)
       .then((list: string[]) => {
         if (!cancelled) setHistory(list)
       })
@@ -2345,15 +2400,7 @@ export function ChatView({
     return () => {
       cancelled = true
     }
-  }, [cwd, host, wslUser, sshHost])
-
-  // 同一工作区里切到另一个会话：输入草稿换成了那个会话的（App 按会话存），↑ 历史时间线也要归零 ——
-  // 否则留着的是上个会话翻到的位置/暂存草稿，按 ↓ 会把它写进这个会话的草稿里。历史本身（按工作区）不用重载。
-  useEffect(() => {
-    histIdxRef.current = -1
-    editRef.current.clear()
-    draftRef.current = ''
-  }, [sessionId])
+  }, [cwd, host, wslUser, sshHost, sessionId])
 
   const hit = detectTrigger(input, caret)
   // 斜杠命令菜单只在 / 是输入的**首个字符**时弹：正文中间的 / 是路径、URL、除号，不是命令。
@@ -2844,10 +2891,22 @@ export function ChatView({
         ref={listRef}
         onScroll={() => {
           const el = listRef.current
+          // 滚轮往上的一小段手势里不重新判定：平滑滚动头几帧离底部还不到 80px，
+          // 这时判成"在底部"就前功尽弃了（手势结束后没有滚动事件，保持不贴底）
+          if (Date.now() < wheelUpRef.current) return
           if (el) stickRef.current = el.scrollHeight - el.scrollTop - el.clientHeight < 80
+        }}
+        // 滚轮往上：不等滚动事件就把"贴底"解除。平滑滚动头几帧位移不到 80px，
+        // 这期间来一个流式 partial 仍会被当成"在底部"而拽回去。
+        onWheel={(e) => {
+          if (e.deltaY < 0) {
+            stickRef.current = false
+            wheelUpRef.current = Date.now() + 400
+          }
         }}
         onContextMenu={(e) => {
           e.preventDefault()
+          selTextRef.current = window.getSelection()?.toString() ?? ''
           setMenu({ x: e.clientX, y: e.clientY })
           // 探测剪贴板（有图/有文本），菜单据此显示"粘贴"/"粘贴图片"
           setClipReady(false)
@@ -2866,6 +2925,11 @@ export function ChatView({
             <div>从左侧选一个会话，或点“新建会话”开始。</div>
           </div>
         )}
+        {histLoading && hasSelection && sessionId && (
+          <div className="hist-loading" aria-busy="true">
+            正在加载会话历史…
+          </div>
+        )}
         {messages.map((m, i) => (
           <Message
             key={m.id}
@@ -2879,6 +2943,7 @@ export function ChatView({
             subagentLog={m.kind === 'tool' && m.tool?.toolUseId ? subagentLog?.[m.tool.toolUseId] : undefined}
             latestTodoId={latestTodoId}
             roundChange={m.kind === 'result' ? roundChanges.get(m.id) : undefined}
+            defaultThinkOpen={i === messages.length - 1 && !!m.thinking && streamThinkOpenRef.current}
           />
         ))}
         {/* 回合开始 → 首个 token 之间的"正在思考"指示（busy 且尚无流式内容） */}
@@ -2887,7 +2952,11 @@ export function ChatView({
         {busy && !retryHint && (!stream || (!stream.text && !stream.thinking)) && <ThinkingBubble />}
         {/* P2B①：流式气泡（memo 隔离 + useDeferredValue，见 StreamBubble 注释） */}
         {stream && (stream.text || stream.thinking) && (
-          <StreamBubble stream={stream} onOpenFile={onOpenFile} />
+          <StreamBubble
+            stream={stream}
+            onOpenFile={onOpenFile}
+            onThinkToggle={(open) => (streamThinkOpenRef.current = open)}
+          />
         )}
         <div ref={bottomRef} />
       </div>
@@ -2924,8 +2993,8 @@ export function ChatView({
             const items: { label: string; disabled?: boolean; onClick: () => void }[] = [
               {
                 label: '复制',
-                disabled: !window.getSelection()?.toString(),
-                onClick: () => copyText(window.getSelection()?.toString() ?? '')
+                disabled: !selTextRef.current,
+                onClick: () => copyText(selTextRef.current)
               }
             ]
             // 按剪贴板内容显示粘贴项：有文本→"粘贴"，有图→"粘贴图片"，都有→两个都显示。
@@ -2936,7 +3005,7 @@ export function ChatView({
                   label: '粘贴',
                   onClick: async () => {
                     // 习惯：选中了文字就直接粘选区（省掉"复制"那一步）；没选区才读剪贴板。
-                    const t = window.getSelection()?.toString() || (await pasteText())
+                    const t = selTextRef.current || (await pasteText())
                     if (!t) return
                     const ta = taRef.current
                     if (!ta) return

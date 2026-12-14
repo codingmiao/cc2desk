@@ -21,7 +21,8 @@ export function ContextMenu({ x, y, items, onClose }: Props): JSX.Element {
   return (
     <>
       <div className="ctx-backdrop" onClick={onClose} />
-      <div className="ctx-menu" style={{ left, top }}>
+      {/* 按下时不抢选区/焦点：否则左键一点菜单项，页面里的选区就被收掉 */}
+      <div className="ctx-menu" style={{ left, top }} onMouseDown={(e) => e.preventDefault()}>
         {items.map((it, i) => (
           <div
             key={i}

@@ -20,6 +20,7 @@ import {
   migrateWorkspace,
   migrateSessionUser
 } from './storage'
+import { readHistoryOmitted } from './pure/projects'
 import { listSkills } from './skills'
 import { listMcpServers } from './mcp'
 import { listAgents } from './agents'
@@ -54,6 +55,7 @@ import {
   remoteReadUserInputs,
   remoteListCommands,
   remoteReadHistory,
+  remoteReadHistoryOmitted,
   remoteSaveImage,
   remoteListDir,
   remoteReadFile,
@@ -351,22 +353,37 @@ function registerIpc(): void {
 
   // 读某会话历史。tail = 只渲染最近 N 条（防大会话卡死）；undefined = 全量。
   // ssh 无 UNC 桥 → 走远端 daemon（dir 用 encodeCwd 后的目录名，daemon 侧拼 projectsRoot）。
+  // lazyTotal：顶部「更早的 N 条」的数字没数出来时先返回（几百 MB 的会话数一遍要一两秒，
+  // 不该挡住切会话），渲染层随后用 session:historyOmitted 取。
   ipcMain.handle(
     'session:history',
     async (_e, workspaceDir: string, sessionId: string, host: string, wslUser?: string, tail?: number, sshHost?: string) => {
       if (host === 'ssh') return remoteReadHistory(sshHost, workspaceDir, sessionId, tail)
       const dir = await sessionDir(workspaceDir, host, wslUser)
-      return readHistory(sessionId, dir, tail)
+      return readHistory(sessionId, dir, tail, tail ? { lazyTotal: true } : undefined)
     }
   )
 
-  // ↑ 输入历史：本工作区所有会话的用户输入（跨会话聚合，最近在前）。
+  // 历史横幅上的数字（见上）。没有更早的消息 → null。
+  ipcMain.handle(
+    'session:historyOmitted',
+    async (_e, workspaceDir: string, sessionId: string, host: string, wslUser?: string, sshHost?: string) => {
+      if (host === 'ssh') return remoteReadHistoryOmitted(sshHost, workspaceDir, sessionId)
+      const dir = await sessionDir(workspaceDir, host, wslUser)
+      return readHistoryOmitted(sessionId, dir)
+    }
+  )
+
+  // ↑ 输入历史：当前会话（sessionId）自己的输入排最前，其后才是本工作区其它会话的（都新的在前）。
   // cwd 是原始路径，先编码成 claude 的 projects 目录名再定位。
-  ipcMain.handle('session:inputHistory', async (_e, cwd: string, host: string, wslUser?: string, sshHost?: string) => {
-    if (host === 'ssh') return remoteReadUserInputs(sshHost, encodeCwd(cwd))
-    const dir = await sessionDir(encodeCwd(cwd), host, wslUser)
-    return readUserInputs(dir)
-  })
+  ipcMain.handle(
+    'session:inputHistory',
+    async (_e, cwd: string, host: string, wslUser?: string, sshHost?: string, sessionId?: string) => {
+      if (host === 'ssh') return remoteReadUserInputs(sshHost, encodeCwd(cwd), sessionId)
+      const dir = await sessionDir(encodeCwd(cwd), host, wslUser)
+      return readUserInputs(dir, undefined, undefined, sessionId)
+    }
+  )
 
   // 远端（WSL/SSH）会话起进程期间，把连接准备进度（检查 → 下载远端包 → 推送 → 解压 →
   // 启动）转给 renderer。进度按连接 key 上报：onRemoteProgress 是全局订阅，多条连接

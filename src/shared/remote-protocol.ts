@@ -34,6 +34,7 @@ export type RemoteOp =
   | 'setForeground'
   | 'listWorkspaces'
   | 'readHistory'
+  | 'historyOmitted'
   | 'readUserInputs'
   | 'listCommands'
   | 'isLive'

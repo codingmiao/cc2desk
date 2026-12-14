@@ -16,8 +16,12 @@ contextBridge.exposeInMainWorld('cc2desk', {
   readHistory: (wsDir: string, sessionId: string, host: string, wslUser?: string, tail?: number, sshHost?: string) =>
     ipcRenderer.invoke('session:history', wsDir, sessionId, host, wslUser, tail, sshHost),
   // ↑ 输入历史：本工作区所有会话的用户输入（跨会话聚合，最近在前）。
-  inputHistory: (cwd: string, host: string, wslUser?: string, sshHost?: string) =>
-    ipcRenderer.invoke('session:inputHistory', cwd, host, wslUser, sshHost),
+  // historyOmitted：readHistory(tail) 顶部横幅的数字还没数出来时用它取（null = 没有更早的消息）。
+  historyOmitted: (wsDir: string, sessionId: string, host: string, wslUser?: string, sshHost?: string) =>
+    ipcRenderer.invoke('session:historyOmitted', wsDir, sessionId, host, wslUser, sshHost),
+  // sessionId：当前会话，它自己的输入排在最前。
+  inputHistory: (cwd: string, host: string, wslUser?: string, sshHost?: string, sessionId?: string) =>
+    ipcRenderer.invoke('session:inputHistory', cwd, host, wslUser, sshHost, sessionId),
   startSession: (opts: unknown, firstMessage: string) =>
     ipcRenderer.invoke('session:start', opts, firstMessage),
   startSessionIdle: (opts: unknown) => ipcRenderer.invoke('session:startIdle', opts),
