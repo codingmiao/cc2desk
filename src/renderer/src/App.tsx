@@ -13,7 +13,8 @@ import type {
   TaskState,
   Workspace
 } from '../../shared/types'
-import { HISTORY_RENDER_CAP } from '../../shared/types'
+import { HISTORY_RENDER_CAP, HISTORY_RENDER_MAX, HISTORY_RENDER_STEP } from '../../shared/types'
+import { HISTORY_BANNER_ID, spliceOlder } from './historySplice'
 import { copyText } from './clipboard'
 import { mochiEventOf, MOCHI_DONE_LINGER_MS, type MochiCfg } from '../../shared/mochi'
 import { Sidebar, type SessionAction, type SessionSel } from './Sidebar'
@@ -37,6 +38,7 @@ import { findMemberSession } from './collabView'
 import type { CollabGroup, CollabMember } from '../../shared/collab'
 import { mergeMessages } from './merge'
 import { confirm } from './confirm'
+import { RewindDialog, type RewindOutcome, type RewindSel } from './RewindDialog'
 import ExtapiDoc, { type ExtapiInfo } from './ExtapiDoc'
 import { Icon } from './icons'
 
@@ -107,6 +109,59 @@ export default function App(): JSX.Element {
   const histCurrent = useCallback((sessionId: string, seq: number): boolean => {
     return selectionRef.current?.sessionId === sessionId && histSeqRef.current.get(sessionId) === seq
   }, [])
+  // 「加载更早的消息」：当前显示着的会话从文件里读了多少条（默认 HISTORY_RENDER_CAP，点一次 +100）。
+  // 只属于正在显示的会话：切走再回来按默认条数重读（大会话一上来就挂几千条，切会话又变慢）。
+  // 切内置 / 重连 / 改设置这些重读历史的地方都按这个条数读，否则一重读就缩回 100。
+  const histTailRef = useRef({ sid: '', n: HISTORY_RENDER_CAP })
+  const tailOf = (sid: string): number => (histTailRef.current.sid === sid ? histTailRef.current.n : HISTORY_RENDER_CAP)
+  // messages 开头有多少条来自上一次读文件（其后的都是读完后实时追加的）
+  const baseLenRef = useRef(0)
+  // 一次读文件的结果交给消息区：记下上面的条数和已读条数
+  const showHist = (sid: string, hist: ChatMessage[], wrap?: (h: ChatMessage[]) => ChatMessage[]) => {
+    baseLenRef.current = hist.length
+    histTailRef.current = { sid, n: hist.length - (hist[0]?.id === HISTORY_BANNER_ID ? 1 : 0) }
+    setMessages(wrap ? wrap(hist) : hist)
+  }
+  const [olderBusy, setOlderBusy] = useState(false)
+  const olderBusyRef = useRef(false)
+  const [olderFail, setOlderFail] = useState(false)
+  // 点「加载更早的消息」时用的是上一次渲染的消息快照（真正替换仍走函数式更新，不丢这期间到达的事件）
+  const messagesRef = useRef<ChatMessage[]>([])
+  messagesRef.current = messages
+  const loadOlder = useCallback(async () => {
+    const sel = selectionRef.current
+    const sid = sel?.sessionId
+    if (!sel || !sid || olderBusyRef.current) return
+    const loaded = tailOf(sid)
+    if (loaded >= HISTORY_RENDER_MAX) return
+    const seq = histSeqRef.current.get(sid) ?? 0
+    const prev = messagesRef.current
+    const base = Math.min(baseLenRef.current, prev.length)
+    // 要读的条数 = 已显示的文件消息数（不含横幅）+ 读完后实时追加的条数 + 再往前 100 条：这样文件里
+    // "上次读到的最后一条"一定还在这次结果的窗口里，能按 id 精确对上，实时那一截原样接在后面。
+    const want = loaded + (prev.length - base) + HISTORY_RENDER_STEP
+    olderBusyRef.current = true
+    setOlderBusy(true)
+    setOlderFail(false)
+    try {
+      const hist = await api.readHistory(sel.wsDir, sid, sel.host, sel.wslUser, want, sel.sshHost)
+      // 读的期间重读过（切会话 / 重连 / 改设置）或切走了：这份结果作废
+      if (selectionRef.current?.sessionId !== sid || (histSeqRef.current.get(sid) ?? 0) !== seq) return
+      if (!spliceOlder(prev, hist, base)) {
+        setOlderFail(true)
+        return
+      }
+      baseLenRef.current = hist.length
+      histTailRef.current = { sid, n: hist.length - (hist[0]?.id === HISTORY_BANNER_ID ? 1 : 0) }
+      setMessages((cur) => spliceOlder(cur, hist, base) ?? cur)
+    } catch {
+      if (selectionRef.current?.sessionId === sid) setOlderFail(true)
+    } finally {
+      olderBusyRef.current = false
+      setOlderBusy(false)
+    }
+  }, [])
+  const atHistoryMax = messages[0]?.id === HISTORY_BANNER_ID && tailOf(selection?.sessionId ?? '') >= HISTORY_RENDER_MAX
   const [status, setStatus] = useState<SessionStatus>('idle')
   // 每会话任务状态（钩子驱动，四态）：sessionId → idle/running/completed/needs-confirm
   const [sessionState, setSessionState] = useState<Record<string, TaskState>>({})
@@ -609,7 +664,7 @@ export default function App(): JSX.Element {
       const seq = beginHist(sel.sessionId)
       let hist: ChatMessage[] = []
       try {
-        hist = await api.readHistory(sel.wsDir, sel.sessionId, sel.host, sel.wslUser, HISTORY_RENDER_CAP, sel.sshHost)
+        hist = await api.readHistory(sel.wsDir, sel.sessionId, sel.host, sel.wslUser, tailOf(sel.sessionId), sel.sshHost)
       } catch {
         /* 切换本身不受影响 */
       }
@@ -617,7 +672,7 @@ export default function App(): JSX.Element {
       if (!histCurrent(sel.sessionId, seq)) return
       shownSidRef.current = sel.sessionId
       setHistLoading(false)
-      setMessages(hist)
+      showHist(sel.sessionId, hist)
     } else {
       shownSidRef.current = ''
       setHistLoading(false)
@@ -648,7 +703,8 @@ export default function App(): JSX.Element {
     return () => {
       dead = true
     }
-  }, [bannerSid])
+    // 多带一个依赖：点「加载更早的消息」后顶部是一条新的、还没数字的横幅（会话没变，bannerSid 没变）
+  }, [bannerSid, messages[0]])
 
   // 切会话（cwd 变）时清掉旧 tab：tab 路径相对 cwd，跨会话无意义
   const curCwd = selection?.cwd ?? ''
@@ -848,8 +904,8 @@ export default function App(): JSX.Element {
           setSelection(next)
           selectionRef.current = next
           const seq = beginHist(sel.sessionId)
-          const hist = await api.readHistory(sel.wsDir, sel.sessionId, sel.host, sel.wslUser, HISTORY_RENDER_CAP, sel.sshHost)
-          if (histCurrent(sel.sessionId, seq)) setMessages(hist)
+          const hist = await api.readHistory(sel.wsDir, sel.sessionId, sel.host, sel.wslUser, tailOf(sel.sessionId), sel.sshHost)
+          if (histCurrent(sel.sessionId, seq)) showHist(sel.sessionId, hist)
         }
       }
       refreshFull()
@@ -1122,7 +1178,7 @@ export default function App(): JSX.Element {
       const seq = beginHist(sel.sessionId)
       let hist: ChatMessage[]
       try {
-        hist = await api.readHistory(sel.wsDir, sel.sessionId, host, sel.wslUser, HISTORY_RENDER_CAP, sel.sshHost)
+        hist = await api.readHistory(sel.wsDir, sel.sessionId, host, sel.wslUser, tailOf(sel.sessionId), sel.sshHost)
       } catch {
         hist = [] // 读失败（远端没连上等）：空着，不影响切换
       }
@@ -1130,7 +1186,7 @@ export default function App(): JSX.Element {
       if (!histCurrent(sel.sessionId, seq)) return
       shownSidRef.current = sel.sessionId
       setHistLoading(false)
-      setMessages(withPeerBacklog(sel.sessionId, hist))
+      showHist(sel.sessionId, hist, (h) => withPeerBacklog(sel.sessionId, h))
     },
     [beginHist, histCurrent]
   )
@@ -1214,12 +1270,12 @@ export default function App(): JSX.Element {
           const c = selectionRef.current
           if (c) {
             api
-              .readHistory(c.wsDir, ev.sessionId, c.host, c.wslUser, HISTORY_RENDER_CAP, c.sshHost)
+              .readHistory(c.wsDir, ev.sessionId, c.host, c.wslUser, tailOf(ev.sessionId), c.sshHost)
               .then((h: ChatMessage[]) => {
                 if (selectionRef.current?.sessionId === ev.sessionId) {
                   shownSidRef.current = ev.sessionId
                   setHistLoading(false)
-                  setMessages(h)
+                  showHist(ev.sessionId, h)
                 }
               })
               .catch(() => {})
@@ -1247,6 +1303,11 @@ export default function App(): JSX.Element {
         } else aliveRef.current.add(ev.sessionId)
         if (ev.status === 'idle') {
           erroredRef.current.delete(ev.sessionId)
+          const rw = rewindWaitRef.current
+          if (rw && rw.sessionId === ev.sessionId) {
+            rewindWaitRef.current = null
+            if (selectionRef.current?.sessionId === ev.sessionId) setErrMsg((e) => (e === rw.text ? '' : e))
+          }
           fireQueue(ev.sessionId)
         } else if (ev.status === 'error') {
           erroredRef.current.add(ev.sessionId)
@@ -1976,12 +2037,35 @@ export default function App(): JSX.Element {
   )
 
   // 发送消息：进程活着就 send；不活着就 startSession（带第一条消息，新建或 resume 统一走这条）
+  // /rewind 弹窗打开着的会话（null = 关着）。收尾见 onRewindDone：恢复了对话 → 切到分叉出的新会话
+  // （原会话进程关掉，文件保留），被撤掉的那条消息放回输入框（与终端一致）；只恢复代码 → 留在当前会话。
+  const [rewindSel, setRewindSel] = useState<RewindSel | null>(null)
+  // /rewind 被"正在生成"挡下时记下那句话：会话一空闲就收掉，免得空闲了还挂着"正在生成"
+  const rewindWaitRef = useRef<{ sessionId: string; text: string } | null>(null)
   const send = useCallback(async (override?: string) => {
     // override：行评论回传等"程序化发送"直接带文本。不能 setInput 后再调无参 send()——
     // send 读的是 input 闭包，setInput 尚未提交，会读到空而发不出去（文本卡在输入框）。
     const text = (override ?? input).trim()
     const sel = selectionRef.current
     if (!text || !sel) return
+    // /rewind（内置模式，照终端的 /rewind）：不发给模型，开回退弹窗。只对已有会话有意义；
+    // 正在生成的会话不回退（记录还在写，回退点算不准）。
+    if (text === '/rewind' && !override) {
+      setInput('') // 命令本身不留在输入框（弹窗关掉后输入框是空的）
+      if (!sel.sessionId) {
+        setErrMsg('回退要先有一条发出去的消息。')
+        return
+      }
+      const st = sessStateRef.current[sel.sessionId]
+      if (st === 'running' || st === 'needs-confirm') {
+        const msg = '会话正在生成，等它停下来再回退。'
+        rewindWaitRef.current = { sessionId: sel.sessionId, text: msg } // 本轮结束就收掉这句（见 idle 事件）
+        setErrMsg(msg)
+        return
+      }
+      setRewindSel({ ...sel })
+      return
+    }
     // 用户主动发起一轮 → 这个会话的排队队列恢复自动发送
     setHold(queueKeyOf(sel), false)
     setInput('')
@@ -2076,6 +2160,44 @@ export default function App(): JSX.Element {
       setErrMsg(startFailMsg(e) + (undelivered ? '（这条消息没有发出去，已放回输入框；处理好之后直接重发即可。）' : ''))
     }
   }, [input, refreshFull, setHold, rekeyQueue, startFailMsg])
+
+  const onRewindDone = useCallback(
+    (r: RewindOutcome) => {
+      const sel = selectionRef.current
+      setRewindSel(null)
+      if (r.error) {
+        setErrMsg(r.error)
+        return
+      }
+      if (r.warn) setErrMsg(r.warn)
+      if (r.newId && sel) {
+        const old = sel.sessionId
+        const next: Selection = { ...sel, sessionId: r.newId, mode: 'visual', ptyId: undefined }
+        // 新会话：显示模式等落 sidecar（与 send 的新建路径同一套字段）。名称不写：留给侧栏按原规则推导
+        // （与原会话同一条首消息 → 同名；写死的话会把"新会话"这类占位名固化）
+        api.saveMeta(
+          sel.wsDir,
+          r.newId,
+          {
+            mode: 'visual',
+            ...(sel.extraArgs?.length ? { extraArgs: sel.extraArgs } : {}),
+            ...(sel.settingsPath ? { settingsPath: sel.settingsPath } : {}),
+            ...(sel.fullPermissions ? { fullPermissions: true } : {}),
+            ...(sel.maxBudgetUsd ? { maxBudgetUsd: sel.maxBudgetUsd } : {})
+          },
+          sel.host,
+          sel.wslUser,
+          sel.sshHost
+        )
+        if (old !== r.newId) api.kill(old)
+        // 被撤掉的那条消息放回输入框：草稿按 sessionId 存，直接记到新会话名下（切过去即生效）
+        if (r.draft) setDrafts((prev) => ({ ...prev, [r.newId as string]: r.draft as string }))
+        void openSession(next)
+        void refreshFull()
+      }
+    },
+    [openSession, refreshFull]
+  )
 
   // 排队消息的手动操作（只在选中会话的输入区显示）
   // 删除：直接出队。发送：出队后走正常 send（不忙时才可点；同时解除 hold → 其余排队消息恢复自动发送）。
@@ -2375,6 +2497,10 @@ export default function App(): JSX.Element {
           <div className={`pane ${currentIsTerminal ? 'hidden' : ''}`}>
             <ChatView
               messages={merged}
+              onLoadOlder={loadOlder}
+              olderBusy={olderBusy}
+              olderFail={olderFail}
+              olderMaxed={atHistoryMax}
               status={status}
               busy={busy}
               errMsg={errMsg}
@@ -2610,6 +2736,7 @@ export default function App(): JSX.Element {
         )}
       </div>
       {toast && <div className="toast">{toast}</div>}
+      {rewindSel && <RewindDialog sel={rewindSel} onClose={() => setRewindSel(null)} onDone={onRewindDone} />}
       {(showNew || newInDir) && (
         <NewSessionModal
           onClose={() => {

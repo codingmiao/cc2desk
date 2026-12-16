@@ -476,6 +476,12 @@ export async function readHistoryTail(file: string, tail: number, lazyTotal: boo
     tailCache.delete(file)
     return readHistoryTail(file, tail, lazyTotal)
   }
+  if (e.tail > tail) {
+    // 缓存里的条数比这次要的多（点过「加载更早的消息」后切走再回来）：裁到这次的条数，
+    // 裁掉的记进 cut（横幅数字 = 更早的 + 裁掉的，总数不变）。以前只有固定一个条数，走不到这里。
+    e.tail = tail
+    trimTail(e)
+  }
   startCounting(e)
   let older = e.older
   if (older === null && (!lazyTotal || e.countEnd <= INLINE_COUNT_BYTES) && e.counting) {

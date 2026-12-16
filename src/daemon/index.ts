@@ -48,6 +48,7 @@ import { InputPump, StreamAssembler, holdIfQueued as holdIfQueuedPure, isToolRes
 import { TaskStateTracker } from '../main/pure/task-state'
 import { extractSettingsArg } from '../main/pure/settings-args'
 import { readHistory, readHistoryOmitted, readUserInputs, listCommands, listWorkspacesIn, projectsRoot } from '../main/pure/projects'
+import { readRewindList } from '../main/pure/rewind'
 import {
   readFilePure,
   readImagePure,
@@ -476,6 +477,8 @@ function buildSdkOptions(
     canUseTool,
     extraArgs: extra,
     env: { ...process.env, ...relayEnv },
+    // /rewind 恢复代码要用（与 claude.ts 同构）
+    enableFileCheckpointing: true,
     systemPrompt:
       typeof opts.collabAppend === 'string' && opts.collabAppend
         ? { type: 'preset', preset: 'claude_code', append: opts.collabAppend }
@@ -505,6 +508,8 @@ function buildSdkOptions(
   if (opts.forkFrom) {
     o.resume = opts.forkFrom
     o.forkSession = true
+    // /rewind 恢复对话：只保留到这条为止的内容
+    if (opts.forkAt) o.resumeSessionAt = opts.forkAt
   }
   if (opts.fullPermissions) {
     o.permissionMode = 'bypassPermissions'
@@ -942,7 +947,7 @@ function dirArgs(op: string, args: Record<string, unknown>): { dir: string; sess
   if (dirArgsNeedsSid.has(op) && !/^[A-Za-z0-9_-]+$/.test(sessionId)) throw new Error(`${op} 缺少或非法 sessionId`)
   return { dir, sessionId }
 }
-const dirArgsNeedsSid = new Set(['readHistory', 'saveMeta', 'renameSession', 'deleteSession', 'copySession'])
+const dirArgsNeedsSid = new Set(['readHistory', 'saveMeta', 'renameSession', 'deleteSession', 'copySession', 'rewindList'])
 // readUserInputs 只要 dir。以 cwd 为目标的只读列表 op：空/相对 cwd 会相对 daemon 的 home 去读 → 拒。
 function cwdArg(op: string, args: Record<string, unknown>): string {
   const cwd = String(args['cwd'] ?? '')
@@ -1064,6 +1069,22 @@ async function handleRequest(req: RemoteRequest): Promise<void> {
       await stopBackgroundTask(String(args['sessionId'] ?? ''), String(args['taskId'] ?? ''))
       respond(id, null)
       return
+    // /rewind：列表读会话文件（与主进程同一份 pure/rewind.ts）；恢复代码走该会话的 SDK 句柄
+    case 'rewindList': {
+      const d = dirArgs('rewindList', args)
+      respond(id, await readRewindList(path.join(projectsRoot(), d.dir, d.sessionId + '.jsonl')))
+      return
+    }
+    case 'rewindDryRun':
+    case 'rewindFiles': {
+      const sid = String(args['sessionId'] ?? '')
+      const uuid = String(args['uuid'] ?? '')
+      const t = sessions.get(sid)
+      if (!t) throw new Error('会话不在线')
+      if (!t.q) throw new Error('会话未就绪')
+      respond(id, await t.q.rewindFiles(uuid, { dryRun: op === 'rewindDryRun' }))
+      return
+    }
     case 'setForeground': {
       // 前台切换：清未读（completed/needs-confirm → idle）+ 通知本地端不再弹
       const sid = args['sessionId']

@@ -115,6 +115,11 @@ interface Props {
   hasSelection: boolean
   // 正在读当前会话的历史（大会话 / 远端）：消息区显示「正在加载」而不是"没有会话"的空提示。
   histLoading?: boolean
+  // 「加载更早的消息」（顶部横幅下方的按钮）：点一次多读 100 条。olderMaxed = 已到上限，不再给按钮。
+  onLoadOlder?: () => void
+  olderBusy?: boolean
+  olderFail?: boolean
+  olderMaxed?: boolean
   readOnly: boolean
   // 当前是否显示（内置模式可见）。变可见时自动聚焦输入框——从终端切过来焦点还留在
   // 被隐藏的 xterm 上，不聚焦就得先点一下才能敲字（对齐 Terminal 的 term.focus()）。
@@ -967,6 +972,7 @@ const BUILTIN_COMMANDS: CommandItem[] = [
   { name: 'config', desc: '配置' },
   { name: 'model', desc: '切换模型' },
   { name: 'cost', desc: '查看用量' },
+  { name: 'rewind', desc: '回退到某条消息之前（代码和/或对话）' },
   { name: 'doctor', desc: '诊断' },
   { name: 'memory', desc: '编辑记忆' },
   { name: 'permissions', desc: '权限' },
@@ -1725,7 +1731,11 @@ export const Message = memo(function Message({
   latestTodoId,
   roundChange,
   stopDup,
-  defaultThinkOpen
+  defaultThinkOpen,
+  onLoadOlder,
+  olderBusy,
+  olderFail,
+  olderMaxed
 }: {
   m: ChatMessage
   // 流式气泡被本条接替时，用户已点开了思考块 → 本条挂载时保持展开（之后仍由用户点击决定）
@@ -1737,6 +1747,11 @@ export const Message = memo(function Message({
   subagentLog?: string
   latestTodoId?: string | null
   roundChange?: RoundChange
+  // 只传给顶部横幅那一条（其余是 undefined，引用稳定 → 不影响 memo）
+  onLoadOlder?: () => void
+  olderBusy?: boolean
+  olderFail?: boolean
+  olderMaxed?: boolean
 }): JSX.Element | null {
   const thinkRef = useRef<HTMLDetailsElement>(null)
   useEffect(() => {
@@ -1745,13 +1760,28 @@ export const Message = memo(function Message({
   // 历史截断横幅：readHistory 只渲染最近 N 条时，在顶部插一条 system 消息
   // （parseEvent 从不产出 system kind，故此处必为截断提示）。text = 被省略的条数。
   if (m.kind === 'system') {
+    // 按钮画在横幅外面（兄弟节点）：横幅自己的文字不变，脚本和用户看到的说法都跟以前一样
     return (
-      <div className="history-omitted">
-        {m.text
-          ? `更早的 ${m.text} 条消息未显示（仅渲染最近上下文，完整历史仍在会话文件中）`
-          : // 大会话的总数在后台数、数完 App 再补上；没数出来之前不带数字
-            '更早的消息未显示（仅渲染最近上下文，完整历史仍在会话文件中）'}
-      </div>
+      <>
+        <div className="history-omitted">
+          {m.text
+            ? `更早的 ${m.text} 条消息未显示（仅渲染最近上下文，完整历史仍在会话文件中）`
+            : // 大会话的总数在后台数、数完 App 再补上；没数出来之前不带数字
+              '更早的消息未显示（仅渲染最近上下文，完整历史仍在会话文件中）'}
+        </div>
+        {!olderMaxed && onLoadOlder && (
+          <button
+            type="button"
+            className="history-more"
+            data-testid="history-more"
+            disabled={olderBusy}
+            aria-busy={olderBusy}
+            onClick={onLoadOlder}
+          >
+            {olderBusy ? '正在加载更早的消息…' : olderFail ? '加载失败，点击重试' : '加载更早的消息'}
+          </button>
+        )}
+      </>
     )
   }
   if (m.kind === 'result') {
@@ -1989,6 +2019,10 @@ export function ChatView({
   bottomRef,
   hasSelection,
   histLoading,
+  onLoadOlder,
+  olderBusy,
+  olderFail,
+  olderMaxed,
   readOnly,
   preparing,
   connNotice,
@@ -2423,10 +2457,12 @@ export function ChatView({
   const allCmds = useMemo<CommandItem[]>(() => {
     const sdk = settings?.supportedCommands
     if (sdk && sdk.length) {
-      return sdk.map((c) => ({
+      const fromSdk = sdk.map((c) => ({
         name: c.name,
         desc: c.argumentHint ? `${c.description} ${c.argumentHint}` : c.description || undefined
       }))
+      // SDK 的命令表里没有 /rewind（它是 cc2desk 界面里自己实现的）→ 补进去，否则菜单不提示、也选不到
+      return fromSdk.some((c) => c.name === 'rewind') ? fromSdk : [BUILTIN_COMMANDS.find((c) => c.name === 'rewind')!, ...fromSdk]
     }
     return [...BUILTIN_COMMANDS, ...projCmds.map((n) => ({ name: n, desc: '项目命令' }))]
   }, [settings?.supportedCommands, projCmds])
@@ -2535,10 +2571,13 @@ export function ChatView({
     editRef.current.clear()
     const t = input.trim()
     if (!t) return
-    if (t) setHistory((h) => [t, ...h])
+    // /rewind 是界面命令（App 里拦下来开弹窗，不发给模型）：不进 ↑ 历史，也不排队——
+    // 生成中照常交给 App，由它提示"等它停下来再回退"（排进队列的话会在本轮结束后被当普通消息发出去）
+    const isRewind = t === '/rewind'
+    if (!isRewind) setHistory((h) => [t, ...h])
     // busy 中不直接发送（与按钮一致：生成中按钮已换成"停止"）——键盘 Enter 若不拦，会在
     // 运行中的回合里再压一条消息进泵、UI 上看不见。改为进排队列表，本轮结束后按顺序发。
-    if (busy) {
+    if (busy && !isRewind) {
       // 入队成功才清输入框（没入队就留着，别把用户打的内容吞了）
       if (onEnqueue(t)) setInput('')
     } else onSend()
@@ -2604,15 +2643,17 @@ export function ChatView({
     }
     // 翻出来的历史输入以 / 开头（如 /model）会顺带弹出命令菜单；此时 ↑↓ 仍归历史时间线，
     // 否则被菜单抢走移高亮，↓ 回不到草稿、卡在这条历史里。回到草稿位（idx -1）后菜单才接管 ↑↓。
-    if (menuOpen && histIdxRef.current === -1) {
+    // 没有匹配项时菜单自己不画（CommandMenu 全空自动关）→ 这里也不能拦键：否则输入 "/xxx" 按 Enter
+    // 会被 pick('') 改成 "/ "，命令没了也没发出去（/rewind 就是这样被吞的）。
+    if (menuOpen && items.length > 0 && histIdxRef.current === -1) {
       if (e.key === 'ArrowDown') {
         e.preventDefault()
-        setHl((h) => (items.length ? (h + 1) % items.length : 0))
+        setHl((h) => (h + 1) % items.length)
         return
       }
       if (e.key === 'ArrowUp') {
         e.preventDefault()
-        setHl((h) => (items.length ? (h - 1 + items.length) % items.length : 0))
+        setHl((h) => (h - 1 + items.length) % items.length)
         return
       }
       if (e.key === 'Enter' || e.key === 'Tab') {
@@ -2944,6 +2985,10 @@ export function ChatView({
             latestTodoId={latestTodoId}
             roundChange={m.kind === 'result' ? roundChanges.get(m.id) : undefined}
             defaultThinkOpen={i === messages.length - 1 && !!m.thinking && streamThinkOpenRef.current}
+            onLoadOlder={m.kind === 'system' ? onLoadOlder : undefined}
+            olderBusy={m.kind === 'system' ? olderBusy : undefined}
+            olderFail={m.kind === 'system' ? olderFail : undefined}
+            olderMaxed={m.kind === 'system' ? olderMaxed : undefined}
           />
         ))}
         {/* 回合开始 → 首个 token 之间的"正在思考"指示（busy 且尚无流式内容） */}

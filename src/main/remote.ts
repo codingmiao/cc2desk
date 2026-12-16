@@ -44,7 +44,9 @@ import type {
   RemoteProgress,
   SessionSettings,
   SkillInfo,
-  StartSessionOpts
+  StartSessionOpts,
+  RewindFilesResult,
+  RewindRow
 } from '../shared/types'
 
 export type { RemoteProgress }
@@ -848,6 +850,20 @@ export async function remoteStopBackgroundTask(sessionId: string, taskId: string
   const conn = connOf(sessionId)
   if (!conn) throw new Error('会话不在线')
   await conn.rpc('stopBackgroundTask', { sessionId, taskId })
+}
+
+// ---- /rewind（内置模式）----
+// 恢复代码要该会话自己的 SDK 句柄（文件快照在 CLI 进程里）→ 只能找它所在的连接。
+export async function remoteRewindFiles(sessionId: string, uuid: string, dryRun: boolean): Promise<RewindFilesResult> {
+  const conn = connOf(sessionId)
+  if (!conn) throw new Error('会话不在线')
+  return conn.rpc<RewindFilesResult>(dryRun ? 'rewindDryRun' : 'rewindFiles', { sessionId, uuid })
+}
+
+// 列表读远端的会话文件（daemon 用同一份 pure/rewind.ts）。按 host 键取连接。
+export async function remoteReadRewindList(opts: Pick<StartSessionOpts, 'host' | 'wslUser' | 'sshHost'>, dir: string, sessionId: string): Promise<RewindRow[]> {
+  const conn = await getConn({ host: opts.host, cwd: '', wslUser: opts.wslUser, sshHost: opts.sshHost })
+  return conn.rpc<RewindRow[]>('rewindList', { dir, sessionId })
 }
 
 export async function remoteGetContextUsage(sessionId: string): Promise<ContextUsage | null> {

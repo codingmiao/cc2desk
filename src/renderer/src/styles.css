@@ -2386,6 +2386,29 @@ body {
   background: var(--c2d-bg-elev);
 }
 
+/* 「加载更早的消息」：画在截断横幅下方（居中的小按钮） */
+.history-more {
+  display: block;
+  margin: -4px auto 10px;
+  padding: 4px 14px;
+  font-size: 12px;
+  font-family: var(--c2d-font-mono);
+  color: var(--c2d-accent);
+  background: transparent;
+  border: 1px solid var(--c2d-border);
+  border-radius: var(--c2d-radius-sm);
+  cursor: pointer;
+  transition: background var(--c2d-dur-fast) var(--c2d-ease), border-color var(--c2d-dur-fast) var(--c2d-ease);
+}
+.history-more:hover:not(:disabled) {
+  background: var(--c2d-accent-soft);
+  border-color: var(--c2d-accent);
+}
+.history-more:disabled {
+  color: var(--c2d-text-faint);
+  cursor: default;
+}
+
 /* 切到一个历史还在读的会话（大会话 / 远端）：消息区顶部的占位 */
 .hist-loading {
   padding: 18px 0;
@@ -6151,4 +6174,130 @@ body {
   border-radius: var(--c2d-radius-xs);
   white-space: pre-wrap;
   word-break: break-word;
+}
+
+/* ===================== /rewind 回退弹窗 ===================== */
+.rewind-backdrop {
+  z-index: 100;
+}
+.rewind-modal {
+  width: 640px;
+  display: flex;
+  flex-direction: column;
+}
+.rewind-modal h3 {
+  margin-bottom: 12px;
+}
+.rewind-sub {
+  font-size: 12px;
+  color: var(--c2d-text-dim);
+  margin: 0 0 12px;
+  line-height: 1.5;
+}
+.rewind-list {
+  border: 1px solid var(--c2d-border);
+  border-radius: var(--c2d-radius-sm);
+  background: var(--c2d-bg-elev);
+  max-height: 46vh;
+  overflow-y: auto;
+  padding: 4px;
+  min-height: 120px;
+}
+.rewind-row {
+  padding: 8px 10px;
+  border-radius: var(--c2d-radius-xs);
+  cursor: pointer;
+  user-select: none;
+}
+.rewind-row.focused {
+  background: var(--c2d-bg-hover);
+  box-shadow: inset 2px 0 0 var(--c2d-accent);
+}
+.rewind-row-text {
+  font-size: 13px;
+  line-height: 1.45;
+  color: var(--c2d-text);
+  white-space: pre-wrap;
+  word-break: break-word;
+  display: -webkit-box;
+  -webkit-line-clamp: 2;
+  -webkit-box-orient: vertical;
+  overflow: hidden;
+}
+.rewind-row-stat {
+  font-size: 12px;
+  color: var(--c2d-text-dim);
+  margin-top: 2px;
+}
+.rewind-row-time,
+.rewind-row-now .rewind-row-text,
+.rewind-row-now .rewind-row-stat {
+  font-family: var(--c2d-font-sans);
+}
+.rewind-row-now .rewind-row-text {
+  color: var(--c2d-text-dim);
+}
+.rewind-msg {
+  border: 1px solid var(--c2d-border);
+  border-radius: var(--c2d-radius-sm);
+  background: var(--c2d-bg-elev);
+  padding: 10px 12px;
+  margin-bottom: 12px;
+  user-select: text;
+}
+.rewind-msg-time {
+  font-size: 12px;
+  color: var(--c2d-text-dim);
+  margin-bottom: 4px;
+}
+.rewind-msg-text {
+  font-size: 13px;
+  line-height: 1.5;
+  white-space: pre-wrap;
+  word-break: break-word;
+  max-height: 160px;
+  overflow-y: auto;
+}
+.rewind-opts {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+.rewind-opt {
+  text-align: left;
+  justify-content: flex-start;
+}
+.rewind-opt.focused {
+  outline: 2px solid var(--c2d-accent);
+  outline-offset: -2px;
+}
+.rewind-opt.rewind-never {
+  background: transparent;
+  border-color: transparent;
+  color: var(--c2d-text-dim);
+}
+.rewind-hints {
+  margin-top: 12px;
+  font-size: 12px;
+  line-height: 1.6;
+  color: var(--c2d-text-dim);
+}
+.rewind-note {
+  font-size: 13px;
+  color: var(--c2d-text-dim);
+  padding: 28px 0;
+  text-align: center;
+}
+.rewind-retry {
+  font-size: 12px;
+  margin-top: 6px;
+}
+.rewind-warn {
+  color: var(--c2d-warn);
+  text-align: left;
+  padding: 6px 0;
+}
+.rewind-modal .actions {
+  margin-top: 14px;
+  padding-top: 12px;
 }

@@ -34,7 +34,8 @@ import {
   remoteSetEffort,
   remoteSetAutoAnswer,
   remoteStopBackgroundTask,
-  remoteGetContextUsage
+  remoteGetContextUsage,
+  remoteRewindFiles
 } from './remote'
 import type {
   BgTask,
@@ -44,7 +45,8 @@ import type {
   SessionSettings,
   SessionStatus,
   StartSessionOpts,
-  PermissionRequest
+  PermissionRequest,
+  RewindFilesResult
 } from '../shared/types'
 import type {
   Query,
@@ -332,6 +334,15 @@ export async function stopBackgroundTask(sessionId: string, taskId: string): Pro
   await s.q.stopTask(taskId)
 }
 
+// /rewind 恢复代码：把文件还原到发某条消息之前的状态（SDK 的文件快照；没开 checkpointing 的
+// 旧会话 → canRewind=false）。dryRun 只试算不落盘（确认页的数字用它）。要求会话在线（快照在 CLI 进程里）。
+export async function rewindFiles(sessionId: string, uuid: string, dryRun: boolean): Promise<RewindFilesResult> {
+  const s = sessions.get(sessionId)
+  if (!s) return remoteRewindFiles(sessionId, uuid, dryRun)
+  if (!s.q) throw new Error('会话不在线')
+  return s.q.rewindFiles(uuid, { dryRun })
+}
+
 // getContextUsage full detail 的渲染投影（只留 UI 要的；summary 降级时下钻字段缺省 → UI 隐藏）
 function projectContextUsage(r: any): ContextUsage {
   const num = (v: unknown): number => (typeof v === 'number' ? v : 0)
@@ -447,6 +458,8 @@ function buildSdkOptions(
     includePartialMessages: true,
     canUseTool,
     extraArgs: extra,
+    // /rewind 恢复代码要用：CLI 在每次改文件前留快照（终端模式默认也开着）
+    enableFileCheckpointing: true,
     systemPrompt: collabAppend ? { type: 'preset', preset: 'claude_code', append: collabAppend } : { type: 'preset', preset: 'claude_code' },
     // 进程内 MCP server：peers_list / peer_send（常驻，组外会话里闲置，见 pure/peers.ts）
     mcpServers: {
@@ -462,6 +475,8 @@ function buildSdkOptions(
   if (opts.forkFrom) {
     o.resume = opts.forkFrom
     o.forkSession = true
+    // /rewind 恢复对话：只保留到这条（所选消息的上一条）为止的内容
+    if (opts.forkAt) o.resumeSessionAt = opts.forkAt
   }
   if (opts.fullPermissions) {
     o.permissionMode = 'bypassPermissions'

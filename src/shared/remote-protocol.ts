@@ -10,10 +10,11 @@
 import type { LiveEvent } from './types'
 
 // 协议版本：两端 hello 握手比对，不一致即拒绝连接（防老 client 连新 daemon）。
+//   4：/rewind（rewindList / rewindDryRun / rewindFiles；StartSessionOpts.forkAt）
 //   3：状态栏“自动回答”开关（setAutoAnswer，提问在 daemon 的 canUseTool 里直接答掉）
 //   2：会话元信息写（saveMeta/renameSession/deleteSession/copySession）+ 技能/MCP/agents 列表
 //      （与本地 Windows 内置模式对齐，见 pure/session-meta.ts）
-export const REMOTE_PROTOCOL_VERSION = 3
+export const REMOTE_PROTOCOL_VERSION = 4
 
 // ---- op 名单（与本地 IPC 面 1:1，见 DESIGN-REMOTE.md §2.4）----
 export type RemoteOp =
@@ -31,6 +32,10 @@ export type RemoteOp =
   | 'getSettings'
   | 'getContextUsage'
   | 'stopBackgroundTask'
+  // /rewind（内置模式）：列表读会话 jsonl，恢复代码走 SDK 文件快照
+  | 'rewindList'
+  | 'rewindDryRun'
+  | 'rewindFiles'
   | 'setForeground'
   | 'listWorkspaces'
   | 'readHistory'

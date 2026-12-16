@@ -199,6 +199,12 @@ export const MAX_IMAGE_BYTES = 20_000_000
 // 一次性建 ~1.6 万个组件 + 跑 shiki 高亮，主线程阻塞数分钟 → 切内置模式卡死整机。
 // 截断只影响渲染，不影响 resume（SDK 从 jsonl 全量恢复上下文）。main 与 renderer 共用。
 export const HISTORY_RENDER_CAP = 100
+// 「加载更早的消息」：每点一次多读 STEP 条；已加载条数到 MAX 为止（列表没有虚拟化，全部消息
+// 都在 DOM 里，每个实时事件都要把它们过一遍——上限由实测定，见 _pw/older_perf.cjs）。
+export const HISTORY_RENDER_STEP = 100
+// 实测（每条助手消息都带代码块的加重会话，_pw/older_perf.cjs）：打字 / 流式输出期间 1000 条以内没有长任务，
+// 2000 条偶尔一次 ~50ms，3000 条打字最大卡 ~126ms、一轮流式输出里 27 次长任务。所以停在 2000。
+export const HISTORY_RENDER_MAX = 2000
 
 export interface ChatMessage {
   id: string
@@ -393,8 +399,37 @@ export interface StartSessionOpts {
   maxBudgetUsd?: number
   // Side Chat 带上下文分叉：resume = forkFrom 且 forkSession: true → 新 sessionId，原会话不动。
   forkFrom?: string
+  // 分叉点（/rewind 恢复对话用）：forkFrom + resumeSessionAt = 该条消息的 parentUuid → 新会话只保留
+  // 这条消息之前的内容（原会话文件不动）。与 forkFrom 搭配；null = 从头开始（不传 forkFrom）。
+  forkAt?: string
   // 协作组成员会话：追加进系统提示的"协作组"一节（主进程 collabAppendForOpts 算好，随 opts 带给远端 daemon）。非成员不设。
   collabAppend?: string
+}
+
+// ---- /rewind（内置模式，对齐终端的 /rewind）----
+// 列表里的一行 = 用户亲手发的一条消息（旧 → 新）。files/insertions/deletions = 这条消息之后那一轮里
+// Edit/Write 改动的统计（从会话记录里的补丁算，只是列表上的概览）。
+export interface RewindRow {
+  uuid: string
+  // 这条消息在会话记录里的上一条：恢复对话时从这里分叉。null = 它是第一条（分叉出来的是空会话）
+  parentUuid: string | null
+  text: string
+  ts: number
+  files: number
+  insertions: number
+  deletions: number
+  // 改动的文件里第一个的完整路径（列表上只显示文件名）
+  file?: string
+}
+// SDK rewindFiles 的结果（dryRun 试算与真恢复同一形状）
+export interface RewindFilesResult {
+  canRewind: boolean
+  error?: string
+  filesChanged?: string[]
+  insertions?: number
+  deletions?: number
+  // 真恢复时因符号链接/硬链接等安全原因被跳过的文件数（试算不带）
+  skippedLinks?: number
 }
 
 // ---- P3 定时任务（scheduler）----

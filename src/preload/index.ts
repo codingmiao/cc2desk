@@ -46,6 +46,11 @@ contextBridge.exposeInMainWorld('cc2desk', {
   stopBackgroundTask: (sessionId: string, taskId: string) =>
     ipcRenderer.invoke('session:stopBackgroundTask', sessionId, taskId),
   getContextUsage: (sessionId: string) => ipcRenderer.invoke('session:getContextUsage', sessionId),
+  // /rewind（内置模式）：列表（按会话文件）；试算 / 真正恢复代码（会话必须在线）。
+  rewindList: (wsDir: string, sessionId: string, host: string, wslUser?: string, sshHost?: string) =>
+    ipcRenderer.invoke('session:rewindList', wsDir, sessionId, host, wslUser, sshHost),
+  rewindDryRun: (sessionId: string, uuid: string) => ipcRenderer.invoke('session:rewindDryRun', sessionId, uuid),
+  rewindFiles: (sessionId: string, uuid: string) => ipcRenderer.invoke('session:rewindFiles', sessionId, uuid),
   setForeground: (sessionId: string | null) => ipcRenderer.send('session:setForeground', sessionId),
   // 会话元信息四件套：ssh 会话多带 sshHost（sidecar 在远端，交 daemon 写）。
   renameSession: (wsDir: string, sessionId: string, title: string, host: string, wslUser?: string, sshHost?: string) =>

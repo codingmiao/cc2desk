@@ -21,6 +21,7 @@ import {
   migrateSessionUser
 } from './storage'
 import { readHistoryOmitted } from './pure/projects'
+import { readRewindList } from './pure/rewind'
 import { listSkills } from './skills'
 import { listMcpServers } from './mcp'
 import { listAgents } from './agents'
@@ -47,7 +48,8 @@ import {
   setSessionEffort,
   setSessionAutoAnswer,
   stopBackgroundTask,
-  getContextUsage
+  getContextUsage,
+  rewindFiles
 } from './claude'
 import {
   onRemoteProgress,
@@ -71,7 +73,8 @@ import {
   remoteCopySession,
   remoteListSkills,
   remoteListMcp,
-  remoteListAgents
+  remoteListAgents,
+  remoteReadRewindList
 } from './remote'
 import { startPty, writePty, resizePty, stopPty, stopPtyBySession, stopAllPty, isPtyLive, livePtyIds, ptySessionId, adoptPty, sweepOrphanConhosts, sweepDeadParentConhosts } from './pty'
 import {
@@ -516,6 +519,18 @@ function registerIpc(): void {
 
   // 上下文用量（full → summary 降级 → null）
   ipcMain.handle('session:getContextUsage', (_e, sessionId: string) => getContextUsage(sessionId))
+
+  // /rewind（内置模式）：列表读会话文件（windows/wsl 直接读，ssh 走 daemon）；恢复代码走会话的 SDK 句柄。
+  ipcMain.handle(
+    'session:rewindList',
+    async (_e, workspaceDir: string, sessionId: string, host: string, wslUser?: string, sshHost?: string) => {
+      if (host === 'ssh') return remoteReadRewindList({ host, wslUser, sshHost }, workspaceDir, sessionId)
+      const dir = await sessionDir(workspaceDir, host, wslUser)
+      return readRewindList(path.join(dir, sessionId + '.jsonl'))
+    }
+  )
+  ipcMain.handle('session:rewindDryRun', (_e, sessionId: string, uuid: string) => rewindFiles(sessionId, uuid, true))
+  ipcMain.handle('session:rewindFiles', (_e, sessionId: string, uuid: string) => rewindFiles(sessionId, uuid, false))
 
   // 前台切换：renderer 选中会话变化时调（null = 无选中）。驱动状态机"已读"。
   ipcMain.on('session:setForeground', (_e, sessionId: string | null) => setForeground(sessionId))
