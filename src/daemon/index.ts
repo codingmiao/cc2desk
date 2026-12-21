@@ -47,7 +47,7 @@ import { autoAnswerDecision } from '../shared/auto-answer'
 import { InputPump, StreamAssembler, holdIfQueued as holdIfQueuedPure, isToolResultOnly, noteQueued, onPromptStarted, queuedTurnStarted, releaseQueuedHold } from '../main/pure/stream'
 import { TaskStateTracker } from '../main/pure/task-state'
 import { extractSettingsArg } from '../main/pure/settings-args'
-import { readHistory, readHistoryOmitted, readUserInputs, listCommands, listWorkspacesIn, projectsRoot } from '../main/pure/projects'
+import { readHistory, readHistoryOmitted, resetHistory, readUserInputs, listCommands, listWorkspacesIn, projectsRoot } from '../main/pure/projects'
 import { readRewindList } from '../main/pure/rewind'
 import {
   readFilePure,
@@ -505,10 +505,11 @@ function buildSdkOptions(
     }
   }
   if (opts.resumeId) o.resume = opts.resumeId
+  // /rewind 原地回退（claude.ts buildSdkOptions 同款）：同 id 从回退点继续，不 fork
+  if (opts.resumeAt && !opts.forkFrom) o.resumeSessionAt = opts.resumeAt
   if (opts.forkFrom) {
     o.resume = opts.forkFrom
     o.forkSession = true
-    // /rewind 恢复对话：只保留到这条为止的内容
     if (opts.forkAt) o.resumeSessionAt = opts.forkAt
   }
   if (opts.fullPermissions) {
@@ -720,10 +721,12 @@ async function runMessageLoop(
 function makeCanUseTool(s: RemoteSess): CanUseTool {
   return async (toolName, input, o) => {
     if (toolName.startsWith('mcp__cc2desk__')) return { behavior: 'allow', updatedInput: input }
-    // 自动回答开着：提问不等用户，直接答固定话术（赶在置 waiting-permission 之前）
-    if (s.autoAnswer && toolName === 'AskUserQuestion') {
-      const auto = autoAnswerDecision(input)
-      if (auto) return auto
+    // 自动回答开着：提问不等用户，直接答固定话术；权限类请求也直接放行（赶在置 waiting-permission 之前）
+    if (s.autoAnswer) {
+      if (toolName === 'AskUserQuestion') {
+        const auto = autoAnswerDecision(input)
+        if (auto) return auto
+      } else return { behavior: 'allow', updatedInput: input }
     }
     s.status = 'waiting-permission'
     applyStreamEvent(s.id, 'Notification', 'permission_prompt')
@@ -1115,6 +1118,13 @@ async function handleRequest(req: RemoteRequest): Promise<void> {
     case 'historyOmitted':
       respond(id, await readHistoryOmitted(dirArgs('historyOmitted', args).sessionId, path.join(projectsRoot(), dirArgs('historyOmitted', args).dir)))
       return
+    // 原地 /rewind 后作废尾读缓存（与本地 session:historyReset 同语义）
+    case 'historyReset': {
+      const ra = dirArgs('historyReset', args)
+      resetHistory(ra.sessionId, path.join(projectsRoot(), ra.dir))
+      respond(id, true)
+      return
+    }
     case 'readUserInputs': {
       // sessionId 可选：传了必须合法，这个会话自己的输入排到最前
       const sid = args['sessionId']

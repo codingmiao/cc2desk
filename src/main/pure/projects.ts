@@ -15,6 +15,9 @@ import {
   readHistoryTail,
   readHistoryOmitted as tailOmitted,
   scanUserInputs,
+  mainChainUuids,
+  chainNode,
+  resetHistoryTail,
   type MetricsState
 } from './jsonl-tail'
 import { isPeerInboundText } from '../../shared/peers'
@@ -470,6 +473,10 @@ export async function readHistory(
   } catch {
     return []
   }
+  // 主链过滤（与 readHistoryTail 同一语义，见 jsonl-tail.ts）：先反向算出主链 uuid 集合，
+  // 正向喂的时候跳过废弃分支（/rewind 旧尾巴、重试死端）。全量路径只有外部接口等内部用途，
+  // 多一遍轻量扫描（只挑带 uuid 的行）可以接受。
+  const keep = await mainChainUuids(file, end)
   const msgs: ChatMessage[] = []
   const st: MetricsState = { retryCount: 0 }
   await scanForward(file, 0, end, (line) => {
@@ -479,6 +486,7 @@ export async function readHistory(
     } catch {
       return
     }
+    if (chainNode(ev) && !keep.has(ev.uuid)) return
     feedEvent(msgs, ev, st)
   })
   return msgs
@@ -487,6 +495,13 @@ export async function readHistory(
 // readHistory(tail) 顶部横幅上的数字还没数出来时用它取（数完才返回；没有更早的消息 → null）。
 export async function readHistoryOmitted(sessionId: string, workspaceDir: string): Promise<number | null> {
   return tailOmitted(path.join(workspaceDir, `${sessionId}.jsonl`))
+}
+
+// 丢掉某会话的尾读缓存（下次 readHistory(tail) 整份重扫，重扫会做主链过滤）。
+// 原地 /rewind（同 id resume + resumeSessionAt）之后调用：新进程从回退点续写的分支
+// 可能还没落盘，extendTail 的分支检测兜不住这种情况。
+export function resetHistory(sessionId: string, workspaceDir: string): void {
+  resetHistoryTail(path.join(workspaceDir, `${sessionId}.jsonl`))
 }
 
 // ↑ 输入历史。当前会话（sessionId）自己收到的输入排最前、新的在前；其后才是本工作区其它

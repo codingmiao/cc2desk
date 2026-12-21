@@ -20,7 +20,7 @@ import {
   migrateWorkspace,
   migrateSessionUser
 } from './storage'
-import { readHistoryOmitted } from './pure/projects'
+import { readHistoryOmitted, resetHistory } from './pure/projects'
 import { readRewindList } from './pure/rewind'
 import { listSkills } from './skills'
 import { listMcpServers } from './mcp'
@@ -58,6 +58,7 @@ import {
   remoteListCommands,
   remoteReadHistory,
   remoteReadHistoryOmitted,
+  remoteHistoryReset,
   remoteSaveImage,
   remoteListDir,
   remoteReadFile,
@@ -364,6 +365,17 @@ function registerIpc(): void {
       if (host === 'ssh') return remoteReadHistory(sshHost, workspaceDir, sessionId, tail)
       const dir = await sessionDir(workspaceDir, host, wslUser)
       return readHistory(sessionId, dir, tail, tail ? { lazyTotal: true } : undefined)
+    }
+  )
+
+  // 原地 /rewind 后作废尾读缓存：下次读整份重扫（重扫按主链过滤，不显示废弃分支）。
+  // CLI 新进程从回退点续写的字节可能还没落盘，续读检测兜不住，得主动丢缓存。
+  ipcMain.handle(
+    'session:historyReset',
+    async (_e, workspaceDir: string, sessionId: string, host: string, wslUser?: string, sshHost?: string) => {
+      if (host === 'ssh') return remoteHistoryReset(sshHost, workspaceDir, sessionId)
+      resetHistory(sessionId, await sessionDir(workspaceDir, host, wslUser))
+      return true
     }
   )
 

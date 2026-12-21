@@ -471,11 +471,13 @@ function buildSdkOptions(
   }
   s.bypass = !!opts.fullPermissions
   if (opts.resumeId) o.resume = opts.resumeId
+  // /rewind 原地回退：同一个会话 id 从回退点继续（不 fork，对齐 CLI 的 /rewind）。
+  // 前提：进程已被调用方杀掉（restartSession 模式），否则 resume 会和活着的进程撞同一份 jsonl。
+  if (opts.resumeAt && !opts.forkFrom) o.resumeSessionAt = opts.resumeAt
   // Side Chat 带上下文分叉：resume = forkFrom 且 forkSession → 新 sessionId，原会话不动
   if (opts.forkFrom) {
     o.resume = opts.forkFrom
     o.forkSession = true
-    // /rewind 恢复对话：只保留到这条（所选消息的上一条）为止的内容
     if (opts.forkAt) o.resumeSessionAt = opts.forkAt
   }
   if (opts.fullPermissions) {
@@ -726,11 +728,13 @@ function makeCanUseTool(s: LiveSession): CanUseTool {
   return async (toolName, input, o) => {
     // cc2desk 自己的协作工具（peers_list / peer_send）：只读花名册 / 投递消息，不弹权限卡
     if (toolName.startsWith('mcp__cc2desk__')) return { behavior: 'allow', updatedInput: input }
-    // 自动回答开着：提问不等用户，直接答固定话术。赶在置 waiting-permission 之前，
-    // 所以不闪“需要确认”、不弹系统通知、不弹卡。
-    if (toolName === 'AskUserQuestion' && autoAnswerSessions.has(s.id)) {
-      const auto = autoAnswerDecision(input)
-      if (auto) return auto
+    // 自动回答开着：提问不等用户，直接答固定话术；权限类请求（含完全放行模式下仍会拦的
+    // 安全确认）也直接放行。赶在置 waiting-permission 之前，所以不闪“需要确认”、不弹系统通知、不弹卡。
+    if (autoAnswerSessions.has(s.id)) {
+      if (toolName === 'AskUserQuestion') {
+        const auto = autoAnswerDecision(input)
+        if (auto) return auto
+      } else return { behavior: 'allow', updatedInput: input }
     }
     s.status = 'waiting-permission'
     applyStreamEvent(s.id, 'Notification', 'permission_prompt')

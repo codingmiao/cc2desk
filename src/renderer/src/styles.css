@@ -1572,6 +1572,14 @@ body {
   margin-bottom: 3px;
   font-family: var(--c2d-font-mono);
 }
+/* 消息时间：标行旁的浅色小字（今天=时分，跨天=月/日 时分；悬停 title 有完整时间）。
+   走 ::after 而不是真 span：不进 textContent，E2E 对"你"/"Claude"文本的断言不受影响。 */
+.msg .who[data-time]::after {
+  content: attr(data-time);
+  margin-left: 8px;
+  font-size: 11px;
+  opacity: 0.75;
+}
 
 /* markdown 内容 */
 .md {

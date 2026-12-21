@@ -19,6 +19,9 @@ contextBridge.exposeInMainWorld('cc2desk', {
   // historyOmitted：readHistory(tail) 顶部横幅的数字还没数出来时用它取（null = 没有更早的消息）。
   historyOmitted: (wsDir: string, sessionId: string, host: string, wslUser?: string, sshHost?: string) =>
     ipcRenderer.invoke('session:historyOmitted', wsDir, sessionId, host, wslUser, sshHost),
+  // historyReset：原地 /rewind 后作废尾读缓存，下次 readHistory 整份重扫（按主链过滤，不显示废弃分支）。
+  historyReset: (wsDir: string, sessionId: string, host: string, wslUser?: string, sshHost?: string) =>
+    ipcRenderer.invoke('session:historyReset', wsDir, sessionId, host, wslUser, sshHost),
   // sessionId：当前会话，它自己的输入排在最前。
   inputHistory: (cwd: string, host: string, wslUser?: string, sshHost?: string, sessionId?: string) =>
     ipcRenderer.invoke('session:inputHistory', cwd, host, wslUser, sshHost, sessionId),

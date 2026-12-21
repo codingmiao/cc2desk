@@ -399,9 +399,12 @@ export interface StartSessionOpts {
   maxBudgetUsd?: number
   // Side Chat 带上下文分叉：resume = forkFrom 且 forkSession: true → 新 sessionId，原会话不动。
   forkFrom?: string
-  // 分叉点（/rewind 恢复对话用）：forkFrom + resumeSessionAt = 该条消息的 parentUuid → 新会话只保留
-  // 这条消息之前的内容（原会话文件不动）。与 forkFrom 搭配；null = 从头开始（不传 forkFrom）。
+  // 分叉点（与 forkFrom 搭配的历史用法）：forkFrom + resumeSessionAt。
   forkAt?: string
+  // /rewind 原地回退：与 resumeId 同用 → resume = resumeId 且 resumeSessionAt = 该条消息的 parentUuid，
+  // 不 forkSession。同一个会话 id 从回退点继续（对齐 CLI 的 /rewind），jsonl 里旧尾巴成废弃分支，
+  // 历史回放按主链过滤不显示（pure/jsonl-tail.ts）。回退到第一条消息之前时调用方走"新空会话"。
+  resumeAt?: string
   // 协作组成员会话：追加进系统提示的"协作组"一节（主进程 collabAppendForOpts 算好，随 opts 带给远端 daemon）。非成员不设。
   collabAppend?: string
 }
@@ -411,7 +414,8 @@ export interface StartSessionOpts {
 // Edit/Write 改动的统计（从会话记录里的补丁算，只是列表上的概览）。
 export interface RewindRow {
   uuid: string
-  // 这条消息在会话记录里的上一条：恢复对话时从这里分叉。null = 它是第一条（分叉出来的是空会话）
+  // 这条消息在会话记录里的上一条：原地回退时作为 resumeAt（回退到这条消息之前）。
+  // null = 它是第一条（原地回退表达不了，走"同 id 起全新空会话"）
   parentUuid: string | null
   text: string
   ts: number

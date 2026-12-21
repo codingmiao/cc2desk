@@ -187,9 +187,10 @@ export default function App(): JSX.Element {
     setPendingPerms(n)
     return true
   }
-  // 自动回答（状态栏开关）：sessionId → 开，只在内存里，默认关。真正答掉提问的是主进程 / daemon
-  // （canUseTool 里直接放行，提问根本不会发到这里）。这里再兜一层：万一提问事件还是到了
-  // （比如远端 daemon 刚重连、开关还没重新下发），开着的会话照样当场答掉，不让人卡在提问上。
+  // 自动回答（状态栏开关）：sessionId → 开，只在内存里，默认关。真正答掉提问 / 放行确认的是
+  // 主进程 / daemon（canUseTool 里直接放行，请求根本不会发到这里）。这里再兜一层：万一权限事件
+  // 还是到了（比如远端 daemon 刚重连、开关还没重新下发），开着的会话照样当场答掉 / 放行，
+  // 不让人卡在提问或确认上。
   const autoAnswerRef = useRef<Record<string, boolean>>({})
   const [autoAnswer, setAutoAnswer] = useState<Record<string, boolean>>({})
   // 以固定话术答掉一条提问。返回 false = 入参里没有问题，答不了（调用方照常弹卡）。
@@ -1220,7 +1221,22 @@ export default function App(): JSX.Element {
       // 权限卡片（内置模式）：按会话分桶，后台会话也存（切过去卡片还在，E4）。
       // 在"是否选中"守卫之前处理，跟 state 一样无条件应用。
       if (ev.type === 'permission') {
-        if (ev.request.toolName === 'AskUserQuestion' && autoAnswerRef.current[ev.sessionId] && autoAnswerAsk(ev.sessionId, ev.request)) return
+        if (autoAnswerRef.current[ev.sessionId]) {
+          if (ev.request.toolName === 'AskUserQuestion') {
+            if (autoAnswerAsk(ev.sessionId, ev.request)) return
+          } else {
+            // 权限类请求（含完全放行模式下仍会拦的安全确认）：当场放行，不弹卡
+            void api
+              .permRespond({
+                sessionId: ev.sessionId,
+                toolUseID: ev.request.toolUseID,
+                behavior: 'allow',
+                updatedInput: ev.request.input as Record<string, unknown>
+              })
+              .catch(() => {})
+            return
+          }
+        }
         putPendingPerm(ev.sessionId, ev.request)
         return
       }
@@ -2037,8 +2053,9 @@ export default function App(): JSX.Element {
   )
 
   // 发送消息：进程活着就 send；不活着就 startSession（带第一条消息，新建或 resume 统一走这条）
-  // /rewind 弹窗打开着的会话（null = 关着）。收尾见 onRewindDone：恢复了对话 → 切到分叉出的新会话
-  // （原会话进程关掉，文件保留），被撤掉的那条消息放回输入框（与终端一致）；只恢复代码 → 留在当前会话。
+  // /rewind 弹窗打开着的会话（null = 关着）。收尾见 onRewindDone：恢复了对话 → 原地回退
+  // （同一会话杀进程、从回退点续起，历史按主链重读），被撤掉的那条消息放回输入框（与终端一致）；
+  // 只恢复代码 → 留在当前会话。
   const [rewindSel, setRewindSel] = useState<RewindSel | null>(null)
   // /rewind 被"正在生成"挡下时记下那句话：会话一空闲就收掉，免得空闲了还挂着"正在生成"
   const rewindWaitRef = useRef<{ sessionId: string; text: string } | null>(null)
@@ -2170,6 +2187,64 @@ export default function App(): JSX.Element {
         return
       }
       if (r.warn) setErrMsg(r.warn)
+      if (r.resumeAt && sel) {
+        // 原地回退（对齐 CLI 的 /rewind）：还是同一个会话。杀进程 → 从回退点续起
+        // （startSessionIdle 带 resumeAt → resumeSessionAt）→ 作废历史缓存再重读（主链过滤，
+        // 废弃分支不显示）。旧进程写历史是异步的，作废放在稍后 + 续写分支另有检测兜底（extendTail）。
+        const sid = sel.sessionId
+        api.kill(sid)
+        void api
+          .startSessionIdle({
+            host: sel.host,
+            cwd: sel.cwd,
+            resumeId: sid,
+            resumeAt: r.resumeAt,
+            extraArgs: sel.extraArgs,
+            settingsPath: sel.settingsPath,
+            wslUser: sel.wslUser,
+            sshHost: sel.sshHost,
+            fullPermissions: sel.fullPermissions,
+            maxBudgetUsd: sel.maxBudgetUsd
+          })
+          .catch(() => {})
+        // 被撤掉的那条消息放回输入框（草稿按 sessionId 存，就地生效）
+        if (r.draft) setDrafts((prev) => ({ ...prev, [sid]: r.draft as string }))
+        // 历史重读要轮询：新进程起来后才往文件尾追加 priming 三件套（父指针 = 回退点），在那之前
+        // 文件还长得像完整旧链，扫多少遍都滤不出废弃分支。priming 落盘后续读检测（extendTail）
+        // 认出父指针对不上 → 自动清缓存整份重扫（主链过滤）→ 被回退那条消息（skipUuid）从历史里
+        // 消失。读到不含它的结果就显示；切走了 / 30 秒还没落盘就显示最后读到的，不再轮询。
+        const reload = async () => {
+          const skip = r.skipUuid
+          try {
+            await api.historyReset(sel.wsDir, sid, sel.host, sel.wslUser, sel.sshHost)
+          } catch {
+            /* 老 daemon 不认这个 op：还有续写分支检测兜底 */
+          }
+          const deadline = Date.now() + 30000
+          for (;;) {
+            const seq = beginHist(sid)
+            let hist: ChatMessage[] | null = null
+            try {
+              hist = await api.readHistory(sel.wsDir, sid, sel.host, sel.wslUser, tailOf(sid), sel.sshHost)
+            } catch {
+              hist = null
+            }
+            if (!histCurrent(sid, seq)) return // 切走了 / 有别的重读抢先：停
+            if (hist && (!skip || !hist.some((m) => m.id === skip) || Date.now() > deadline)) {
+              showHist(sid, hist, (h) => withPeerBacklog(sid, h))
+              return
+            }
+            await new Promise((res) => setTimeout(res, 600))
+          }
+        }
+        void setTimeout(() => void reload(), 800)
+        setStream(null)
+        refreshFull()
+        // 重读期间显示「正在加载」（消息区还挂着回退前的旧内容）
+        shownSidRef.current = ''
+        setHistLoading(true)
+        return
+      }
       if (r.newId && sel) {
         const old = sel.sessionId
         const next: Selection = { ...sel, sessionId: r.newId, mode: 'visual', ptyId: undefined }
@@ -2196,7 +2271,7 @@ export default function App(): JSX.Element {
         void refreshFull()
       }
     },
-    [openSession, refreshFull]
+    [openSession, refreshFull, beginHist, histCurrent, withPeerBacklog]
   )
 
   // 排队消息的手动操作（只在选中会话的输入区显示）
@@ -2282,7 +2357,7 @@ export default function App(): JSX.Element {
     void api.setSessionEffort(sel.sessionId, effort)
   }, [])
   // 自动回答开关（按会话）：记界面状态 + 交给主进程（远端会话由它转给 daemon）。
-  // 打开时已经挂着一张问题卡（主进程答不到已经发出来的）→ 立刻替用户答掉。
+  // 打开时已经挂着一张卡（主进程答不到已经发出来的）→ 立刻替用户答掉（提问）/ 放行（权限类）。
   const onSetAutoAnswer = useCallback((on: boolean) => {
     const sid = selectionRef.current?.sessionId
     if (!sid) return
@@ -2290,7 +2365,15 @@ export default function App(): JSX.Element {
     setAutoAnswer(autoAnswerRef.current)
     void api.setSessionAutoAnswer(sid, on)
     const pend = pendingPermsRef.current[sid]
-    if (on && pend?.toolName === 'AskUserQuestion' && autoAnswerAsk(sid, pend)) dropPendingPerm(sid)
+    if (!on || !pend) return
+    if (pend.toolName === 'AskUserQuestion') {
+      if (autoAnswerAsk(sid, pend)) dropPendingPerm(sid)
+    } else {
+      void api
+        .permRespond({ sessionId: sid, toolUseID: pend.toolUseID, behavior: 'allow', updatedInput: pend.input as Record<string, unknown> })
+        .catch(() => {})
+      dropPendingPerm(sid)
+    }
   }, [])
   // P3 后台任务面板：停掉某个后台任务。任务被停后 SDK 发 background_tasks_changed
   // （REPLACE）把它从列表移除 → 面板自动收敛，这里不本地改 bgTasksMap。

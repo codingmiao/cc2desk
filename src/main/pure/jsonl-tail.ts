@@ -7,6 +7,12 @@
 //   - readHistoryOmitted：更早部分还有多少条（后台数，数完才返回）
 //   - scanUserInputs：某个文件里用户亲手输入的内容（↑ 历史），同样按偏移增量
 // 主进程与远端 daemon 共用（同 readHistory）。
+//
+// 主链过滤：jsonl 里 /rewind（原地回退）之后旧尾巴留在文件里成为废弃分支，CLI 重试也会留下
+// 死端条目（同一父节点的两个子节点）。scanBack 从尾部沿 parentUuid 回溯，只保留主链上的条目；
+// compact_boundary 的 parentUuid 为 null，内容从 logicalParentUuid 接着走。已知不过滤的地方：
+// 「更早的 N 条」横幅计数（startCounting，线性数，分支时偏大）、↑ 历史（scanUserInputs）、
+// 线性续读region 内部的死端（extendTail 只核对与旧链尾的衔接，分支衔接 → 整份重扫）。
 
 import { promises as fs } from 'fs'
 import type { FileHandle } from 'fs/promises'
@@ -100,6 +106,19 @@ interface ScanBack {
   end: number // 本次读到的文件末尾（最后一个换行符之后）
   complete: boolean // true = 读到了文件头（evs 就是整个文件，没有更早的消息）
   win: number // 窗口第一个字节的下标。win > start 时，[start, win) 里的行不在窗口里也不在 start 之前，要另外数
+  tip?: string // 文件尾的主链叶子（最后一条带 uuid 的非 sidechain 条目的 uuid）；extendTail 核对续读衔接用
+}
+
+// 主链回溯用的父指针：compact_boundary 的 parentUuid 为 null，内容从 logicalParentUuid 接着走
+function chainParent(ev: any): string | null {
+  if (typeof ev.parentUuid === 'string') return ev.parentUuid
+  if (typeof ev.logicalParentUuid === 'string') return ev.logicalParentUuid
+  return null
+}
+
+// 参与主链过滤的条目：带 uuid 且不是 sidechain（sidechain / 无 uuid 的行照原样通过，行为不变）
+export function chainNode(ev: any): boolean {
+  return typeof ev.uuid === 'string' && ev.isSidechain !== true
 }
 
 // 会话文件里只有两类行影响窗口内的每轮指标：result（上次 API 累计耗时）和 system/api_retry（重试计数）。
@@ -121,6 +140,11 @@ async function scanBack(fh: FileHandle, size: number, want: number): Promise<Sca
   let anchored = false // 窗口之前的锚点 result 已找到（start 已定，后面只可能再补 prevApiMs）
   let straddle = false // 只找标记的模式下，跨过窗口起点的那一行还没划归「更早」
   let winStart = -1 // 窗口第一个字节的下标（还没离开窗口模式时未定）
+  // 主链过滤（只在窗口模式下做；state 模式窗口已收够，只剩指标锚点/重试计数，不影响显示）：
+  // 从尾部往前，第一条带 uuid 的条目就是叶子；cursor = 它（及后续命中条目）的父指针。
+  // uuid ≠ cursor 的条目是废弃分支（/rewind 留下的旧尾巴、重试死端），不进窗口也不计数。
+  let cursor: string | null | undefined // undefined = 还没见到叶子；null = 已到根
+  let tip: string | undefined
   let pos = await completeEnd(fh, size)
   const end = pos
   const last = Buffer.alloc(1)
@@ -141,6 +165,15 @@ async function scanBack(fh: FileHandle, size: number, want: number): Promise<Sca
     }
     const ev = parseLine(lb.toString('utf8'))
     if (ev === undefined) return false
+    // 主链过滤（见上）。parentUuid 字段整个缺失的防御性重置（真实文件里不会出现）
+    if (mode === 'window' && chainNode(ev)) {
+      if (ev.parentUuid === undefined && ev.logicalParentUuid === undefined) cursor = undefined
+      else if (cursor === undefined) {
+        cursor = chainParent(ev)
+        tip = ev.uuid
+      } else if (cursor !== null && ev.uuid === cursor) cursor = chainParent(ev)
+      else return false // uuid ≠ cursor（或已到根）：废弃分支，丢弃
+    }
     // 窗口：至少要有最新的一行；收够之后遇到的第一个 result 就是锚点（它自己和更早的都算「更早的消息」）
     if (mode === 'window' && !(evs.length > 0 && count >= want && ev?.type === 'result')) {
       evs.push(ev)
@@ -238,7 +271,7 @@ async function scanBack(fh: FileHandle, size: number, want: number): Promise<Sca
   evs.reverse()
   // 没找到锚点：窗口之前全是「更早的消息」，从窗口起点数起
   const win = anchored ? winStart : start
-  return { evs, st: { prevApiMs, retryCount }, start, end, complete: whole, win: Math.max(win, start) }
+  return { evs, st: { prevApiMs, retryCount }, start, end, complete: whole, win: Math.max(win, start), tip }
 }
 
 // 流式扫 [start, end)，逐行回调（只给以换行符结束的完整行；off = 该行首字节下标）。
@@ -292,6 +325,37 @@ export function scanForward(
     })
     rs.on('error', reject)
   })
+}
+
+// 全量路径（readHistory 不带 tail，外部接口用）的主链过滤：先正向收全部链上候选条目
+// （uuid + 父指针，不解析消息体），再从尾往回走一遍主链，得出该保留的 uuid 集合。
+// 注意：不走 scanBack 里 parentUuid 字段缺失的防御分支（那个场景下这里会把更早的当废弃丢掉，
+// 真实文件里不会出现）。
+export async function mainChainUuids(file: string, end: number): Promise<Set<string>> {
+  const nodes: { uuid: string; parent: string | null }[] = []
+  await scanForward(file, 0, end, (line) => {
+    if (line.indexOf('"uuid"') < 0) return
+    let ev: any
+    try {
+      ev = JSON.parse(line)
+    } catch {
+      return
+    }
+    if (chainNode(ev)) nodes.push({ uuid: ev.uuid, parent: chainParent(ev) })
+  })
+  const keep = new Set<string>()
+  let cursor: string | null | undefined
+  for (let i = nodes.length - 1; i >= 0; i--) {
+    const n = nodes[i]
+    if (cursor === undefined) {
+      keep.add(n.uuid)
+      cursor = n.parent
+    } else if (cursor !== null && n.uuid === cursor) {
+      keep.add(n.uuid)
+      cursor = n.parent
+    }
+  }
+  return keep
 }
 
 // ---- 按文件缓存的公共部分 ----
@@ -359,6 +423,7 @@ interface TailEntry extends Base {
   countEnd: number // 更早部分的字节范围 [0, countEnd)
   gapEnd: number // 窗口前、锚点之后夹着的行 [countEnd, gapEnd)：不在窗口里，也算没显示的消息
   cut: number // 窗口向前滑动时被裁掉的消息数
+  tip?: string // 已解析部分的主链叶子（最后一条带 uuid 的非 sidechain 条目）；续读时核对衔接
 }
 
 const tailCache = new Map<string, TailEntry>()
@@ -415,7 +480,8 @@ function scanTail(file: string, tail: number): Promise<TailEntry> {
         counting: null,
         countEnd: sb.start,
         gapEnd: sb.win,
-        cut: 0
+        cut: 0,
+        tip: sb.tip
       }
       trimTail(e)
       return e
@@ -436,14 +502,28 @@ async function extendTail(e: TailEntry, size: number): Promise<void> {
     pending = []
     trimTail(e)
   }
-  e.end = await scanForward(e.file, e.end, size, (line) => {
+  // 原地 /rewind 之后 CLI 从回退点继续写：新区域第一条带 uuid 的条目的父指针 ≠ 旧主链尾（tip）→
+  // 是分支，不是续读。已喂进 msgs 的部分作废，抛错让调用方清缓存整份重扫（scanBack 会过滤掉废弃分支）。
+  let branch = false
+  let lastUuid: string | undefined
+  const end = await scanForward(e.file, e.end, size, (line) => {
     const ev = parseLine(line)
-    if (ev !== undefined) {
-      pending.push(ev)
-      if (pending.length >= 64) apply()
+    if (ev === undefined) return
+    if (chainNode(ev)) {
+      if (!branch && e.tip !== undefined && lastUuid === undefined) {
+        // 区域里第一条链上条目：核对是否接在旧链尾之后（parentUuid 可能是 null=回到根，同样算分支）
+        if (chainParent(ev) !== e.tip) branch = true
+      }
+      if (!branch) lastUuid = ev.uuid
     }
+    if (branch) return // 已经判分支：不再喂（msgs 反正要作废），少解析点
+    pending.push(ev)
+    if (pending.length >= 64) apply()
   })
+  if (branch) throw new Error('rewind-branch')
   apply()
+  e.end = end
+  if (lastUuid !== undefined) e.tip = lastUuid
   e.sig = await sigAt(e.file, e.end)
 }
 
@@ -464,7 +544,9 @@ export async function readHistoryTail(file: string, tail: number, lazyTotal: boo
       }
     )
   } catch (err) {
-    if (err instanceof Error && err.message === 'tail-rescan') {
+    // tail-rescan：缓存里的条数不够；rewind-branch：原地回退后文件从回退点分支续写（见 extendTail）。
+    // 都清掉缓存整份重扫一次（重扫后的项不会再触发这两个错）。
+    if (err instanceof Error && (err.message === 'tail-rescan' || err.message === 'rewind-branch')) {
       tailCache.delete(file)
       return readHistoryTail(file, tail, lazyTotal)
     }
@@ -492,6 +574,12 @@ export async function readHistoryTail(file: string, tail: number, lazyTotal: boo
   const omitted = older + e.cut
   if (omitted <= 0) return [...e.msgs]
   return [{ id: '__history-omitted__', kind: 'system', text: String(omitted) }, ...e.msgs]
+}
+
+// 丢掉某文件的尾读缓存（下次读整份重扫，重扫会做主链过滤）。原地 /rewind 之后调用：
+// 新进程续写的分支字节可能还没落盘，靠"分支续写检测"（extendTail）兜不住，这里主动作废。
+export function resetHistoryTail(file: string): void {
+  tailCache.delete(file)
 }
 
 // readHistoryTail 的横幅数字还没出来时用它取：数完才返回；没有更早的消息 → null。

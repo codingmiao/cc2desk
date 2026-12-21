@@ -21,12 +21,17 @@ export interface RewindSel {
   fullPermissions?: boolean
   maxBudgetUsd?: number
 }
-// 弹窗收尾时交给 App 的结果。newId = 恢复对话后分叉出的新会话（App 负责切过去、把这条消息放回输入框）。
+// 弹窗收尾时交给 App 的结果。恢复对话 = 原地回退（对齐 CLI 的 /rewind）：App 杀掉本会话进程、
+// 按 resumeAt 从回退点续起同一个会话（历史按主链重读，废弃分支不显示），被撤掉的那条消息放回输入框。
+// newId = 例外：回退到第一条消息之前（没有父指针可续），开一个全新空会话并切过去。
 export interface RewindOutcome {
+  resumeAt?: string
   newId?: string
   draft?: string
   warn?: string
   error?: string
+  // 被回退那条消息的 uuid（原地回退时 App 用它判断历史重读是否已过滤掉废弃分支）
+  skipUuid?: string
 }
 type Kind = 'both' | 'conv' | 'code'
 type Opt = Kind | 'never'
@@ -163,24 +168,27 @@ export function RewindDialog({
           onDone(warn ? { warn } : {})
           return
         }
-        // 恢复对话：从所选消息的上一条分叉出新会话（原会话文件不动；SDK 这条路上不能原地删消息）。
-        // 上一条为空（所选是第一条消息）= 全新会话。
-        try {
-          const newId = (await api.startSessionIdle({
-            host: sel.host,
-            cwd: sel.cwd,
-            forkFrom: row.parentUuid ? sel.sessionId : undefined,
-            forkAt: row.parentUuid ?? undefined,
-            extraArgs: sel.extraArgs,
-            settingsPath: sel.settingsPath,
-            wslUser: sel.wslUser,
-            sshHost: sel.sshHost,
-            fullPermissions: sel.fullPermissions,
-            maxBudgetUsd: sel.maxBudgetUsd
-          })) as string
-          onDone({ newId, draft: row.text, warn: warn || undefined })
-        } catch (e) {
-          onDone({ error: `${kind === 'both' ? '代码已恢复，但恢复对话失败' : '恢复对话失败'}：${errText(e)}` })
+        // 恢复对话：原地回退，同一个会话从回退点继续（对齐 CLI 的 /rewind）。jsonl 不截断，
+        // 旧尾巴成为废弃分支；App 负责杀进程、按 resumeAt 续起、重读历史（主链过滤后不显示废弃分支）。
+        // 上一条为空（所选是第一条消息）没有父指针可续 → 例外：开一个全新空会话。
+        if (row.parentUuid) {
+          onDone({ resumeAt: row.parentUuid, draft: row.text, warn: warn || undefined, skipUuid: row.uuid })
+        } else {
+          try {
+            const newId = (await api.startSessionIdle({
+              host: sel.host,
+              cwd: sel.cwd,
+              extraArgs: sel.extraArgs,
+              settingsPath: sel.settingsPath,
+              wslUser: sel.wslUser,
+              sshHost: sel.sshHost,
+              fullPermissions: sel.fullPermissions,
+              maxBudgetUsd: sel.maxBudgetUsd
+            })) as string
+            onDone({ newId, draft: row.text, warn: warn || undefined })
+          } catch (e) {
+            onDone({ error: `${kind === 'both' ? '代码已恢复，但恢复对话失败' : '恢复对话失败'}：${errText(e)}` })
+          }
         }
       } catch (e) {
         setErr(errText(e))
@@ -242,7 +250,7 @@ export function RewindDialog({
     const out: string[] = []
     if (opt === 'never' || opt === 'code') out.push('对话保持不变。')
     if (opt === 'never') return out
-    if (opt === 'both' || opt === 'conv') out.push('对话会从这里分叉成一个新会话，原会话保留。')
+    if (opt === 'both' || opt === 'conv') out.push('对话回退到这条消息之前，从这里重新开始（会话还是同一个）。')
     if (opt === 'both' || opt === 'code') {
       if (canCode) out.push(`代码将恢复：${diffHint(files, dry.r.insertions ?? 0, dry.r.deletions ?? 0)}`)
       else out.push('代码保持不变。')

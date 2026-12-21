@@ -911,6 +911,12 @@ export async function remoteReadHistoryOmitted(
   return conn.rpc<number | null>('historyOmitted', { dir, sessionId })
 }
 
+// 原地 /rewind 后作废远端尾读缓存（老 daemon 不认这个 op → 报错，调用方忽略即可）
+export async function remoteHistoryReset(sshHost: string | undefined, dir: string, sessionId: string): Promise<boolean> {
+  const conn = await getConn(sshOpts(sshHost))
+  return conn.rpc<boolean>('historyReset', { dir, sessionId })
+}
+
 // 粘贴图片：远端是 linux，路径用 / 拼（不用 path.join，Windows 侧是反斜杠）。
 // 返回远端 linux 路径（claude 在远端 Read 的就是它）。
 export async function remoteSaveImage(

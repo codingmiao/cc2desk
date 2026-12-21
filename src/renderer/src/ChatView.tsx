@@ -1705,8 +1705,8 @@ function StatusBar({
         className={`sb-check ${autoAnswer ? 'on' : ''}`}
         title={
           autoAnswer
-            ? `自动回答：开。Claude 提问时不弹问题卡，一律回答“${AUTO_ANSWER}”（只对本会话有效，重启后恢复为关）`
-            : `自动回答：关。打开后 Claude 提问不再弹问题卡等人，一律回答“${AUTO_ANSWER}”`
+            ? `自动回答：开。Claude 提问时不弹问题卡，一律回答“${AUTO_ANSWER}”；权限确认（含完全放行模式下仍会拦的安全确认）也自动放行（只对本会话有效，重启后恢复为关）`
+            : `自动回答：关。打开后 Claude 提问不再弹问题卡等人，一律回答“${AUTO_ANSWER}”，权限确认（Bash / 写文件等，含完全放行模式下仍会拦的安全确认）也自动放行`
         }
       >
         <input type="checkbox" checked={autoAnswer} onChange={(e) => onSetAutoAnswer?.(e.target.checked)} />
@@ -1720,6 +1720,18 @@ function StatusBar({
   )
 }
 
+
+// 消息时间：今天只显示时分，跨天带"月/日"。气泡悬停 title 里仍有完整时间（toLocaleString）。
+// 老消息 / 个别没有 timestamp 的路径返回空串 → 不画。
+function fmtMsgTime(ts?: number): string {
+  if (!ts) return ''
+  const d = new Date(ts)
+  if (Number.isNaN(d.getTime())) return ''
+  const now = new Date()
+  const hm = `${String(d.getHours()).padStart(2, '0')}:${String(d.getMinutes()).padStart(2, '0')}`
+  const sameDay = d.getFullYear() === now.getFullYear() && d.getMonth() === now.getMonth() && d.getDate() === now.getDate()
+  return sameDay ? hm : `${d.getMonth() + 1}/${d.getDate()} ${hm}`
+}
 
 // memo：打字时 input 变 → App 重渲染 → 这里所有历史消息的 m 引用不变（merge 对非工具消息
 // 保持原引用，merged 是 useMemo([messages])）→ 跳过重渲染，不再每次按键把全部消息的
@@ -1856,7 +1868,9 @@ export const Message = memo(function Message({
       >
         <div className="avatar">↔</div>
         <div className="content">
-          <div className="who peer-who">{isNotice ? 'cc2desk · 协作组配置通知' : `来自 ${m.peerFrom} · ${host}`}</div>
+          <div className="who peer-who" data-time={fmtMsgTime(m.timestamp) || undefined}>
+            {isNotice ? 'cc2desk · 协作组配置通知' : `来自 ${m.peerFrom} · ${host}`}
+          </div>
           <div className="md">
             <Markdown text={m.text ?? ''} onOpenFile={onOpenFile} />
           </div>
@@ -1875,6 +1889,7 @@ export const Message = memo(function Message({
     )
   }
   const isUser = m.kind === 'user'
+  const msgTime = fmtMsgTime(m.timestamp)
   return (
     <div
       className={`msg ${isUser ? 'user' : 'assistant'}`}
@@ -1882,7 +1897,8 @@ export const Message = memo(function Message({
     >
       <div className="avatar">{isUser ? '你' : '◆'}</div>
       <div className="content">
-        <div className="who">{isUser ? '你' : 'Claude'}</div>
+        {/* 时间走 data-time + CSS ::after（不进 textContent，E2E 对"你"/"Claude"的断言不受影响） */}
+        <div className="who" data-time={msgTime || undefined}>{isUser ? '你' : 'Claude'}</div>
         {isUser ? (
           // 用户消息原样显示（pre-wrap 保留换行）：不走 markdown，否则单个 \n 被当普通
           // 空白渲染成空格（"你好\n测试" 显示成 "你好 测试"）。用户输入本就不是 markdown。
