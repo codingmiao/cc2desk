@@ -347,17 +347,32 @@ function assembleWorkspaces(host: HostKind, wslUser: string | undefined, dirs: {
       sessions = sessions.filter((s) => !s.cwd || /^[A-Za-z]:[\\/]/.test(s.cwd))
     }
     if (sessions.length === 0) continue
-    // 真实 cwd 取最近一条会话里读到的（sessions 已按 mtime 倒序）
-    const cwd = sessions.find((s) => s.cwd)?.cwd ?? name
-    workspaces.push({
-      // wsl 的 id 带用户（wsl:<user>:<dir>，user 空 = 默认用户），同一目录在不同用户下不冲突。
-      id: host === 'wsl' ? `wsl:${wslUser ?? ''}:${name}` : `${host}:${name}`,
-      host,
-      dir: name,
-      cwd,
-      label: path.basename(cwd) || name,
-      sessions
-    })
+    // CLI 给项目目录命名时把路径里的非字母数字字符（含汉字）全折叠成 '-'：
+    // 同长度的不同中文路径会撞进同一个目录（/mnt/e/_work/广西数据链路排查 和
+    // /mnt/e/_work/外网智瞰通道分析 都是 8 个汉字 → 同为 -mnt-e--work---------）。
+    // 文件 IO 仍按物理目录（dir）走，但侧栏按各会话自己的 cwd 拆开显示，各挂各的名。
+    // 没读到 cwd 的会话归进无名组，沿用目录名。
+    const groups = new Map<string, SessionMeta[]>()
+    for (const s of sessions) {
+      const key = (s.cwd ?? '').replace(/[\\/]+$/, '')
+      const list = groups.get(key) ?? []
+      list.push(s)
+      groups.set(key, list)
+    }
+    // wsl 的 id 带用户（wsl:<user>:<dir>，user 空 = 默认用户），同一目录在不同用户下不冲突。
+    // 一个物理目录拆出多个工作区时，id 追加 #<cwd> 保证唯一（id 只在侧栏当键用）。
+    const base = host === 'wsl' ? `wsl:${wslUser ?? ''}:${name}` : `${host}:${name}`
+    for (const [key, list] of groups) {
+      const cwd = key || name
+      workspaces.push({
+        id: key ? `${base}#${key}` : base,
+        host,
+        dir: name,
+        cwd,
+        label: path.basename(cwd) || name,
+        sessions: list
+      })
+    }
   }
   // 按最近活动排序
   workspaces.sort((a, b) => {

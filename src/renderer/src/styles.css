@@ -989,6 +989,17 @@ body {
   border-radius: 10px;
   background: rgba(188, 140, 255, 0.07);
   gap: 0;
+  /* 题多/文本长时整卡限高，题目区（.ask-body）内部滚动，头尾不跟着撑爆屏幕 */
+  display: flex;
+  flex-direction: column;
+  max-height: 60vh;
+}
+.chat .perm-card.ask-card .ask-body,
+.side-drawer .perm-card.ask-card .ask-body {
+  min-height: 0; /* flex 子项默认 min-height:auto，不放开就撑不出去也不滚 */
+  overflow-y: auto;
+  overscroll-behavior: contain;
+  padding-right: 2px;
 }
 .chat .perm-card.ask-card .perm-head,
 .side-drawer .perm-card.ask-card .perm-head {
@@ -1069,6 +1080,7 @@ body {
   font-size: 13px;
   color: var(--c2d-text);
   line-height: 1.45;
+  overflow-wrap: anywhere; /* 长串无空格文本（URL/英文长词）不撑破横向布局 */
 }
 .chat .perm-card .ask-opts,
 .side-drawer .perm-card .ask-opts {
@@ -1168,6 +1180,7 @@ body {
   font-size: 13px;
   font-weight: 600;
   line-height: 1.4;
+  overflow-wrap: anywhere;
 }
 .chat .perm-card .ask-opt-desc,
 .side-drawer .perm-card .ask-opt-desc {
@@ -5584,6 +5597,17 @@ body {
   border-radius: 10px;
   background: rgba(188, 140, 255, 0.07);
   gap: 0;
+  /* 题多/文本长时整卡限高，题目区（.ask-body）内部滚动，头尾不跟着撑爆屏幕 */
+  display: flex;
+  flex-direction: column;
+  max-height: 60vh;
+}
+.chat .perm-card.ask-card .ask-body,
+.side-drawer .perm-card.ask-card .ask-body {
+  min-height: 0; /* flex 子项默认 min-height:auto，不放开就撑不出去也不滚 */
+  overflow-y: auto;
+  overscroll-behavior: contain;
+  padding-right: 2px;
 }
 .chat .perm-card.ask-card .perm-head,
 .side-drawer .perm-card.ask-card .perm-head {
@@ -5664,6 +5688,7 @@ body {
   font-size: 13px;
   color: var(--c2d-text);
   line-height: 1.45;
+  overflow-wrap: anywhere; /* 长串无空格文本（URL/英文长词）不撑破横向布局 */
 }
 .chat .perm-card .ask-opts,
 .side-drawer .perm-card .ask-opts {
@@ -5763,6 +5788,7 @@ body {
   font-size: 13px;
   font-weight: 600;
   line-height: 1.4;
+  overflow-wrap: anywhere;
 }
 .chat .perm-card .ask-opt-desc,
 .side-drawer .perm-card .ask-opt-desc {

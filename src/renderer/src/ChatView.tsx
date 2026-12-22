@@ -1109,6 +1109,8 @@ export function PermCard({
             {unanswered ? `已作答 ${answered}/${questions.length}` : '全部已作答'}
           </span>
         </div>
+        {/* 题目区独立滚动：题多 / 文本长时卡片整体限高，头（进度）和底（提交按钮）始终可见 */}
+        <div className="ask-body">
         {questions.map((q, qi) => {
           const multi = !!q.multiSelect
           const sel = askSel[q.question] ?? []
@@ -1163,6 +1165,7 @@ export function PermCard({
             </div>
           )
         })}
+        </div>
         <div className="perm-actions ask-actions">
           <span className={`ask-hint ${unanswered ? 'warn' : ''}`}>
             {unanswered ? `还有 ${unanswered} 个问题未作答` : '按 Enter 或点右侧按钮提交'}
