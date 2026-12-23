@@ -508,12 +508,18 @@ function registerIpc(): void {
         await fn(sessionId, value as string)
         return true
       } catch (e) {
-        sendToWin('session:event', {
-          type: 'error',
-          sessionId,
-          message: `切换设置失败：${e instanceof Error ? e.message : String(e)}`
-        })
-        return false
+        const msg = e instanceof Error ? e.message : String(e)
+        // 模型被 CLI 运行时拒绝（"Model … not found"）：网关模型只认启动时的 --model，
+        // 不弹错误横幅，改回 {ok:false, restartable:true}，由渲染层落盘 --model 并重启会话兜底。
+        const restartable = channel === 'session:setModel' && /not found/i.test(msg)
+        if (!restartable) {
+          sendToWin('session:event', {
+            type: 'error',
+            sessionId,
+            message: `切换设置失败：${msg}`
+          })
+        }
+        return channel === 'session:setModel' ? { ok: false, restartable } : false
       }
     })
   }

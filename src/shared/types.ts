@@ -297,6 +297,10 @@ export interface SessionSettings {
   permissionMode: string // PermissionMode
   effort: string | null // 'low'…'max' | null（null = 默认）
   supportedModels?: { value: string; displayName: string; supportedEffortLevels?: string[] }[]
+  // 网关模型列表：main 侧 GET {ANTHROPIC_BASE_URL}/v1/models 拉的（settings 文件 env 或
+  // 进程环境变量里的网关地址）。CLI 官方阵容之外的模型也就能在下拉里选到并透传给网关。
+  // 拉不到/没配网关 → undefined，下拉只显示 supportedModels。
+  gatewayModels?: { value: string; displayName?: string }[]
   // P3 斜杠菜单：SDK supportedCommands() 的真实命令集（含 MCP/插件/项目命令 + 描述 + 参数提示）。
   // 网关不支持/未拉到 → undefined，UI 回退到内置硬编码列表。
   supportedCommands?: { name: string; description: string; argumentHint?: string; aliases?: string[]; builtin?: boolean }[]

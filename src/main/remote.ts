@@ -31,6 +31,7 @@ import { sshConnect, sshExec, sshShell, resolveHost } from './ssh'
 import { applyRemoteState } from './hooks'
 import { fetchText, fetchVerified, updateBaseUrl } from './updater'
 import { parseRemoteIndex } from './pure/update'
+import { fetchGatewayModels, gatewayConnFromEnv, type GatewayModel } from './pure/gatewayModels'
 import { UPDATE_PUBKEY_SPKI_B64 } from './update-pubkey'
 import type { RemoteHostCfg } from './settings'
 import type { SessionMetaPatch } from './pure/session-meta'
@@ -221,6 +222,8 @@ class RemoteConn {
         return
       }
       if (ev.type === 'remote-progress') return // 只在本地产生，daemon 不该推；真推了也无处投递
+      // 网关模型列表在 main 侧（daemon 不知道），settings 事件下行前附上
+      if (ev.type === 'settings') ev.settings = withGatewayModels(ev.sessionId, ev.settings) as typeof ev.settings
       this.bindEmit(ev.sessionId)
       this.emitFor(ev.sessionId)?.(ev)
       return
@@ -683,6 +686,34 @@ async function relayEnv(opts: StartSessionOpts, conn?: RemoteConn): Promise<Reco
   }
 }
 
+// ---- 网关模型列表（远端会话）----
+// 网关地址在 Windows 侧（settings 文件 env / 进程环境），main 统一拉好，按 sessionId
+// 存一份；daemon 推的 settings 事件和 getSettings 应答在 main 侧被附上这组再给渲染层。
+// daemon 完全不用动（协议不升版本）。
+const remoteGateway = new Map<string, GatewayModel[]>()
+const gatewayCache = new Map<string, GatewayModel[]>()
+
+// 中继给 daemon 的那份 env（settings 文件 env 段）→ 拉网关模型。没配网关/失败 → undefined。
+async function gatewayModelsForEnv(env: Record<string, string> | undefined): Promise<GatewayModel[] | undefined> {
+  const merged: Record<string, unknown> = { ...(process.env as Record<string, unknown>), ...(env ?? {}) }
+  const conn = gatewayConnFromEnv(merged)
+  if (!conn) return undefined
+  let list = gatewayCache.get(conn.baseUrl)
+  if (!list) {
+    list = await fetchGatewayModels(conn.baseUrl, { token: conn.token, apiKey: conn.apiKey })
+    if (list.length) gatewayCache.set(conn.baseUrl, list)
+  }
+  return list.length ? list : undefined
+}
+
+// 把网关模型附到 settings 载荷上（没有就不动，保持 undefined）
+function withGatewayModels(sid: string, st: SessionSettings | null | undefined): SessionSettings | null {
+  if (!st) return null
+  const gm = remoteGateway.get(sid)
+  if (gm && !st.gatewayModels) return { ...st, gatewayModels: gm }
+  return st
+}
+
 // settings 文件读取：Windows 路径直读；Linux 路径——ssh 会话走该连接的 exec
 // （真远端文件系统），wsl 会话走 UNC（daemon 同款数据，Windows 侧也能读）。
 async function readSettingsRaw(p: string, conn?: RemoteConn): Promise<string | null> {
@@ -726,12 +757,14 @@ export async function remoteStartSession(
   conn['pendingEmits'].push(emit) // bindEmit 在首 push 到达时按 sessionId 绑定
   const ropts = remoteOpts(opts)
   try {
-    const sid = await conn.rpc<string>('start', {
-      opts: ropts,
-      firstMessage,
-      env: await relayEnv(opts, conn)
-    })
+    const env = await relayEnv(opts, conn)
+    // 网关模型列表与 start 并行拉（失败静默，不影响开会话）
+    const [sid, gm] = await Promise.all([
+      conn.rpc<string>('start', { opts: ropts, firstMessage, env }),
+      gatewayModelsForEnv(env)
+    ])
     if (typeof sid !== 'string' || !sid) throw new Error('daemon start 未返回 sessionId')
+    if (gm) remoteGateway.set(sid, gm)
     sessionOwner.set(sid, conn)
     conn.rememberSession(sid, ropts) // 意外掉线后据此 resume
     if (!sessionEmits.has(sid)) sessionEmits.set(sid, emit)
@@ -747,11 +780,13 @@ export async function remoteStartSessionIdle(opts: StartSessionOpts, emit: (e: L
   conn['pendingEmits'].push(emit)
   const ropts = remoteOpts(opts)
   try {
-    const sid = await conn.rpc<string>('startIdle', {
-      opts: ropts,
-      env: await relayEnv(opts, conn)
-    })
+    const env = await relayEnv(opts, conn)
+    const [sid, gm] = await Promise.all([
+      conn.rpc<string>('startIdle', { opts: ropts, env }),
+      gatewayModelsForEnv(env)
+    ])
     if (typeof sid !== 'string' || !sid) throw new Error('daemon startIdle 未返回 sessionId')
+    if (gm) remoteGateway.set(sid, gm)
     sessionOwner.set(sid, conn)
     conn.rememberSession(sid, ropts)
     if (!sessionEmits.has(sid)) sessionEmits.set(sid, emit)
@@ -817,7 +852,8 @@ export async function remotePermRespond(r: PermissionRespond): Promise<boolean> 
 export async function remoteGetSettings(sessionId: string): Promise<SessionSettings | null> {
   const conn = connOf(sessionId)
   if (!conn) return null
-  return conn.rpc<SessionSettings | null>('getSettings', { sessionId })
+  const st = await conn.rpc<SessionSettings | null>('getSettings', { sessionId })
+  return withGatewayModels(sessionId, st)
 }
 
 export async function remoteSetModel(sessionId: string, model: string): Promise<void> {

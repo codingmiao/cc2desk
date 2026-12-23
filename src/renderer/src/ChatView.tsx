@@ -1654,6 +1654,10 @@ function StatusBar({
   const models = settings.supportedModels ?? []
   const inList = models.some((m) => m.value === settings.model)
   const modelOptions = inList ? models : [{ value: settings.model, displayName: settings.model }, ...models]
+  // 网关模型（main 拉 /v1/models）：CLI 阵容里没有的才追加，当前模型已兜底显示过则去重
+  const gwModels = (settings.gatewayModels ?? []).filter(
+    (g) => g.value !== settings.model && !models.some((m) => m.value === g.value)
+  )
   // effort 选项随模型：supportedEffortLevels 缺省 → 全档；空数组 → 模型不支持，下拉禁用
   const cur = models.find((m) => m.value === settings.model)
   // supportedEffortLevels 缺省（模型未声明）→ 全档可选；空数组 → 模型不支持，禁用
@@ -1673,6 +1677,15 @@ function StatusBar({
             {m.displayName || m.value}
           </option>
         ))}
+        {gwModels.length > 0 && (
+          <optgroup label="网关模型">
+            {gwModels.map((g) => (
+              <option key={g.value} value={g.value}>
+                {g.displayName || g.value}
+              </option>
+            ))}
+          </optgroup>
+        )}
       </select>
       <select
         className="sb-select"

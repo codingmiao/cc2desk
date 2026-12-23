@@ -69,6 +69,24 @@ interface Selection {
 const isBuiltinLive = (sel?: Selection | null): sel is Selection =>
   !!sel?.sessionId && (sel.host === 'windows' || sel.host === 'wsl' || sel.host === 'ssh')
 
+// extraArgs 里替换 / 追加 --model（--model x 与 --model=x 两种写法都认）。切网关模型用：
+// CLI 运行时不认未知模型名，只能带着新 --model 重启进程。
+function withModelArg(extra: string[] | undefined, model: string): string[] {
+  const src = extra ?? []
+  const out: string[] = []
+  for (let i = 0; i < src.length; i++) {
+    const a = src[i]
+    if (a === '--model') {
+      i++
+      continue
+    }
+    if (a.startsWith('--model=')) continue
+    out.push(a)
+  }
+  out.push('--model', model)
+  return out
+}
+
 // 一个会话对应的 ptyId：新会话用创建时定的 ptyId（tui-new-<tok>，回填后不变），
 // 已有会话按 sessionId 推导（tui-<sessionId>）。ptyId 是"活进程"的稳定身份，
 // openTerminal 以它为键，回填 sessionId 时 ptyId 不变，<Terminal> 不会重挂。
@@ -2341,11 +2359,39 @@ export default function App(): JSX.Element {
 
   // ---- P2：状态栏三切换器回调 ----
   // 失败（SDK reject）→ main 发 error 事件 → error-banner；settings 未更新 → 下拉自动回弹。
-  const onSetModel = useCallback((model: string) => {
-    const sel = selectionRef.current
-    if (!sel?.sessionId) return
-    void api.setSessionModel(sel.sessionId, model)
-  }, [])
+  // 例外：模型不在 CLI 运行时注册表（网关模型）→ main 回 {restartable:true}，
+  // 这里改写 extraArgs 的 --model（sidecar 持久化）后重启会话（同一份 jsonl resume，历史不丢）。
+  const onSetModel = useCallback(
+    async (model: string) => {
+      const sel = selectionRef.current
+      if (!sel?.sessionId) return
+      const r = await api.setSessionModel(sel.sessionId, model)
+      if (r === true || !r || r.restartable !== true) return // 成功，或失败但 main 已弹横幅
+      const sid = sel.sessionId
+      const st = sessionState[sid]
+      if (
+        (st === 'running' || st === 'needs-confirm') &&
+        !(await confirm('该模型不在 CLI 的运行时列表里，切换需要重启会话（会中断当前回合）。现在重启吗？'))
+      ) {
+        return
+      }
+      const args = withModelArg(sel.extraArgs, model)
+      try {
+        await api.saveMeta(
+          sel.wsDir,
+          sid,
+          { title: sel.title, extraArgs: args, settingsPath: sel.settingsPath, fullPermissions: sel.fullPermissions },
+          sel.host,
+          sel.wslUser,
+          sel.sshHost
+        )
+        await restartSession(sel, sel.settingsPath, args, sel.fullPermissions, sel.maxBudgetUsd)
+      } catch (e) {
+        setErrMsg(`切换模型失败：${e instanceof Error ? e.message : String(e)}`)
+      }
+    },
+    [restartSession, sessionState]
+  )
   const onSetPermissionMode = useCallback((mode: string) => {
     const sel = selectionRef.current
     if (!sel?.sessionId) return

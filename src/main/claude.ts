@@ -16,6 +16,7 @@ import { InputPump, StreamAssembler, holdIfQueued as holdIfQueuedPure, isToolRes
 import { extractSettingsArg, applyStreamEvent, runningSessionIds } from './hooks'
 import { peerNameFor, surfaceNativeInbound, injectRelay, buildPeerMcp, peerJsonl, type PeerEngineDeps } from './pure/peers'
 import { projectMcpStatus, mcpFromInit, sameMcp } from './pure/mcp-status'
+import { fetchGatewayModels, gatewayConnFromEnv, type GatewayModel } from './pure/gatewayModels'
 import { peerBubble, type PeerInbound } from '../shared/peers'
 import { autoAnswerDecision } from '../shared/auto-answer'
 import { peerSend as hubPeerSend, peerContext, collabAppendForOpts, registerPeerSink } from './peers'
@@ -78,6 +79,9 @@ interface LiveSession {
   pendingPerms: Map<string, (r: PermissionResult) => void> // toolUseID → resolver
   // ---- P2：状态栏 + 每轮指标 ----
   supportedModels?: ModelInfo[] // 首次 supportedModels() 后缓存（失败/慢 → 状态栏先显示 init 的 model）
+  settingsPath?: string // --settings 指向的托管配置文件（拉网关模型列表用，见 fetchGatewayModelsFor）
+  gatewayModels?: GatewayModel[] // 网关 /v1/models 拉的额外模型（settings 事件下发，下拉框追加一组）
+  gatewayModelsDone?: boolean // 拉过一次就不再拉（成败都算；换网关得重开会话）
   supportedCommands?: SlashCommand[] // P3 斜杠菜单：首次 supportedCommands() 后缓存（失败/慢 → UI 回退内置列表）
   settings?: { model: string; permissionMode: string; effort: string | null } // init 回填，切换后更新
   // 会话实际加载的 MCP / 技能（init 回填；MCP 列表由 refreshMcp 用 mcpServerStatus() 刷新）。
@@ -215,6 +219,7 @@ function emitSettings(s: LiveSession): void {
     settings: {
       ...s.settings,
       supportedModels: projectModels(s.supportedModels),
+      gatewayModels: s.gatewayModels,
       supportedCommands: projectCommands(s.supportedCommands),
       mcpServers: s.mcpServers,
       skills: s.skills
@@ -251,6 +256,38 @@ async function fetchSupportedModels(s: LiveSession): Promise<void> {
   }
 }
 
+// 网关模型列表缓存：baseUrl → 列表。成功才缓存（失败下个会话再试一次，次数有界）。
+const gatewayCache = new Map<string, GatewayModel[]>()
+
+// 拉本会话网关（ANTHROPIC_BASE_URL）的 /v1/models，追加进下拉框。init 后触发一次，
+// 失败静默（下拉只是少一组）。地址来源：settings 文件的 env 段 → 进程环境变量
+// （CLI 子进程继承的就是 main 的环境，两边一致）。没配网关 = 官方 API，直接跳过。
+async function fetchGatewayModelsFor(s: LiveSession): Promise<void> {
+  if (s.gatewayModelsDone) return
+  s.gatewayModelsDone = true
+  let env: Record<string, unknown> | undefined
+  if (s.settingsPath) {
+    try {
+      const raw = await fs.promises.readFile(s.settingsPath, 'utf8')
+      const e = (JSON.parse(raw) as { env?: unknown }).env
+      if (e && typeof e === 'object' && !Array.isArray(e)) env = e as Record<string, unknown>
+    } catch {
+      /* 文件没了/坏了：落进程环境变量 */
+    }
+  }
+  const merged: Record<string, unknown> = { ...(process.env as Record<string, unknown>), ...env }
+  const conn = gatewayConnFromEnv(merged)
+  if (!conn) return
+  let list = gatewayCache.get(conn.baseUrl)
+  if (!list) {
+    list = await fetchGatewayModels(conn.baseUrl, { token: conn.token, apiKey: conn.apiKey })
+    if (list.length) gatewayCache.set(conn.baseUrl, list)
+  }
+  if (!list.length || sessions.get(s.id) !== s) return
+  s.gatewayModels = list
+  emitSettings(s)
+}
+
 // 懒加载斜杠命令列表（init 后触发一次；失败静默——UI 回退到内置硬编码列表）
 async function fetchSupportedCommands(s: LiveSession): Promise<void> {
   if (s.supportedCommands || !s.q) return
@@ -272,6 +309,7 @@ export async function getSessionSettings(sessionId: string): Promise<SessionSett
   return {
     ...s.settings,
     supportedModels: projectModels(s.supportedModels),
+    gatewayModels: s.gatewayModels,
     supportedCommands: projectCommands(s.supportedCommands),
     mcpServers: s.mcpServers,
     skills: s.skills
@@ -445,7 +483,10 @@ function buildSdkOptions(
   }
   // settings 路径：字段优先（与旧版一致），额外参数里那份已被 extractSettingsArg 抽走。
   const settingsPath = opts.settingsPath || settingsFromArgs
-  if (settingsPath) extra['settings'] = settingsPath
+  if (settingsPath) {
+    extra['settings'] = settingsPath
+    s.settingsPath = settingsPath // 网关模型列表要从这份文件的 env 段拿地址（fetchGatewayModelsFor）
+  }
   // 多会话协作：按项目目录起名（注册表 nameSource "user"），别的会话 ListAgents 时按名字找到本项目；
   // 用户自己传了 --name 就用他的。同目录开多个会话会重名 → CLI 自动加后缀（name-word-word）。
   s.peerName = typeof extra['name'] === 'string' && extra['name'] ? extra['name'] : peerNameFor(opts.cwd)
@@ -552,6 +593,7 @@ async function runMessageLoop(
         emitSettings(s)
         void fetchSupportedModels(s)
         void fetchSupportedCommands(s)
+        void fetchGatewayModelsFor(s)
         setTimeout(() => void refreshMcp(s), 3000)
         continue
       }
