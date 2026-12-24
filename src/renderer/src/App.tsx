@@ -812,6 +812,7 @@ export default function App(): JSX.Element {
   // 固定端口（'' = 每次启动随机）/ 固定令牌（'' = 每次启动随机）；保存前的校验错误
   const [extapiPortInput, setExtapiPortInput] = useState('')
   const [extapiTokenInput, setExtapiTokenInput] = useState('')
+  const [extapiLanInput, setExtapiLanInput] = useState(false)
   const [extapiErr, setExtapiErr] = useState('')
   const [extapiCopied, setExtapiCopied] = useState('')
   const [extapiInfo, setExtapiInfo] = useState<ExtapiInfo | null>(null)
@@ -964,7 +965,7 @@ export default function App(): JSX.Element {
   useEffect(() => {
     api
       .settingsGet()
-      .then((s: { refreshMs: number; wslUsers: string[]; defaultMode?: 'tui' | 'visual'; mochi?: MochiCfg; extapi?: boolean; extapiPort?: number; extapiToken?: string }) => {
+      .then((s: { refreshMs: number; wslUsers: string[]; defaultMode?: 'tui' | 'visual'; mochi?: MochiCfg; extapi?: boolean; extapiPort?: number; extapiToken?: string; extapiLan?: boolean }) => {
       setRefreshMs(s.refreshMs)
       setRefreshMsInput(String(s.refreshMs))
       setWslUsers(s.wslUsers)
@@ -978,6 +979,7 @@ export default function App(): JSX.Element {
       setExtapiInput(s.extapi !== false)
       setExtapiPortInput(s.extapiPort ? String(s.extapiPort) : '')
       setExtapiTokenInput(s.extapiToken ?? '')
+      setExtapiLanInput(s.extapiLan === true)
       loadExtapiInfo()
     })
   }, [])
@@ -3254,7 +3256,22 @@ export default function App(): JSX.Element {
                     生成
                   </button>
                 </div>
+                <span>局域网</span>
+                <label className="set-switch">
+                  <input
+                    type="checkbox"
+                    checked={extapiLanInput}
+                    onChange={(e) => setExtapiLanInput(e.target.checked)}
+                    data-testid="settings-extapi-lan"
+                  />
+                  允许局域网连接
+                </label>
               </div>
+              {extapiInput && extapiLanInput && (
+                <div className="form-hint" data-testid="settings-extapi-lan-hint">
+                  开了以后监听所有网卡，同一局域网里的设备（手机等）拿令牌就能直连。只在本机 / WSL 里用就别开；开的话建议同时固定令牌。
+                </div>
+              )}
               {(extapiInput ? !extapiInfo?.enabled : true) && (
                 <div className="form-hint" data-testid="settings-extapi-info">
                   {extapiInput ? '保存后启动。' : '关闭：不起服务，外部程序发来的消息一律连不上。'}
@@ -3321,7 +3338,8 @@ export default function App(): JSX.Element {
                       mochi: mo,
                       extapi: extapiInput,
                       extapiPort: extPort ? Number(extPort) : 0,
-                      extapiToken: extTok
+                      extapiToken: extTok,
+                      extapiLan: extapiLanInput
                     })
                     .then((s: { refreshMs: number; defaultMode?: 'tui' | 'visual'; mochi?: MochiCfg; extapi?: boolean }) => {
                       setRefreshMs(s.refreshMs)

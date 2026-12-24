@@ -70,6 +70,9 @@ export interface AppSettings {
   extapi: boolean
   extapiPort: number
   extapiToken: string
+  // 允许局域网连接（缺省关）：开 = 绑 0.0.0.0，局域网里的设备（手机等）凭令牌可直连。
+  // 令牌仍是唯一门槛，建议配合固定令牌用；带 Origin 的请求照旧一律拒。
+  extapiLan: boolean
 }
 
 export const EXT_PORT_MIN = 1
@@ -99,7 +102,8 @@ const DEFAULTS: AppSettings = {
   mochi: { enabled: false, url: '' },
   extapi: true,
   extapiPort: 0,
-  extapiToken: ''
+  extapiToken: '',
+  extapiLan: false
 }
 
 // 自更新相关字段：只认类型正确的值。
@@ -146,6 +150,7 @@ export function loadSettings(): void {
     if (typeof j.extapi === 'boolean') settings.extapi = j.extapi
     settings.extapiPort = saneExtPort(j.extapiPort)
     settings.extapiToken = saneExtToken(j.extapiToken)
+    if (typeof j.extapiLan === 'boolean') settings.extapiLan = j.extapiLan
   } catch {
     /* 文件不存在 / 损坏 → 用默认 */
   }
@@ -168,6 +173,7 @@ export function updateSettings(patch: Partial<AppSettings>): AppSettings {
   if (typeof patch.extapi === 'boolean') settings.extapi = patch.extapi
   if (typeof patch.extapiPort !== 'undefined') settings.extapiPort = saneExtPort(patch.extapiPort)
   if (typeof patch.extapiToken !== 'undefined') settings.extapiToken = saneExtToken(patch.extapiToken)
+  if (typeof patch.extapiLan === 'boolean') settings.extapiLan = patch.extapiLan
   try {
     fs.writeFileSync(settingsFile(), JSON.stringify(settings, null, 2), 'utf8')
   } catch {

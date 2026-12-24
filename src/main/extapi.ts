@@ -7,9 +7,12 @@
 //   - 令牌 Authorization: Bearer：缺省每次启动随机；设置里可以固定（extapiToken），端口也可以固定（extapiPort）
 //   - 端口和令牌写 <userData>/extapi.json（尽力限制成仅本用户可读），设置弹窗里也直接显示
 //   - 带 Origin 的请求一律拒绝（网页里的脚本不能调）；Host 必须是本机地址（防 DNS 重绑定）
+//   - 局域网模式（设置 extapiLan，缺省关）：绑 0.0.0.0，局域网设备凭令牌直连。
+//     Host 校验放宽到「IP 字面量也认」（域名仍拒 → DNS 重绑定还是进不来）；Origin 照旧全拒。
 import http from 'http'
 import crypto from 'crypto'
 import fs from 'fs'
+import os from 'os'
 import path from 'path'
 import { execFile } from 'child_process'
 import type { ChatMessage } from '../shared/types'
@@ -48,6 +51,7 @@ let port = 0
 let fixedPort = 0 // 设置里的固定端口（0 = 随机）
 let portFallback = false // 固定端口绑不上，这次用的随机端口
 let fixedToken = false // 令牌是设置里固定的（false = 本次启动随机）
+let lanMode = false // 局域网模式：绑 0.0.0.0，Host 校验放宽到 IP 字面量
 let hosts = new Set<string>()
 let urls: string[] = []
 let stateFile = ''
@@ -80,6 +84,8 @@ export interface ExtApiInfo {
   // 设置里的固定端口（0 = 随机）；fallback=true 表示它绑不上、这次用了随机端口
   fixedPort: number
   fallback: boolean
+  // 局域网模式（绑 0.0.0.0，urls 里有局域网地址）
+  lan: boolean
 }
 
 export function extApiInfo(): ExtApiInfo {
@@ -92,15 +98,20 @@ export function extApiInfo(): ExtApiInfo {
     token: server ? token : '',
     fixedToken: !!server && fixedToken,
     fixedPort: server ? fixedPort : 0,
-    fallback: !!server && portFallback
+    fallback: !!server && portFallback,
+    lan: !!server && lanMode
   }
 }
 
 // 服务在跑，但设置和当前状态对不上 → 要重启服务（在跑的请求回执会丢，等回复的调用方拿到连接断开）：
-// 固定端口变了，或者令牌在"固定"和"随机"之间切换。固定令牌换成另一个固定令牌不用重启（见下）。
+// 固定端口变了，或者令牌在"固定"和"随机"之间切换，或者局域网开关切了。固定令牌换成另一个固定令牌不用重启（见下）。
 export function extApiNeedsRestart(o: ExtApiOptions): boolean {
   if (!server) return false
-  return saneExtPort(o.port) !== fixedPort || !!saneExtToken(o.token) !== fixedToken
+  return (
+    saneExtPort(o.port) !== fixedPort ||
+    !!saneExtToken(o.token) !== fixedToken ||
+    !!o.lan !== lanMode
+  )
 }
 
 // 服务在跑、只是固定令牌换了 → 不重启，直接换令牌（在跑的请求照常回）。空串 = 随机 = 不归这里管。
@@ -115,6 +126,22 @@ export function extApiRetoken(tokenSetting: string): void {
 export interface ExtApiOptions {
   port?: number // 固定端口（0 / 不传 = 随机）
   token?: string // 固定令牌（'' / 不传 = 每次启动随机）
+  lan?: boolean // 允许局域网连接（缺省 false = 只绑回环 + WSL 网卡）
+}
+
+// 本机局域网 IPv4（非回环、非内部）。局域网模式下当可达地址展示 / 加进 Host 白名单。
+function lanIps(): string[] {
+  const out: string[] = []
+  try {
+    for (const list of Object.values(os.networkInterfaces())) {
+      for (const i of list ?? []) {
+        if (i && (i.family === 'IPv4' || String((i as { family?: unknown }).family) === '4') && !i.internal) out.push(i.address)
+      }
+    }
+  } catch {
+    /* 拿不到就算了，只是地址列表少几行 */
+  }
+  return out
 }
 
 function listen(srv: http.Server, p: number, host: string): Promise<number> {
@@ -135,26 +162,38 @@ export async function startExtApi(d: ExtApiDeps, o: ExtApiOptions = {}): Promise
   const fixedTok = saneExtToken(o.token)
   token = fixedTok || crypto.randomBytes(32).toString('hex')
   fixedToken = !!fixedTok
+  lanMode = !!o.lan
   portFallback = false
   hosts = new Set()
   urls = []
+  // 局域网模式绑所有网卡（0.0.0.0 已经盖住 WSL vEthernet 的 Windows 侧 IP，不用再单独绑一份）
+  const bind = lanMode ? '0.0.0.0' : '127.0.0.1'
   const main = http.createServer(handle)
   server = main
   try {
     let p = 0
     if (fixedPort) {
-      p = await listen(main, fixedPort, '127.0.0.1').catch((e: NodeJS.ErrnoException) => {
+      p = await listen(main, fixedPort, bind).catch((e: NodeJS.ErrnoException) => {
         deps?.log('fixed port unavailable, using a random one', { port: fixedPort, code: e?.code })
         return 0
       })
       portFallback = p === 0
     }
-    if (!p) p = await listen(main, 0, '127.0.0.1')
+    if (!p) p = await listen(main, 0, bind)
     port = p
     if (!port) throw new Error('no port')
     urls = [`http://127.0.0.1:${port}`]
     hosts.add(`127.0.0.1:${port}`)
     hosts.add(`localhost:${port}`)
+    if (lanMode) {
+      for (const ip of lanIps()) {
+        urls.push(`http://${ip}:${port}`)
+        hosts.add(`${ip}:${port}`)
+      }
+      writeState()
+      deps?.log(`listening port=${port}${portFallback ? ` (fixed port ${fixedPort} taken)` : fixedPort ? ' (fixed)' : ''}${fixedToken ? ' fixed-token' : ''} lan=yes (0.0.0.0)`)
+      return
+    }
     // WSL 侧：同一个端口再绑到 vEthernet IP 上（绑不上不影响本机使用）
     const veth = await d.wslIpAddress().catch(() => '')
     if (veth) {
@@ -199,6 +238,7 @@ export function stopExtApi(): void {
   fixedPort = 0
   portFallback = false
   fixedToken = false
+  lanMode = false
   urls = []
   hosts = new Set()
   tracker.reset()
@@ -218,7 +258,7 @@ export function extApiTap(ev: unknown): void {
   if (server && ev && typeof ev === 'object') tracker.tap(ev as Parameters<ReplyTracker['tap']>[0])
 }
 
-// extapi.json：{ port, token, pid, urls, file, wslFile }。每次启动 / 换令牌重写（上次崩溃留下的也被盖掉）。
+// extapi.json：{ port, token, pid, urls, file, wslFile, lan }。每次启动 / 换令牌重写（上次崩溃留下的也被盖掉）。
 function writeState(): void {
   const file = path.join(deps!.dataDir(), 'extapi.json')
   const body = stateBody()
@@ -240,7 +280,7 @@ function wslPath(file: string): string {
 function stateBody(): string {
   const file = path.join(deps!.dataDir(), 'extapi.json')
   const wslFile = wslPath(file)
-  return JSON.stringify({ port, token, pid: process.pid, urls, file, wslFile }, null, 2)
+  return JSON.stringify({ port, token, pid: process.pid, urls, file, wslFile, lan: lanMode }, null, 2)
 }
 
 // 令牌文件只让当前用户读。icacls 失败 / 把文件弄成读不了 → 撤销限制（删掉重写，回到继承的目录权限）。
@@ -498,8 +538,11 @@ async function handle(req: http.IncomingMessage, res: http.ServerResponse): Prom
       throw new HttpError(403, 'origin', '不接受带 Origin 的请求（外部接口只给本机程序用，不给网页调用）')
     }
     const host = String(req.headers['host'] ?? '').toLowerCase()
-    if (!hosts.has(host)) {
-      rejectOnce('host', { host })
+    // 局域网模式：IP 字面量（可带端口）也认——手机连的就是 http://<IP>:<端口>。
+    // 域名一律还是拒：DNS 重绑定靠的是让浏览器把域名解析到本机，Origin 全拒 + 域名不认，两条路都堵着。
+    const hostIpOk = lanMode && /^(\d{1,3}\.){3}\d{1,3}(:\d+)?$/.test(host)
+    if (!hosts.has(host) && !hostIpOk) {
+      rejectOnce('host', { host, lan: lanMode })
       throw new HttpError(403, 'host', 'Host 不是本机地址')
     }
     if (!tokenOk(req.headers['authorization'])) {

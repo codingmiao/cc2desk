@@ -200,7 +200,7 @@ function sendToWin(channel: string, ...args: unknown[]): void {
 async function applyExtApi(): Promise<void> {
   if (verifyMode || hiddenVerify) return
   const s = getSettings()
-  const want = { port: s.extapiPort, token: s.extapiToken }
+  const want = { port: s.extapiPort, token: s.extapiToken, lan: s.extapiLan }
   if (s.extapi) {
     // 固定端口变了 / 令牌在固定和随机之间切换 → 重启服务；只是换了一个固定令牌 → 直接换
     if (extApiNeedsRestart(want)) stopExtApi()
@@ -682,11 +682,12 @@ function registerIpc(): void {
     const prevExtApi = before.extapi
     const prevExtPort = before.extapiPort
     const prevExtToken = before.extapiToken
+    const prevExtLan = before.extapiLan
     const r = updateSettings(patch)
     if (patch.mochi) mochiForget()
     // 更新服务器/通道变了 → 旧结论作废并重查；只是把自动检查打开 → 排一次延迟检查
     onSettingsChanged(key(r) !== prevKey || (r.updateAutoCheck && !prevAuto))
-    return { r, extChanged: r.extapi !== prevExtApi || r.extapiPort !== prevExtPort || r.extapiToken !== prevExtToken }
+    return { r, extChanged: r.extapi !== prevExtApi || r.extapiPort !== prevExtPort || r.extapiToken !== prevExtToken || r.extapiLan !== prevExtLan }
   }
 
   // 外部接口的开关 / 固定端口 / 令牌变了 → 即时起 / 停 / 重启，等它做完再回渲染层

@@ -103,8 +103,10 @@ contextBridge.exposeInMainWorld('cc2desk', {
     // 固定端口（0 = 每次启动随机）、固定令牌（'' = 每次启动随机）
     extapiPort?: number
     extapiToken?: string
+    // 允许局域网连接（绑 0.0.0.0，局域网设备凭令牌直连；缺省 false）
+    extapiLan?: boolean
   }) => ipcRenderer.invoke('settings:set', patch),
-  // 外部接口状态：{ enabled, port, urls, file, token, fixedToken, fixedPort, fallback }
+  // 外部接口状态：{ enabled, port, urls, file, token, fixedToken, fixedPort, fallback, lan }
   extapiInfo: () => ipcRenderer.invoke('extapi:info'),
   // ClawdMochi 桌面状态灯：发事件（设备 GET /event?s=）/ 测连接（读 /state）。
   mochiEvent: (state: string) => ipcRenderer.invoke('mochi:event', state),

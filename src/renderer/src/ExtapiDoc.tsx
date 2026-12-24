@@ -11,6 +11,8 @@ export interface ExtapiInfo {
   fixedToken: boolean
   fixedPort: number
   fallback: boolean
+  // 局域网模式（监听所有网卡，urls 里有局域网地址）
+  lan?: boolean
 }
 
 // 设置弹窗「外部接口 → 详情」：给外部程序写调用方看的 API 使用说明。
@@ -95,6 +97,9 @@ export default function ExtapiDoc({ info, onClose }: { info: ExtapiInfo | null; 
             地址：本机程序用 <code>{local}</code>
             ；WSL 里的程序用 <code>{wsl}</code>（WSL 里连不到 127.0.0.1）。
           </li>
+          {live?.lan && (
+            <li>局域网连接已开：列表里回环以外的地址，同一局域网里的设备（手机等）也能直接连。</li>
+          )}
           <li>
             每个请求都带请求头 <code>Authorization: Bearer &lt;令牌&gt;</code>。
           </li>
