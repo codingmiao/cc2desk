@@ -107,6 +107,8 @@
 
 只列 **本进程打开着的内置模式会话**（`builtin: true`）。`hostLabel` 是 `windows` / `wsl:<user>` / `ssh:<name>`。`bypass: true` 表示这个会话是跳过权限确认的，外部消息进会让它不经确认就执行——调用方自己掂量。
 
+`name` 和**侧栏标题同一套规则**：用户在界面上改过名 → sidecar 里的自定义标题；没改过 → jsonl 头推导的标题；都拿不到 → 回落目录名 / 注册名。`POST /v1/send` 按名字发送时两种名字都认（这里暴露的 `name` 和回落前的原名）。
+
 ### `POST /v1/send`
 
 请求：
@@ -153,13 +155,15 @@
 
 `POST /v1/send` 返回的 `id`（`ext_<16 位十六进制>`）查回执，字段同上（没有 `name` / `host` / `truncated`）。不认识 → 404 `unknown-id`。回执只在内存里，cc2desk 重启就没了。
 
-### `GET /v1/sessions/:id/messages?after=N`
+### `GET /v1/sessions/:id/messages?after=N&limit=M`
 
 ```
-{ sessionId, after, count, messages: [ { index, role, text | tool…, timestamp, from?, requestId? } ] }
+{ sessionId, after, count, limit?, messages: [ { index, role, text | tool…, timestamp, from?, requestId? } ] }
 ```
 
 会话历史（读 jsonl 全量，`count` 是总条数），只要带正文的条目。`index` 是在整个历史里的位置，`after=N` 只要 `index >= N` 的，用来增量拉。
+
+`limit=M`（可选）：只返回**最后 M 条**（长会话首屏别拉全量），`count` 仍是总条数，响应里回显 `limit`。不传 = 全量（老行为）。典型用法：首屏 `?after=0&limit=50`，之后 `?after=<最后一条的 index+1>` 增量拉、不带 limit。
 
 - `role: 'user' | 'assistant'`：`text` 是正文。
 - 外部消息和协作消息：多一个 `from`（来源名字），外部消息再多一个 `requestId`（就是 `/v1/send` 的 `id`）。

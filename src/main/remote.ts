@@ -38,6 +38,7 @@ import type { SessionMetaPatch } from './pure/session-meta'
 import type {
   AgentInfo,
   ChatMessage,
+  Workspace,
   ContextUsage,
   LiveEvent,
   McpServerInfo,
@@ -925,6 +926,13 @@ export async function remoteReadUserInputs(sshHost: string | undefined, dir: str
 export async function remoteListCommands(sshHost: string | undefined, cwd: string): Promise<string[]> {
   const conn = await getConn(sshOpts(sshHost))
   return conn.rpc<string[]>('listCommands', { cwd })
+}
+
+// 远端工作区列表（daemon 侧实现和 UI 标题同源）。外部接口拿远端会话显示名用；
+// poll=true → 死会话吃 daemon 的缓存，只重读 liveIds 里的。
+export async function remoteListWorkspaces(sshHost: string | undefined, liveIds: string[]): Promise<Workspace[]> {
+  const conn = await getConn(sshOpts(sshHost))
+  return conn.rpc<Workspace[]>('listWorkspaces', { liveIds, host: 'ssh', poll: true })
 }
 
 export async function remoteReadHistory(

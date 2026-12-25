@@ -20,7 +20,7 @@ import {
   migrateWorkspace,
   migrateSessionUser
 } from './storage'
-import { readHistoryOmitted, resetHistory } from './pure/projects'
+import { readHistoryOmitted, resetHistory, readSessionMeta, readHeadText, parseHead } from './pure/projects'
 import { readRewindList } from './pure/rewind'
 import { listSkills } from './skills'
 import { listMcpServers } from './mcp'
@@ -75,7 +75,8 @@ import {
   remoteListSkills,
   remoteListMcp,
   remoteListAgents,
-  remoteReadRewindList
+  remoteReadRewindList,
+  remoteListWorkspaces
 } from './remote'
 import { startPty, writePty, resizePty, stopPty, stopPtyBySession, stopAllPty, isPtyLive, livePtyIds, ptySessionId, adoptPty, sweepOrphanConhosts, sweepDeadParentConhosts } from './pty'
 import {
@@ -212,6 +213,28 @@ async function applyExtApi(): Promise<void> {
       await startExtApi(
         {
           listSessions: () => listPeers(),
+          // 会话显示名 = 侧栏标题同一套规则：sidecar 自定义标题 → jsonl 头推导 → 回落花名册名字。
+          // 之前 ExtAPI 直接暴露目录名，改过名的会话和界面对不上（cc移动端反馈）。
+          // SSH 无 UNC 桥 → 让 daemon 列工作区（实现同源）；任何一步读不到都回落 p.name。
+          displayName: async (p) => {
+            try {
+              if (p.host === 'ssh') {
+                const wss = await remoteListWorkspaces(p.sshHost, [p.id])
+                for (const ws of wss ?? []) {
+                  const hit = ws.sessions.find((s) => s.sessionId === p.id)
+                  if (hit?.title && hit.title !== '(无标题)') return hit.title
+                }
+                return p.name
+              }
+              const dir = await sessionDir(encodeCwd(p.cwd), p.host, p.wslUser)
+              const meta = await readSessionMeta(dir, p.id)
+              if (meta.title) return meta.title
+              const t = parseHead(await readHeadText(path.join(dir, `${p.id}.jsonl`))).title
+              return t && t !== '(无标题)' ? t : p.name
+            } catch {
+              return p.name
+            }
+          },
           deliver: (hostLabel, sessionId, payload) => deliverTo(hostLabel, sessionId, payload),
           readHistory: async (p) => {
             const dirName = encodeCwd(p.cwd)

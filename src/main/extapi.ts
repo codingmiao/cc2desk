@@ -29,6 +29,9 @@ export interface ExtPeer extends PeerSession {
 
 export interface ExtApiDeps {
   listSessions(): Promise<PeerSession[]>
+  // 会话的显示名（和侧栏标题同一套规则：sidecar 自定义标题 → jsonl 头推导 → 回落花名册名字）。
+  // 不传 = 直接用花名册名字（旧行为）。
+  displayName?(p: ExtPeer): Promise<string>
   deliver(hostLabel: string, sessionId: string, payload: RelayPayload): Promise<string | null>
   readHistory(p: ExtPeer): Promise<ChatMessage[]>
   log(msg: string, data?: Record<string, unknown>): void
@@ -396,8 +399,34 @@ function extPeer(p: PeerSession): ExtPeer {
   }
 }
 
-function sessionView(p: PeerSession): Record<string, unknown> {
-  return { id: p.id, name: p.name, cwd: p.cwd, host: p.hostLabel, busy: !!p.busy, bypass: !!p.bypass, builtin: !!p.ours }
+function sessionView(p: PeerSession, name: string): Record<string, unknown> {
+  return { id: p.id, name, cwd: p.cwd, host: p.hostLabel, busy: !!p.busy, bypass: !!p.bypass, builtin: !!p.ours }
+}
+
+// 一组会话的显示名（key = id|hostLabel，同一会话理论上不会跨侧撞 id，稳妥起见带上 hostLabel）。
+// 侧栏里改过名的会话（标题存在 sidecar）在这之前暴露的是目录名 / 注册名，移动端对不上号；
+// 这里按 deps.displayName（main 侧实现，和 UI 同一套标题规则）覆盖，解析不了就回落花名册名字。
+async function displayNames(peers: PeerSession[]): Promise<Map<string, string>> {
+  const m = new Map<string, string>()
+  const fn = deps!.displayName
+  await Promise.all(
+    peers.map(async (p) => {
+      let n = p.name
+      if (fn) {
+        try {
+          n = (await fn(extPeer(p))) || p.name
+        } catch {
+          /* 读不到就走回落 */
+        }
+      }
+      m.set(`${p.id}|${p.hostLabel}`, n)
+    })
+  )
+  return m
+}
+
+function nameOf(m: Map<string, string>, p: PeerSession): string {
+  return m.get(`${p.id}|${p.hostLabel}`) ?? p.name
 }
 
 // GET /v1/sessions/<id>/messages?after=N：会话历史（jsonl 全量读，index 是在整个历史里的位置），只要带正文的条目。
@@ -425,8 +454,9 @@ async function route(req: http.IncomingMessage): Promise<Record<string, unknown>
   }
 
   if (m === 'GET' && p === '/v1/sessions') {
-    const peers = await deps!.listSessions()
-    return { sessions: peers.filter((x) => x.ours).map(sessionView) }
+    const peers = (await deps!.listSessions()).filter((x) => x.ours)
+    const names = await displayNames(peers)
+    return { sessions: peers.map((x) => sessionView(x, nameOf(names, x))) }
   }
 
   if (m === 'POST' && p === '/v1/send') {
@@ -446,19 +476,26 @@ async function route(req: http.IncomingMessage): Promise<Record<string, unknown>
     const wait = Math.max(0, Math.min(WAIT_MAX, Math.floor(Number(j['wait']) || 0)))
     if (overRate(name)) throw new HttpError(429, 'rate-limited', `调用方「${name}」一小时内已发 ${RATE_PER_HOUR} 条，稍后再试`)
     const peers = await deps!.listSessions()
+    // 名字匹配按显示名（和 GET /v1/sessions 暴露的 name 一致——移动端拿列表里的名字直接发就能中）；
+    // 花名册原名也认（老调用方可能还在用目录名 / 注册名）。
+    const names = await displayNames(peers)
     const bare = to.replace(/^@/, '')
     const lower = bare.toLowerCase()
     const hits = peers.filter((x) => x.id === bare)
-    const byName = hits.length === 0 ? peers.filter((x) => x.name.toLowerCase() === lower) : []
+    const byName =
+      hits.length === 0
+        ? peers.filter((x) => x.name.toLowerCase() === lower || nameOf(names, x).toLowerCase() === lower)
+        : []
     const cands = hits.length > 0 ? hits : byName
     if (cands.length === 0) {
       throw new HttpError(404, 'not-found', `没有打开着的会话「${to}」。目标会话要先在 cc2desk 里用内置模式打开。`)
     }
     const ours = cands.filter((x) => x.ours)
-    if (ours.length === 0) throw new HttpError(409, 'not-builtin', `会话「${cands[0].name}」开着，但不是 cc2desk 内置模式打开的，收不了外部消息。`)
+    if (ours.length === 0)
+      throw new HttpError(409, 'not-builtin', `会话「${nameOf(names, cands[0])}」开着，但不是 cc2desk 内置模式打开的，收不了外部消息。`)
     if (ours.length > 1) {
       const err = new HttpError(409, 'ambiguous', `有 ${ours.length} 个会话都叫「${to}」，请改用会话 id`)
-      err.candidates = ours.map((x) => ({ id: x.id, name: x.name, cwd: x.cwd, host: x.hostLabel }))
+      err.candidates = ours.map((x) => ({ id: x.id, name: nameOf(names, x), cwd: x.cwd, host: x.hostLabel }))
       throw err
     }
     const target = ours[0]
@@ -492,7 +529,7 @@ async function route(req: http.IncomingMessage): Promise<Record<string, unknown>
     deps!.log('send', { id, sessionId: target.id, host: target.hostLabel, name, chars: message.length, wait })
     if (wait > 0) await tracker.wait(id, wait)
     const r = tracker.get(id)
-    return { ...(r ? extView(r) : { id, sessionId: target.id, state: 'pending' }), name: target.name, host: target.hostLabel, truncated: truncated || undefined }
+    return { ...(r ? extView(r) : { id, sessionId: target.id, state: 'pending' }), name: nameOf(names, target), host: target.hostLabel, truncated: truncated || undefined }
   }
 
   if (m === 'GET' && /^\/v1\/replies\/[\w-]+$/.test(p)) {
@@ -506,6 +543,9 @@ async function route(req: http.IncomingMessage): Promise<Record<string, unknown>
   if (m === 'GET' && mm) {
     const sid = decodeURIComponent(mm[1])
     const after = Math.max(0, Math.floor(Number(u.searchParams.get('after')) || 0))
+    // limit：只返回最后 N 条（长会话首屏别拉全量）。不传 = 全量（老行为）。
+    const limitRaw = u.searchParams.get('limit')
+    const limit = limitRaw === null ? 0 : Math.max(0, Math.floor(Number(limitRaw) || 0))
     const peers = await deps!.listSessions()
     const target = peers.find((x) => x.id === sid)
     if (!target) throw new HttpError(404, 'not-found', '没有这个打开着的会话')
@@ -516,7 +556,10 @@ async function route(req: http.IncomingMessage): Promise<Record<string, unknown>
       const v = messageView(x, i)
       if (v) out.push(v)
     })
-    return { sessionId: sid, after, count: msgs.length, messages: out }
+    // count 一直是历史总条数（主链过滤后），limit 只截 messages 数组；
+    // 增量拉（after=N 不带 limit）和全量拉的行为不变。
+    const sliced = limit > 0 && out.length > limit ? out.slice(out.length - limit) : out
+    return { sessionId: sid, after, count: msgs.length, limit: limit || undefined, messages: sliced }
   }
 
   throw new HttpError(404, 'no-route', `没有这个接口：${m} ${p}`)
